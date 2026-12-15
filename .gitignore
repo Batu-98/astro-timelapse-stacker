@@ -3,7 +3,7 @@
 *.pdb
 *.log
 /test_output/
-/tests/TL01/
+/tests/*/
 /demo_in/
 /demo_out/
 /CODE_REVIEW.md

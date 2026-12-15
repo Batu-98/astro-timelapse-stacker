@@ -12,9 +12,9 @@ use tlstack_core::{
     build_master_dark_from_paths, build_master_flat_from_paths, decode_frame,
     discover_frames_in_dir, plan_windows, preview_single_window_with_masters, process_memory_mb,
     process_sequence_with_masters, save_image, DecodedFrame, EdgeHandling, GroundMode,
-    InputColorSpace, LinearImage, MasterDark, MasterFlat, OutputFormat, OutputGamma,
-    PresetStackMode, PreviewResult, ProcessMemoryMb, ProgressUpdate, RunReport, SkyMask,
-    StackConfig, StackPreset, Star, VideoCodec,
+    InputColorSpace, LinearImage, MasterDark, MasterFlat, MeteorCoordMode, MeteorSensitivity,
+    OutputFormat, OutputGamma, PresetStackMode, PreviewResult, ProcessMemoryMb, ProgressUpdate,
+    RunReport, SkyMask, StackConfig, StackPreset, Star, VideoCodec,
 };
 
 fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -131,6 +131,7 @@ struct PersistedGuiState {
     show_stars_overlay: bool,
     show_mask_overlay: bool,
     show_frames_panel: bool,
+    meteor_use_current_ref: bool,
     brush_radius_norm: f32,
     last_input_dir: Option<PathBuf>,
     last_output_dir: Option<PathBuf>,
@@ -146,6 +147,7 @@ impl Default for PersistedGuiState {
             show_stars_overlay: false,
             show_mask_overlay: true,
             show_frames_panel: true,
+            meteor_use_current_ref: false,
             brush_radius_norm: 0.05,
             last_input_dir: None,
             last_output_dir: None,
@@ -191,6 +193,7 @@ struct BatchJob {
 struct QueueSummary {
     jobs_completed: usize,
     total_output_frames: usize,
+    total_meteor_layers: usize,
     elapsed_secs: f64,
     alignment_failures: usize,
     peak_rss_mb: Option<f64>,
@@ -285,6 +288,11 @@ struct TlStackApp {
     video_codec: VideoCodec,
     video_fps: u32,
     video_filename: String,
+    enable_meteor_tiff: bool,
+    meteor_sensitivity: MeteorSensitivity,
+    meteor_align_to_ref: bool,
+    meteor_use_current_ref: bool,
+    meteor_filename: String,
 
     // Timeline & image preview state
     current_frame_idx: usize,
@@ -395,6 +403,11 @@ impl TlStackApp {
             video_codec: VideoCodec::H264Mp4,
             video_fps: 24,
             video_filename: "timelapse_stacked.mp4".to_string(),
+            enable_meteor_tiff: false,
+            meteor_sensitivity: MeteorSensitivity::Medium,
+            meteor_align_to_ref: false,
+            meteor_use_current_ref: false,
+            meteor_filename: "meteors_layers.tif".to_string(),
             current_frame_idx: 0,
             current_image: None,
             stacked_preview: None,
@@ -443,6 +456,7 @@ impl TlStackApp {
                 app.show_stars_overlay = saved.show_stars_overlay;
                 app.show_mask_overlay = saved.show_mask_overlay;
                 app.show_frames_panel = saved.show_frames_panel;
+                app.meteor_use_current_ref = saved.meteor_use_current_ref;
                 app.brush_radius_norm = saved.brush_radius_norm.clamp(0.01, 0.20);
                 app.last_input_dir = saved.last_input_dir.filter(|d| d.is_dir());
                 if saved.last_output_dir.as_ref().is_some_and(|d| d.is_dir()) {
@@ -536,7 +550,29 @@ impl TlStackApp {
     }
 
     fn build_effective_config_for_output(&self, out_dir: Option<&std::path::Path>) -> StackConfig {
-        self.to_stack_preset().to_stack_config(out_dir)
+        let mut cfg = self.to_stack_preset().to_stack_config(out_dir);
+        if self.meteor_align_to_ref && self.meteor_use_current_ref {
+            if let Some(ref mut mcfg) = cfg.meteor_export {
+                let active_ref = if self
+                    .frame_enabled
+                    .get(self.current_frame_idx)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    let idx = self.frame_enabled[..self.current_frame_idx]
+                        .iter()
+                        .filter(|&&e| e)
+                        .count();
+                    Some(idx)
+                } else {
+                    None
+                };
+                mcfg.coord_mode = MeteorCoordMode::AlignedToReference {
+                    ref_frame_index: active_ref,
+                };
+            }
+        }
+        cfg
     }
 
     fn build_effective_config(&self) -> StackConfig {
@@ -557,6 +593,10 @@ impl TlStackApp {
         preset.video_codec = self.video_codec;
         preset.video_fps = self.video_fps;
         preset.video_filename = self.video_filename.clone();
+        preset.enable_meteor_tiff = self.enable_meteor_tiff;
+        preset.meteor_sensitivity = self.meteor_sensitivity;
+        preset.meteor_align_to_ref = self.meteor_align_to_ref;
+        preset.meteor_filename = self.meteor_filename.clone();
         preset
     }
 
@@ -579,6 +619,10 @@ impl TlStackApp {
         self.video_codec = p.video_codec;
         self.video_fps = p.video_fps.clamp(1, 120);
         self.video_filename = p.video_filename.clone();
+        self.enable_meteor_tiff = p.enable_meteor_tiff;
+        self.meteor_sensitivity = p.meteor_sensitivity;
+        self.meteor_align_to_ref = p.meteor_align_to_ref;
+        self.meteor_filename = p.meteor_filename.clone();
         self.mask_tex_dirty = true;
     }
 
@@ -589,6 +633,7 @@ impl TlStackApp {
             show_stars_overlay: self.show_stars_overlay,
             show_mask_overlay: self.show_mask_overlay,
             show_frames_panel: self.show_frames_panel,
+            meteor_use_current_ref: self.meteor_use_current_ref,
             brush_radius_norm: self.brush_radius_norm,
             last_input_dir: self.input_dir.clone().or_else(|| self.last_input_dir.clone()),
             last_output_dir: if self.output_dir_is_auto {
@@ -652,6 +697,7 @@ impl TlStackApp {
         }
         let default_preset = StackPreset::default();
         self.apply_stack_preset(&default_preset);
+        self.meteor_use_current_ref = false;
         self.preview_exposure = 0.0;
         self.show_stars_overlay = false;
         self.show_mask_overlay = true;
@@ -977,15 +1023,22 @@ impl TlStackApp {
             self.status_line = "No frames enabled. Enable frames in the Frames list first.".into();
             return;
         }
-        let cfg = self.build_effective_config();
+        let needs_out = self.cfg.write_sequence
+            || (self.enable_video && !PathBuf::from(&self.video_filename).is_absolute())
+            || (self.enable_meteor_tiff && !PathBuf::from(&self.meteor_filename).is_absolute());
         let out_dir = match &self.output_dir {
             Some(d) => d.clone(),
-            None if cfg.write_sequence => {
+            None if needs_out => {
                 self.status_line = "Please select an output folder first.".into();
                 return;
             }
             None => PathBuf::new(),
         };
+        let cfg = self.build_effective_config_for_output(if out_dir.as_os_str().is_empty() {
+            None
+        } else {
+            Some(out_dir.as_path())
+        });
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
@@ -1054,8 +1107,10 @@ impl TlStackApp {
             .clone()
             .unwrap_or_else(|| input_dir.join("stacked_out"));
         let cfg = self.build_effective_config_for_output(Some(&output_dir));
-        if !cfg.write_sequence && cfg.video_export.is_none() {
-            self.status_line = "Enable image sequence or video export before queueing.".into();
+        if !cfg.write_sequence && cfg.video_export.is_none() && cfg.meteor_export.is_none() {
+            self.status_line =
+                "Enable image sequence, video export, or meteor TIFF export before queueing."
+                    .into();
             return;
         }
         let label = input_dir
@@ -1092,9 +1147,13 @@ impl TlStackApp {
                 Ok(frames) if !frames.is_empty() => {
                     let output_dir = dir.join("stacked_out");
                     let cfg = preset.to_stack_config(Some(&output_dir));
-                    if !cfg.write_sequence && cfg.video_export.is_none() {
+                    if !cfg.write_sequence
+                        && cfg.video_export.is_none()
+                        && cfg.meteor_export.is_none()
+                    {
                         self.status_line =
-                            "Enable image sequence or video export before queueing.".into();
+                            "Enable image sequence, video export, or meteor TIFF export before queueing."
+                                .into();
                         return;
                     }
                     let auto_mask = dir.join("sky_mask.png");
@@ -1190,6 +1249,7 @@ impl TlStackApp {
 
                 let job_count = jobs.len();
                 let mut total_outputs = 0usize;
+                let mut total_meteor_layers = 0usize;
                 let mut total_failures = 0usize;
                 let mut peak_rss: Option<f64> = None;
 
@@ -1262,6 +1322,9 @@ impl TlStackApp {
                     .map_err(|e| format!("Job '{}' ({}): {e}", job.label, job.input_dir.display()))?;
 
                     total_outputs += report.output_frames;
+                    if let Some(mr) = &report.meteor_report {
+                        total_meteor_layers += mr.layers_written;
+                    }
                     total_failures += report.alignment_failures;
                     if let Some(pk) = report.peak_rss_mb {
                         peak_rss = Some(peak_rss.map_or(pk, |cur| cur.max(pk)));
@@ -1271,6 +1334,7 @@ impl TlStackApp {
                 Ok(QueueSummary {
                     jobs_completed: job_count,
                     total_output_frames: total_outputs,
+                    total_meteor_layers,
                     elapsed_secs: t_all.elapsed().as_secs_f64(),
                     alignment_failures: total_failures,
                     peak_rss_mb: peak_rss.or_else(|| process_memory_mb().map(|m| m.peak_rss_mb)),
@@ -1451,26 +1515,46 @@ impl TlStackApp {
                         .peak_rss_mb
                         .map(|mb| format!(" | peak {:.0} MB", mb))
                         .unwrap_or_default();
-                    let summary = if report.alignment_failures > 0 {
+                    let meteor_part = match &report.meteor_report {
+                        Some(mr) if mr.layers_written > 0 => format!(
+                            " | Meteor TIFF: {} layers ({} Meteor, {} Plane?, {} Sat?)",
+                            mr.layers_written, mr.meteor_count, mr.plane_count, mr.satellite_count
+                        ),
+                        Some(mr) => format!(
+                            " | Meteor scan: 0 trails found ({} scanned)",
+                            mr.scanned_frames
+                        ),
+                        None => String::new(),
+                    };
+                    let summary = if report.output_frames == 0 && report.meteor_report.is_some() {
                         format!(
-                            "Done! {} stacked frames in {:.2}s ({:.2} fps{}) | avg stars={:.1}, avg RMS={:.2}px | skipped {} unaligned",
+                            "Meteor scan done in {:.2}s{}!{}",
+                            report.elapsed_secs,
+                            peak_part,
+                            meteor_part
+                        )
+                    } else if report.alignment_failures > 0 {
+                        format!(
+                            "Done! {} stacked frames in {:.2}s ({:.2} fps{}) | avg stars={:.1}, avg RMS={:.2}px | skipped {} unaligned{}",
                             report.output_frames,
                             report.elapsed_secs,
                             report.output_frames as f64 / report.elapsed_secs.max(1e-6),
                             peak_part,
                             report.avg_matched_stars,
                             report.avg_rms_error_px,
-                            report.alignment_failures
+                            report.alignment_failures,
+                            meteor_part
                         )
                     } else {
                         format!(
-                            "Done! {} stacked frames in {:.2}s ({:.2} fps{}) | avg stars={:.1}, avg RMS={:.2}px",
+                            "Done! {} stacked frames in {:.2}s ({:.2} fps{}) | avg stars={:.1}, avg RMS={:.2}px{}",
                             report.output_frames,
                             report.elapsed_secs,
                             report.output_frames as f64 / report.elapsed_secs.max(1e-6),
                             peak_part,
                             report.avg_matched_stars,
-                            report.avg_rms_error_px
+                            report.avg_rms_error_px,
+                            meteor_part
                         )
                     };
                     self.status_line = summary.clone();
@@ -1548,14 +1632,20 @@ impl TlStackApp {
                     } else {
                         String::new()
                     };
+                    let meteor_part = if sum.total_meteor_layers > 0 {
+                        format!(" | {} meteor layers", sum.total_meteor_layers)
+                    } else {
+                        String::new()
+                    };
                     let summary = format!(
-                        "Queue done! {} job(s), {} frames in {:.2}s ({:.2} fps{}){}",
+                        "Queue done! {} job(s), {} frames in {:.2}s ({:.2} fps{}){}{}",
                         sum.jobs_completed,
                         sum.total_output_frames,
                         sum.elapsed_secs,
                         sum.total_output_frames as f64 / sum.elapsed_secs.max(1e-6),
                         peak_part,
-                        skip_part
+                        skip_part,
+                        meteor_part
                     );
                     self.status_line = summary.clone();
                     self.last_run_banner = Some(RunBanner::QueueSuccess {
@@ -2757,6 +2847,66 @@ impl eframe::App for TlStackApp {
                                     ui.text_edit_singleline(&mut self.video_filename);
                                 });
                             }
+
+                            ui.separator();
+                            ui.checkbox(
+                                &mut self.enable_meteor_tiff,
+                                "Bonus: Meteor Trails (Layered TIFF)",
+                            )
+                            .on_hover_text(
+                                "Detect bright linear trails across all frames and save ONLY frames with trails as transparent 16-bit RGBA Photoshop layers (Tag 37724 / Lr16). Planes/satellites are tagged in layer names without deletion. Works alone even if 'Write Image Sequence' is unchecked.",
+                            );
+                            if self.enable_meteor_tiff {
+                                ui.horizontal(|ui| {
+                                    ui.label("Sensitivity:");
+                                    ui.radio_value(
+                                        &mut self.meteor_sensitivity,
+                                        MeteorSensitivity::Low,
+                                        "Low",
+                                    );
+                                    ui.radio_value(
+                                        &mut self.meteor_sensitivity,
+                                        MeteorSensitivity::Medium,
+                                        "Medium",
+                                    );
+                                    ui.radio_value(
+                                        &mut self.meteor_sensitivity,
+                                        MeteorSensitivity::High,
+                                        "High",
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label("Coords:");
+                                    ui.radio_value(
+                                        &mut self.meteor_align_to_ref,
+                                        false,
+                                        "Original",
+                                    )
+                                    .on_hover_text("Keep each meteor in its original captured sensor frame coordinates");
+                                    ui.radio_value(
+                                        &mut self.meteor_align_to_ref,
+                                        true,
+                                        "Align to Ref",
+                                    )
+                                    .on_hover_text("Star-align all meteor layers onto a single reference frame (Radiant composite)");
+                                });
+                                if self.meteor_align_to_ref {
+                                    let ref_desc = if self.meteor_use_current_ref {
+                                        format!("Current preview frame (#{})", self.current_frame_idx + 1)
+                                    } else {
+                                        "Auto (middle frame)".to_string()
+                                    };
+                                    ui.checkbox(
+                                        &mut self.meteor_use_current_ref,
+                                        "Use preview frame as anchor",
+                                    )
+                                    .on_hover_text(format!("Anchor reference frame: {}", ref_desc));
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("TIFF:");
+                                    ui.text_edit_singleline(&mut self.meteor_filename);
+                                });
+                            }
                         });
 
                     // 6. Multi-Folder Batch Queue
@@ -3005,17 +3155,30 @@ impl eframe::App for TlStackApp {
                         } else {
                             let has_active = self.enabled_frame_count() > 0;
                             let can_run = has_active && !self.is_previewing;
+                            let is_meteor_only = !self.cfg.write_sequence
+                                && !self.enable_video
+                                && self.enable_meteor_tiff;
+                            let run_label = if is_meteor_only {
+                                "Start Meteor Scan"
+                            } else {
+                                "Start Batch Stack"
+                            };
+                            let run_tip = if is_meteor_only {
+                                "Scan all enabled frames for meteor/sky trails and export a Layered TIFF without writing stacked frames"
+                            } else {
+                                "Process all enabled frames with current sliding-window settings"
+                            };
                             if ui
                                 .add_enabled(
                                     can_run,
                                     egui::Button::new(
-                                        egui::RichText::new("Start Batch Stack")
+                                        egui::RichText::new(run_label)
                                             .strong()
                                             .color(egui::Color32::WHITE),
                                     )
                                     .fill(egui::Color32::from_rgb(37, 99, 235)),
                                 )
-                                .on_hover_text("Process all enabled frames with current sliding-window settings")
+                                .on_hover_text(run_tip)
                                 .clicked()
                             {
                                 self.start_batch_stack();

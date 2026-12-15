@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 use tlstack_core::{
     discover_frames_in_dir, process_sequence, save_image, EdgeHandling, GroundMode,
-    InputColorSpace, OutputFormat, OutputGamma, PresetStackMode, SkyMask, StackPreset, VideoCodec,
-    VideoExportConfig,
+    InputColorSpace, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity, OutputFormat,
+    OutputGamma, PresetStackMode, SkyMask, StackPreset, VideoCodec, VideoExportConfig,
 };
 
 #[derive(Parser)]
@@ -124,9 +124,29 @@ enum Commands {
         #[arg(long, value_enum)]
         codec: Option<CodecArg>,
 
-        /// Skip writing individual image sequence files (only useful with --video)
+        /// Skip writing individual image sequence files (useful with --video or --meteor-tiff)
         #[arg(long)]
         no_sequence: bool,
+
+        /// Export bonus Photoshop-compatible Layered TIFF with only frames containing meteor/sky trails
+        #[arg(long, num_args = 0..=1, default_missing_value = "meteors_layers.tif")]
+        meteor_tiff: Option<PathBuf>,
+
+        /// Meteor trail detection sensitivity (default: medium)
+        #[arg(long, value_enum)]
+        meteor_sensitivity: Option<MeteorSensitivityArg>,
+
+        /// Coordinate space for extracted meteor layers (default: original)
+        #[arg(long, value_enum)]
+        meteor_align: Option<MeteorAlignArg>,
+
+        /// 0-based anchor frame index when --meteor-align=reference (default: middle frame)
+        #[arg(long)]
+        meteor_ref_frame: Option<usize>,
+
+        /// Shorthand: scan for meteor trails without writing stacked sequence frames
+        #[arg(long)]
+        meteor_only: bool,
     },
 
     /// Generate a realistic synthetic night-sky timelapse dataset for testing
@@ -194,6 +214,19 @@ enum CodecArg {
     H264,
     Hevc10,
     Prores,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MeteorSensitivityArg {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MeteorAlignArg {
+    Original,
+    Reference,
 }
 
 fn main() -> ExitCode {
@@ -272,6 +305,11 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             fps,
             codec,
             no_sequence,
+            meteor_tiff,
+            meteor_sensitivity,
+            meteor_align,
+            meteor_ref_frame,
+            meteor_only,
         } => {
             let mut active_preset = match preset {
                 Some(ref p) => StackPreset::load_from_file(p)?,
@@ -347,8 +385,30 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             if let Some(pref) = prefix {
                 active_preset.output_prefix = pref;
             }
-            if no_sequence {
+            if no_sequence || meteor_only {
                 active_preset.write_sequence = false;
+            }
+            if let Some(ms) = meteor_sensitivity {
+                active_preset.meteor_sensitivity = match ms {
+                    MeteorSensitivityArg::Low => MeteorSensitivity::Low,
+                    MeteorSensitivityArg::Medium => MeteorSensitivity::Medium,
+                    MeteorSensitivityArg::High => MeteorSensitivity::High,
+                };
+            }
+            if let Some(ma) = meteor_align {
+                active_preset.meteor_align_to_ref = matches!(ma, MeteorAlignArg::Reference);
+            }
+            if meteor_only && meteor_tiff.is_none() {
+                active_preset.enable_meteor_tiff = true;
+            }
+            if let Some(ref mpath) = meteor_tiff {
+                active_preset.enable_meteor_tiff = true;
+                active_preset.meteor_filename = mpath.to_string_lossy().into_owned();
+            }
+            if meteor_ref_frame.is_some() && !active_preset.meteor_align_to_ref {
+                eprintln!(
+                    "Warning: --meteor-ref-frame is ignored unless --meteor-align=reference is set."
+                );
             }
             if let Some(f) = fps {
                 active_preset.video_fps = f;
@@ -379,6 +439,32 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                     fps: active_preset.video_fps.max(1),
                     codec: active_preset.video_codec,
                 });
+            }
+            if let Some(mpath) = meteor_tiff {
+                let resolved = if mpath.is_absolute() {
+                    mpath
+                } else {
+                    output.join(mpath)
+                };
+                cfg.meteor_export = Some(MeteorExportConfig {
+                    output_path: resolved,
+                    sensitivity: active_preset.meteor_sensitivity,
+                    coord_mode: if active_preset.meteor_align_to_ref {
+                        MeteorCoordMode::AlignedToReference {
+                            ref_frame_index: meteor_ref_frame,
+                        }
+                    } else {
+                        MeteorCoordMode::Original
+                    },
+                });
+            } else if let Some(ref mut mcfg) = cfg.meteor_export {
+                if let Some(idx) = meteor_ref_frame {
+                    if matches!(mcfg.coord_mode, MeteorCoordMode::AlignedToReference { .. }) {
+                        mcfg.coord_mode = MeteorCoordMode::AlignedToReference {
+                            ref_frame_index: Some(idx),
+                        };
+                    }
+                }
             }
 
             let frames = discover_frames_in_dir(&input)?;
@@ -474,15 +560,34 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             );
             let t = report.stage_timings;
             println!(
-                "Timings: cal_masters={:.2}s | decode+cal={:.2}s | demosaic={:.2}s | stars={:.2}s | align={:.2}s | stack={:.2}s | write={:.2}s",
+                "Timings: cal_masters={:.2}s | decode+cal={:.2}s | demosaic={:.2}s | stars={:.2}s | align={:.2}s | stack={:.2}s | write={:.2}s | meteor={:.2}s",
                 t.calibration_masters_secs,
                 t.decode_calibrate_secs,
                 t.demosaic_secs,
                 t.star_detect_secs,
                 t.align_secs,
                 t.stack_secs,
-                t.write_secs
+                t.write_secs,
+                t.meteor_detect_secs
             );
+            if let Some(mr) = &report.meteor_report {
+                if let Some(out_tif) = &mr.output_path {
+                    println!(
+                        "Meteor TIFF: {} ({} layers: {} Meteor, {} Plane?, {} Sat? across {} frames)",
+                        out_tif.display(),
+                        mr.layers_written,
+                        mr.meteor_count,
+                        mr.plane_count,
+                        mr.satellite_count,
+                        mr.scanned_frames
+                    );
+                } else {
+                    println!(
+                        "Meteor scan: 0 trails detected across {} frames (no TIFF written).",
+                        mr.scanned_frames
+                    );
+                }
+            }
             if report.alignment_failures > 0 {
                 eprintln!(
                     "Warning: {} neighbor frame comparison(s) failed star alignment and were excluded from stacking.",

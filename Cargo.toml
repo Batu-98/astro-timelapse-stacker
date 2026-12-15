@@ -13,6 +13,7 @@ license = "MIT"
 
 [workspace.dependencies]
 rayon = "1.10"
+flate2 = "1"
 nalgebra = "0.33"
 tiff = "0.9"
 png = "0.17"

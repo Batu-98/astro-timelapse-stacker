@@ -1425,3 +1425,454 @@ fn test_real_nef_tl01_window5_benchmark() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+fn inject_streak(
+    img: &mut LinearImage,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    sigma_w: f32,
+    color: [f32; 3],
+    tapered_spindle: bool,
+    strobe_count: usize,
+) {
+    let min_x = (p0.0.min(p1.0) - 8.0).max(0.0) as u32;
+    let max_x = (p0.0.max(p1.0) + 8.0).min((img.width - 1) as f32) as u32;
+    let min_y = (p0.1.min(p1.1) - 8.0).max(0.0) as u32;
+    let max_y = (p0.1.max(p1.1) + 8.0).min((img.height - 1) as f32) as u32;
+    let abx = p1.0 - p0.0;
+    let aby = p1.1 - p0.1;
+    let len2 = (abx * abx + aby * aby).max(1.0);
+
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let t = (((x as f32 - p0.0) * abx + (y as f32 - p0.1) * aby) / len2).clamp(0.0, 1.0);
+            let qx = p0.0 + t * abx;
+            let qy = p0.1 + t * aby;
+            let d2 = (x as f32 - qx).powi(2) + (y as f32 - qy).powi(2);
+            let cross = (-d2 / (2.0 * sigma_w * sigma_w)).exp();
+            let along = if strobe_count > 0 {
+                let phase = (t * strobe_count as f32 * std::f32::consts::PI).sin().abs();
+                0.25 + 0.75 * phase.powi(6)
+            } else if tapered_spindle {
+                let bell = (t * std::f32::consts::PI).sin().powf(1.4);
+                0.08 + 0.92 * bell
+            } else {
+                1.0
+            };
+            let add = cross * along;
+            if add > 1e-4 {
+                let cur = img.get_rgb_f32(x, y);
+                img.set_rgb_f32(
+                    x,
+                    y,
+                    [
+                        (cur[0] + color[0] * add).min(1.0),
+                        (cur[1] + color[1] * add).min(1.0),
+                        (cur[2] + color[2] * add).min(1.0),
+                    ],
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_meteor_detection_and_layered_tiff_e2e() {
+    use tlstack_core::layered_tiff::parse_layered_tiff_tag37724;
+    use tlstack_core::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
+
+    let tmp = std::env::temp_dir().join(format!("tlstack_meteor_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    let out_dir = tmp.join("out");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let syn_cfg = SyntheticSceneConfig {
+        width: 640,
+        height: 400,
+        num_frames: 7,
+        rotation_per_frame_rad: 0.01,
+        radial_distortion_k1: -0.10,
+        noise_sigma: 0.015,
+        num_stars: 150,
+        satellite_frame: None,
+        num_hot_pixels: 25,
+    };
+    let mut seq = generate_synthetic_sequence(&syn_cfg);
+
+    // Frame 1: crisp single-frame meteor (spindle profile, green-white tail)
+    inject_streak(
+        &mut seq.frames[1],
+        (130.0, 60.0),
+        (285.0, 145.0),
+        1.5,
+        [0.72, 0.92, 0.78],
+        true,
+        0,
+    );
+
+    // Frame 2: single bright 2x2 cosmic ray dot (should NOT trigger a linear trail layer)
+    for dy in 0..2 {
+        for dx in 0..2 {
+            seq.frames[2].set_rgb_f32(420 + dx, 95 + dy, [0.98, 0.98, 0.98]);
+        }
+    }
+
+    // Frames 3, 4, 5: collinearly moving strobe airplane across 3 consecutive frames
+    inject_streak(
+        &mut seq.frames[3],
+        (60.0, 110.0),
+        (170.0, 122.0),
+        1.7,
+        [0.85, 0.75, 0.70],
+        false,
+        4,
+    );
+    inject_streak(
+        &mut seq.frames[4],
+        (185.0, 124.0),
+        (295.0, 136.0),
+        1.7,
+        [0.85, 0.75, 0.70],
+        false,
+        4,
+    );
+    inject_streak(
+        &mut seq.frames[5],
+        (310.0, 138.0),
+        (420.0, 150.0),
+        1.7,
+        [0.85, 0.75, 0.70],
+        false,
+        4,
+    );
+
+    let mut frame_paths = Vec::new();
+    for (i, img) in seq.frames.iter().enumerate() {
+        let p = in_dir.join(format!("frame_{:04}.tif", i + 1));
+        save_image(img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        frame_paths.push(p);
+    }
+
+    let meteor_tiff_path = out_dir.join("meteors_layers.tif");
+    let mut cfg = StackConfig::default();
+    cfg.window_size = 3;
+    cfg.stride = 1;
+    cfg.edge_handling = EdgeHandling::FullWindowsOnly;
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Srgb;
+    cfg.meteor_export = Some(MeteorExportConfig {
+        output_path: meteor_tiff_path.clone(),
+        sensitivity: MeteorSensitivity::Medium,
+        coord_mode: MeteorCoordMode::Original,
+    });
+
+    let report = process_sequence(
+        &frame_paths,
+        &out_dir,
+        Some(&seq.ground_truth_mask),
+        &[],
+        &[],
+        &cfg,
+        None,
+        |_| {},
+    )
+    .unwrap();
+
+    let mr = report.meteor_report.expect("meteor report missing");
+    assert_eq!(mr.scanned_frames, 7);
+    assert_eq!(mr.meteor_count, 1, "Expected 1 meteor, got {:?}", mr);
+    assert!(
+        mr.plane_count >= 2,
+        "Expected continuing strobe airplane tagged as Plane?, got {:?}",
+        mr
+    );
+    assert_eq!(mr.layers_written, 4, "Expected exactly 4 frames with trails (1 meteor + 3 airplane)");
+    assert!(meteor_tiff_path.exists());
+
+    // Open with standard `tiff` decoder AND inspect Tag 37724 Lr16 layers
+    {
+        let f = std::fs::File::open(&meteor_tiff_path).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(f).unwrap();
+        assert_eq!(dec.dimensions().unwrap(), (640, 400));
+    }
+    let raw = std::fs::read(&meteor_tiff_path).unwrap();
+    let parsed = parse_layered_tiff_tag37724(&raw).unwrap();
+    assert_eq!(parsed.len(), 4);
+    assert!(parsed.iter().all(|l| l.visible), "All layers must start visible (eye icon ON)");
+    assert!(parsed.iter().any(|l| l.name == "[Meteor] frame_0002"));
+    assert!(parsed.iter().any(|l| l.name == "[Plane?] frame_0004"));
+    assert!(parsed.iter().any(|l| l.name == "[Plane?] frame_0005"));
+    assert!(parsed.iter().any(|l| l.name == "[Plane?] frame_0006"));
+    // Clean frames (0, 2, 6 -> frame_0001, frame_0003, frame_0007) must NOT have layers
+    assert!(!parsed.iter().any(|l| l.name.contains("frame_0001")));
+    assert!(!parsed.iter().any(|l| l.name.contains("frame_0003")));
+    assert!(!parsed.iter().any(|l| l.name.contains("frame_0007")));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_meteor_radiant_reference_alignment() {
+    use tlstack_core::layered_tiff::parse_layered_tiff_tag37724;
+    use tlstack_core::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
+
+    let tmp = std::env::temp_dir().join(format!("tlstack_meteor_radiant_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    let out_dir = tmp.join("out");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let syn_cfg = SyntheticSceneConfig {
+        width: 560,
+        height: 360,
+        num_frames: 5,
+        rotation_per_frame_rad: 0.035,
+        radial_distortion_k1: 0.0,
+        noise_sigma: 0.012,
+        num_stars: 170,
+        satellite_frame: None,
+        num_hot_pixels: 0,
+    };
+    let mut seq = generate_synthetic_sequence(&syn_cfg);
+
+    // Meteor in frame 4 (significant rotation relative to frame 0)
+    let p0 = (220.0, 90.0);
+    let p1 = (340.0, 160.0);
+    inject_streak(&mut seq.frames[4], p0, p1, 1.5, [0.85, 0.95, 0.85], true, 0);
+
+    let stars_0 = detect_stars(&seq.frames[0], Some(&seq.ground_truth_mask), &StarDetectConfig::default());
+    let stars_4 = detect_stars(&seq.frames[4], Some(&seq.ground_truth_mask), &StarDetectConfig::default());
+    let tf_4_to_0 = align_stars(&stars_4, &stars_0, 560, 360, &AlignConfig::default()).unwrap();
+    // Forward-map meteor midpoint from frame 4 coordinates into frame 0 coordinates
+    let mid4 = (0.5 * (p0.0 + p1.0), 0.5 * (p0.1 + p1.1));
+    let expected_mid0 = tf_4_to_0.map_point(mid4.0, mid4.1);
+
+    let mut frame_paths = Vec::new();
+    for (i, img) in seq.frames.iter().enumerate() {
+        let p = in_dir.join(format!("sky_{:03}.tif", i + 1));
+        save_image(img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        frame_paths.push(p);
+    }
+
+    let meteor_tiff_path = out_dir.join("radiant_meteors.tif");
+    let mut cfg = StackConfig::default();
+    cfg.window_size = 3;
+    cfg.write_sequence = false; // Meteor-Only mode!
+    cfg.video_export = None;
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.meteor_export = Some(MeteorExportConfig {
+        output_path: meteor_tiff_path.clone(),
+        sensitivity: MeteorSensitivity::Medium,
+        coord_mode: MeteorCoordMode::AlignedToReference {
+            ref_frame_index: Some(0),
+        },
+    });
+
+    let report = process_sequence(
+        &frame_paths,
+        &out_dir,
+        Some(&seq.ground_truth_mask),
+        &[],
+        &[],
+        &cfg,
+        None,
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.output_frames, 0, "Meteor-Only mode should write 0 stacked sequence frames");
+    assert!(report.output_paths.is_empty());
+    let mr = report.meteor_report.expect("meteor report");
+    assert_eq!(mr.scanned_frames, 5);
+    assert_eq!(mr.layers_written, 1);
+
+    let raw = std::fs::read(&meteor_tiff_path).unwrap();
+    let parsed = parse_layered_tiff_tag37724(&raw).unwrap();
+    assert_eq!(parsed.len(), 1);
+    let layer = &parsed[0];
+    assert_eq!(layer.name, "[Meteor] sky_005");
+
+    // Verify bright center of mass of the warped RGBA layer matches expected_mid0 within 2.5 px!
+    let mut sum_w = 0.0f64;
+    let mut sum_x = 0.0f64;
+    let mut sum_y = 0.0f64;
+    for dy in 0..layer.height {
+        for dx in 0..layer.width {
+            let i = ((dy * layer.width + dx) * 4) as usize;
+            let a = layer.rgba16[i + 3] as f64 / 65535.0;
+            let lum = (layer.rgba16[i] as f64 + layer.rgba16[i + 1] as f64 + layer.rgba16[i + 2] as f64)
+                / (3.0 * 65535.0);
+            let w = a * lum;
+            if w > 0.05 {
+                sum_w += w;
+                sum_x += w * (layer.left + dx) as f64;
+                sum_y += w * (layer.top + dy) as f64;
+            }
+        }
+    }
+    assert!(sum_w > 1.0, "Warped meteor layer should contain bright opaque signal");
+    let got_mid0 = ((sum_x / sum_w) as f32, (sum_y / sum_w) as f32);
+    let shift_err = (got_mid0.0 - expected_mid0.0).hypot(got_mid0.1 - expected_mid0.1);
+    assert!(
+        shift_err < 2.5,
+        "Radiant-aligned meteor center {:?} deviated {:.2}px from expected {:?}",
+        got_mid0,
+        shift_err,
+        expected_mid0
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_meteor_stride_covers_all_frames() {
+    use tlstack_core::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
+
+    let tmp = std::env::temp_dir().join(format!("tlstack_meteor_stride_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    let out_dir = tmp.join("out");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let syn_cfg = SyntheticSceneConfig {
+        width: 520,
+        height: 340,
+        num_frames: 7,
+        rotation_per_frame_rad: 0.01,
+        radial_distortion_k1: -0.1,
+        noise_sigma: 0.014,
+        num_stars: 140,
+        satellite_frame: None,
+        num_hot_pixels: 0,
+    };
+    let mut seq = generate_synthetic_sequence(&syn_cfg);
+    // Inject meteor on frame 3, which is completely skipped by window_size=2, stride=4 ([0..2], [4..6])
+    inject_streak(
+        &mut seq.frames[3],
+        (160.0, 75.0),
+        (300.0, 130.0),
+        1.5,
+        [0.85, 0.95, 0.85],
+        true,
+        0,
+    );
+
+    let mut frame_paths = Vec::new();
+    for (i, img) in seq.frames.iter().enumerate() {
+        let p = in_dir.join(format!("s_{:03}.tif", i + 1));
+        save_image(img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        frame_paths.push(p);
+    }
+
+    let meteor_tiff_path = out_dir.join("stride_meteors.tif");
+    let mut cfg = StackConfig::default();
+    cfg.window_size = 2;
+    cfg.stride = 4;
+    cfg.edge_handling = EdgeHandling::FullWindowsOnly;
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.meteor_export = Some(MeteorExportConfig {
+        output_path: meteor_tiff_path.clone(),
+        sensitivity: MeteorSensitivity::Medium,
+        coord_mode: MeteorCoordMode::Original,
+    });
+
+    let report = process_sequence(
+        &frame_paths,
+        &out_dir,
+        Some(&seq.ground_truth_mask),
+        &[],
+        &[],
+        &cfg,
+        None,
+        |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(report.output_frames, 2);
+    let mr = report.meteor_report.expect("meteor report");
+    assert_eq!(mr.scanned_frames, 7, "Every input frame must be scanned even with stride > window");
+    assert_eq!(mr.layers_written, 1);
+    assert_eq!(mr.meteor_count, 1);
+    assert!(meteor_tiff_path.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_meteor_stride_catchup_and_unaligned_frames_stay_bounded() {
+    use tlstack_core::layered_tiff::parse_layered_tiff_tag37724;
+    use tlstack_core::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
+
+    let tmp = std::env::temp_dir().join(format!("tlstack_meteor_m1_m3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    let out_dir = tmp.join("out");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let syn_cfg = SyntheticSceneConfig {
+        width: 520,
+        height: 340,
+        num_frames: 12,
+        rotation_per_frame_rad: 0.008,
+        radial_distortion_k1: -0.08,
+        noise_sigma: 0.012,
+        num_stars: 140,
+        satellite_frame: None,
+        num_hot_pixels: 0,
+    };
+    let mut seq = generate_synthetic_sequence(&syn_cfg);
+    // Replace frame 4 with an unalignable blank cloudy frame
+    seq.frames[4] = LinearImage::new_zeroed(520, 340);
+    // Inject a full-frame diagonal meteor on skipped frame 7
+    inject_streak(
+        &mut seq.frames[7],
+        (40.0, 20.0),
+        (460.0, 210.0),
+        1.5,
+        [0.85, 0.95, 0.88],
+        true,
+        0,
+    );
+
+    let mut frame_paths = Vec::new();
+    for (i, img) in seq.frames.iter().enumerate() {
+        let p = in_dir.join(format!("c_{:03}.tif", i + 1));
+        save_image(img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        frame_paths.push(p);
+    }
+
+    let meteor_tiff_path = out_dir.join("m1_m3_check.tif");
+    let mut cfg = StackConfig::default();
+    cfg.window_size = 2;
+    cfg.stride = 5;
+    cfg.edge_handling = EdgeHandling::FullWindowsOnly;
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.meteor_export = Some(MeteorExportConfig {
+        output_path: meteor_tiff_path.clone(),
+        sensitivity: MeteorSensitivity::Medium,
+        coord_mode: MeteorCoordMode::Original,
+    });
+
+    let report = process_sequence(
+        &frame_paths,
+        &out_dir,
+        Some(&seq.ground_truth_mask),
+        &[],
+        &[],
+        &cfg,
+        None,
+        |_| {},
+    )
+    .unwrap();
+
+    let mr = report.meteor_report.expect("meteor report");
+    assert_eq!(mr.layers_written, 1, "Diagonal meteor on skipped frame 7 should produce 1 layer");
+    let raw = std::fs::read(&meteor_tiff_path).unwrap();
+    let parsed = parse_layered_tiff_tag37724(&raw).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].name, "[Meteor] c_008");
+    assert!(parsed[0].visible);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

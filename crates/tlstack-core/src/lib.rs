@@ -4,6 +4,8 @@ pub mod demosaic;
 pub mod error;
 pub mod image_buf;
 pub mod io;
+pub mod layered_tiff;
+pub mod meteor;
 pub mod pipeline;
 pub mod preset;
 pub mod stack;
@@ -22,6 +24,13 @@ pub use image_buf::{BayerImage, CfaPattern, DecodedFrame, LinearImage, SkyMask};
 pub use io::{
     decode_frame, discover_frames_in_dir, save_image, FfmpegVideoWriter, InputColorSpace,
     OutputFormat, OutputGamma, VideoCodec,
+};
+pub use layered_tiff::{
+    write_layered_tiff, write_layered_tiff_sparse, LayeredTiffLayer, SparseLayeredTiffLayer,
+    SparseRgbaSpan,
+};
+pub use meteor::{
+    MeteorCoordMode, MeteorExportConfig, MeteorReport, MeteorSensitivity, TrailClass,
 };
 pub use pipeline::{
     build_calibration_masters, plan_windows, preview_single_window,

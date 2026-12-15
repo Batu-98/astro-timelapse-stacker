@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 rayon.workspace = true
+flate2.workspace = true
 nalgebra.workspace = true
 tiff.workspace = true
 png.workspace = true

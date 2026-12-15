@@ -1,6 +1,7 @@
 use crate::align::AlignConfig;
 use crate::error::{Result, TlError};
 use crate::io::{InputColorSpace, OutputFormat, OutputGamma, VideoCodec};
+use crate::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
 use crate::pipeline::{EdgeHandling, StackConfig, VideoExportConfig};
 use crate::stack::{GroundMode, StackMode, StackParams};
 use crate::stars::StarDetectConfig;
@@ -55,6 +56,10 @@ pub struct StackPreset {
     pub video_codec: VideoCodec,
     pub video_fps: u32,
     pub video_filename: String,
+    pub enable_meteor_tiff: bool,
+    pub meteor_sensitivity: MeteorSensitivity,
+    pub meteor_align_to_ref: bool,
+    pub meteor_filename: String,
 }
 
 impl Default for StackPreset {
@@ -94,6 +99,26 @@ impl StackPreset {
                 "timelapse_stacked.mp4".to_string(),
             ),
         };
+        let (enable_meteor_tiff, meteor_sensitivity, meteor_align_to_ref, meteor_filename) =
+            match &cfg.meteor_export {
+                Some(m) => {
+                    let fname = m
+                        .output_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("meteors_layers.tif")
+                        .to_string();
+                    let align_ref = matches!(m.coord_mode, MeteorCoordMode::AlignedToReference { .. });
+                    (true, m.sensitivity, align_ref, fname)
+                }
+                None => (
+                    false,
+                    MeteorSensitivity::Medium,
+                    false,
+                    "meteors_layers.tif".to_string(),
+                ),
+            };
         Self {
             name: name.into(),
             window_size: cfg.window_size,
@@ -125,6 +150,10 @@ impl StackPreset {
             video_codec,
             video_fps,
             video_filename,
+            enable_meteor_tiff,
+            meteor_sensitivity,
+            meteor_align_to_ref,
+            meteor_filename,
         }
     }
 
@@ -154,6 +183,36 @@ impl StackPreset {
                 output_path,
                 fps: self.video_fps.max(1),
                 codec: self.video_codec,
+            })
+        } else {
+            None
+        };
+
+        let meteor_export = if self.enable_meteor_tiff {
+            let mut raw_name = self.meteor_filename.trim().to_string();
+            if raw_name.is_empty() {
+                raw_name = "meteors_layers.tif".to_string();
+            }
+            let lower = raw_name.to_ascii_lowercase();
+            if !lower.ends_with(".tif") && !lower.ends_with(".tiff") {
+                raw_name.push_str(".tif");
+            }
+            let p = PathBuf::from(&raw_name);
+            let resolved_path = if p.is_absolute() {
+                Some(p)
+            } else {
+                output_dir.map(|dir| dir.join(p))
+            };
+            resolved_path.map(|output_path| MeteorExportConfig {
+                output_path,
+                sensitivity: self.meteor_sensitivity,
+                coord_mode: if self.meteor_align_to_ref {
+                    MeteorCoordMode::AlignedToReference {
+                        ref_frame_index: None,
+                    }
+                } else {
+                    MeteorCoordMode::Original
+                },
             })
         } else {
             None
@@ -194,6 +253,7 @@ impl StackPreset {
             write_sequence: self.write_sequence,
             output_prefix: self.output_prefix.clone(),
             video_export,
+            meteor_export,
         }
     }
 
@@ -290,6 +350,10 @@ mod tests {
             window_size = 7
             enable_video = true
             video_codec = "ProRes422Hq"
+            enable_meteor_tiff = true
+            meteor_sensitivity = "High"
+            meteor_align_to_ref = true
+            meteor_filename = "perseids.tif"
         "#;
         let parsed = StackPreset::from_toml_str(partial).expect("parse partial TOML");
         assert_eq!(parsed.name, "Custom Night");
@@ -299,5 +363,12 @@ mod tests {
         assert_eq!(cfg.window_size, 7);
         let v = cfg.video_export.expect("video enabled");
         assert!(v.output_path.ends_with("timelapse_stacked.mov"));
+        let m = cfg.meteor_export.expect("meteor enabled");
+        assert!(m.output_path.ends_with("perseids.tif"));
+        assert_eq!(m.sensitivity, MeteorSensitivity::High);
+        assert!(matches!(
+            m.coord_mode,
+            MeteorCoordMode::AlignedToReference { ref_frame_index: None }
+        ));
     }
 }

@@ -178,10 +178,17 @@ pub fn generate_synthetic_sequence(cfg: &SyntheticSceneConfig) -> SyntheticSeque
             let (sx, sy) = distort(ux, uy);
 
             let rad = (s.sigma * 3.5).ceil() as i32;
-            let x0 = ((sx.floor() as i32) - rad).max(0) as u32;
-            let x1 = ((sx.ceil() as i32) + rad).min(w as i32 - 1) as u32;
-            let y0 = ((sy.floor() as i32) - rad).max(0) as u32;
-            let y1 = ((sy.ceil() as i32) + rad).min(h as i32 - 1) as u32;
+            let x0_i = ((sx.floor() as i32) - rad).max(0);
+            let x1_i = ((sx.ceil() as i32) + rad).min(w as i32 - 1);
+            let y0_i = ((sy.floor() as i32) - rad).max(0);
+            let y1_i = ((sy.ceil() as i32) + rad).min(h as i32 - 1);
+            if x1_i < x0_i || y1_i < y0_i {
+                continue;
+            }
+            let x0 = x0_i as u32;
+            let x1 = x1_i as u32;
+            let y0 = y0_i as u32;
+            let y1 = y1_i as u32;
             let inv_2s2 = 1.0 / (2.0 * s.sigma * s.sigma);
 
             for y in y0..=y1 {
