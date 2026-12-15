@@ -1,0 +1,14 @@
+[package]
+name = "tlstack-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tlstack"
+path = "src/main.rs"
+
+[dependencies]
+tlstack-core = { path = "../tlstack-core" }
+clap.workspace = true
+indicatif.workspace = true

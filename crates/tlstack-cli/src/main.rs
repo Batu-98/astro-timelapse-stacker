@@ -1,0 +1,495 @@
+use clap::{Parser, Subcommand, ValueEnum};
+use indicatif::{ProgressBar, ProgressStyle};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
+use tlstack_core::{
+    discover_frames_in_dir, process_sequence, save_image, EdgeHandling, GroundMode,
+    InputColorSpace, OutputFormat, OutputGamma, PresetStackMode, SkyMask, StackPreset, VideoCodec,
+    VideoExportConfig,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "tlstack",
+    version,
+    about = "Lightweight night-sky timelapse sliding-window astro stacker"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Stack a night-sky timelapse image sequence using a sliding window
+    Stack {
+        /// Directory containing input timelapse frames (RAW, TIFF, PNG, JPEG)
+        #[arg(short, long)]
+        input: PathBuf,
+
+        /// Output directory for stacked sequence frames
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Optional TOML preset file supplying base stacking settings
+        #[arg(long)]
+        preset: Option<PathBuf>,
+
+        /// Optional path to save the resolved stacking preset as a TOML file
+        #[arg(long)]
+        save_preset: Option<PathBuf>,
+
+        /// Number of consecutive frames to stack per output frame (>= 2, default: 3)
+        #[arg(short = 'n', long)]
+        window: Option<usize>,
+
+        /// Step between consecutive windows (1 = sliding window, N = disjoint chunks, default: 1)
+        #[arg(short, long)]
+        stride: Option<usize>,
+
+        /// Edge handling at sequence boundaries (default: full)
+        #[arg(long, value_enum)]
+        edge: Option<EdgeArg>,
+
+        /// Pixel stacking & outlier rejection mode (default: sigma)
+        #[arg(short, long, value_enum)]
+        mode: Option<ModeArg>,
+
+        /// Kappa multiplier for Kappa-Sigma clipping (default: 2.5)
+        #[arg(long)]
+        kappa: Option<f32>,
+
+        /// Foreground (ground) handling mode (default: window)
+        #[arg(short, long, value_enum)]
+        ground: Option<GroundArg>,
+
+        /// Optional grayscale PNG sky mask (white = sky, black = ground)
+        #[arg(long)]
+        mask: Option<PathBuf>,
+
+        /// Quick flat horizon line as fraction of height from top (e.g. 0.68 = top 68% sky)
+        #[arg(long)]
+        horizon: Option<f32>,
+
+        /// Sky mask boundary feather radius in pixels (default: 12.0)
+        #[arg(long)]
+        feather: Option<f32>,
+
+        /// Disable wide-angle local distortion mesh compensation
+        #[arg(long)]
+        no_local_mesh: bool,
+
+        /// Optional directory of dark calibration frames
+        #[arg(long)]
+        darks: Option<PathBuf>,
+
+        /// Optional directory of flat calibration frames
+        #[arg(long)]
+        flats: Option<PathBuf>,
+
+        /// Automatic hot/cold pixel sigma threshold (0 disables, default: 5.0)
+        #[arg(long)]
+        hot_pixel: Option<f32>,
+
+        /// Assumed color space for non-RAW inputs (TIFF/PNG/JPEG, default: srgb)
+        #[arg(long, value_enum)]
+        input_color: Option<InputColorArg>,
+
+        /// Output image sequence format (default: tiff16)
+        #[arg(short, long, value_enum)]
+        format: Option<FormatArg>,
+
+        /// Output transfer curve / gamma (default: srgb)
+        #[arg(long, value_enum)]
+        gamma: Option<GammaArg>,
+
+        /// Output exposure adjustment in EV stops (default: 0.0)
+        #[arg(long)]
+        exposure: Option<f32>,
+
+        /// Output filename prefix (default: stacked_)
+        #[arg(long)]
+        prefix: Option<String>,
+
+        /// Optional direct FFmpeg video output path (e.g. out.mp4 or out.mov)
+        #[arg(long)]
+        video: Option<PathBuf>,
+
+        /// Output video frame rate (when --video is set, default: 24)
+        #[arg(long)]
+        fps: Option<u32>,
+
+        /// Video codec (when --video is set, default: h264)
+        #[arg(long, value_enum)]
+        codec: Option<CodecArg>,
+
+        /// Skip writing individual image sequence files (only useful with --video)
+        #[arg(long)]
+        no_sequence: bool,
+    },
+
+    /// Generate a realistic synthetic night-sky timelapse dataset for testing
+    GenDemo {
+        /// Output directory for synthetic 16-bit TIFF frames and sky_mask.png
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Number of frames to generate
+        #[arg(short = 'n', long, default_value_t = 9)]
+        frames: usize,
+
+        /// Frame width in pixels
+        #[arg(long, default_value_t = 960)]
+        width: u32,
+
+        /// Frame height in pixels
+        #[arg(long, default_value_t = 600)]
+        height: u32,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum EdgeArg {
+    Full,
+    Keep,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ModeArg {
+    Sigma,
+    Mean,
+    Median,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GroundArg {
+    Window,
+    Reference,
+    AllSky,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum InputColorArg {
+    Srgb,
+    Linear,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FormatArg {
+    Tiff16,
+    Png16,
+    Jpeg8,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum GammaArg {
+    Srgb,
+    Rec709,
+    Linear,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CodecArg {
+    H264,
+    Hevc10,
+    Prores,
+}
+
+fn main() -> ExitCode {
+    tlstack_core::init_stderr_logger();
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> tlstack_core::Result<()> {
+    match cli.command {
+        Commands::GenDemo {
+            output,
+            frames,
+            width,
+            height,
+        } => {
+            std::fs::create_dir_all(&output)?;
+            let cfg = SyntheticSceneConfig {
+                width,
+                height,
+                num_frames: frames,
+                satellite_frame: Some(frames / 2),
+                ..Default::default()
+            };
+            println!(
+                "Generating {} synthetic night-sky frames ({}x{}) in {}...",
+                frames,
+                width,
+                height,
+                output.display()
+            );
+            let seq = generate_synthetic_sequence(&cfg);
+            for (i, img) in seq.frames.iter().enumerate() {
+                let path = output.join(format!("frame_{:04}.tif", i + 1));
+                save_image(img, &path, OutputFormat::Tiff16, OutputGamma::Srgb, 0.0)?;
+            }
+            let mask_path = output.join("sky_mask.png");
+            seq.ground_truth_mask.save_png(&mask_path)?;
+            println!(
+                "Done! Frames saved in {} (sky mask: {}).",
+                output.display(),
+                mask_path.display()
+            );
+            Ok(())
+        }
+        Commands::Stack {
+            input,
+            output,
+            preset,
+            save_preset,
+            window,
+            stride,
+            edge,
+            mode,
+            kappa,
+            ground,
+            mask,
+            horizon,
+            feather,
+            no_local_mesh,
+            darks,
+            flats,
+            hot_pixel,
+            input_color,
+            format,
+            gamma,
+            exposure,
+            prefix,
+            video,
+            fps,
+            codec,
+            no_sequence,
+        } => {
+            let mut active_preset = match preset {
+                Some(ref p) => StackPreset::load_from_file(p)?,
+                None => StackPreset::default(),
+            };
+
+            if let Some(w) = window {
+                active_preset.window_size = w;
+            }
+            if let Some(s) = stride {
+                active_preset.stride = s;
+            }
+            if let Some(e) = edge {
+                active_preset.edge_handling = match e {
+                    EdgeArg::Full => EdgeHandling::FullWindowsOnly,
+                    EdgeArg::Keep => EdgeHandling::KeepFrameCount,
+                };
+            }
+            if let Some(m) = mode {
+                active_preset.stack_mode = match m {
+                    ModeArg::Sigma => PresetStackMode::KappaSigma,
+                    ModeArg::Mean => PresetStackMode::Mean,
+                    ModeArg::Median => PresetStackMode::Median,
+                };
+            }
+            if let Some(k) = kappa {
+                active_preset.kappa = k;
+            }
+            if let Some(g) = ground {
+                active_preset.ground_mode = match g {
+                    GroundArg::Window => GroundMode::WindowStack,
+                    GroundArg::Reference => GroundMode::ReferenceOnly,
+                    GroundArg::AllSky => GroundMode::AllSky,
+                };
+            }
+            if let Some(f) = feather {
+                active_preset.mask_feather_px = f;
+            }
+            if no_local_mesh {
+                active_preset.enable_local_mesh = false;
+            }
+            if let Some(hp) = hot_pixel {
+                if hp > 0.0 {
+                    active_preset.enable_hot_pixel = true;
+                    active_preset.hot_pixel_sigma = hp;
+                } else {
+                    active_preset.enable_hot_pixel = false;
+                }
+            }
+            if let Some(ic) = input_color {
+                active_preset.input_color = match ic {
+                    InputColorArg::Srgb => InputColorSpace::Srgb,
+                    InputColorArg::Linear => InputColorSpace::Linear,
+                };
+            }
+            if let Some(fmt) = format {
+                active_preset.output_format = match fmt {
+                    FormatArg::Tiff16 => OutputFormat::Tiff16,
+                    FormatArg::Png16 => OutputFormat::Png16,
+                    FormatArg::Jpeg8 => OutputFormat::Jpeg8,
+                };
+            }
+            if let Some(gm) = gamma {
+                active_preset.output_gamma = match gm {
+                    GammaArg::Srgb => OutputGamma::Srgb,
+                    GammaArg::Rec709 => OutputGamma::Rec709,
+                    GammaArg::Linear => OutputGamma::Linear,
+                };
+            }
+            if let Some(ev) = exposure {
+                active_preset.exposure_stops = ev;
+            }
+            if let Some(pref) = prefix {
+                active_preset.output_prefix = pref;
+            }
+            if no_sequence {
+                active_preset.write_sequence = false;
+            }
+            if let Some(f) = fps {
+                active_preset.video_fps = f;
+            }
+            if let Some(c) = codec {
+                active_preset.video_codec = match c {
+                    CodecArg::H264 => VideoCodec::H264Mp4,
+                    CodecArg::Hevc10 => VideoCodec::Hevc10Mp4,
+                    CodecArg::Prores => VideoCodec::ProRes422Hq,
+                };
+            }
+            if let Some(ref vpath) = video {
+                active_preset.enable_video = true;
+                if let Some(fname) = vpath.file_name().and_then(|s| s.to_str()) {
+                    active_preset.video_filename = fname.to_string();
+                }
+            }
+
+            if let Some(save_path) = save_preset {
+                active_preset.save_to_file(&save_path)?;
+                println!("Saved preset to {}", save_path.display());
+            }
+
+            let mut cfg = active_preset.to_stack_config(Some(&output));
+            if let Some(vpath) = video {
+                cfg.video_export = Some(VideoExportConfig {
+                    output_path: vpath,
+                    fps: active_preset.video_fps.max(1),
+                    codec: active_preset.video_codec,
+                });
+            }
+
+            let frames = discover_frames_in_dir(&input)?;
+            if frames.is_empty() {
+                return Err(tlstack_core::TlError::InvalidConfig(format!(
+                    "No supported RAW/TIFF/PNG/JPEG images found in {}",
+                    input.display()
+                )));
+            }
+            let dark_paths = match darks {
+                Some(d) => discover_frames_in_dir(&d)?,
+                None => Vec::new(),
+            };
+            let flat_paths = match flats {
+                Some(f) => discover_frames_in_dir(&f)?,
+                None => Vec::new(),
+            };
+
+            let sky_mask = if let Some(mpath) = mask {
+                Some(SkyMask::load_png(&mpath)?)
+            } else if let Some(hfrac) = horizon {
+                let hfrac = hfrac.clamp(0.05, 0.98);
+                let y = hfrac * 1000.0;
+                Some(SkyMask::from_horizon_line(1000, 1000, y, y, 2.0))
+            } else {
+                None
+            };
+
+            println!(
+                "Timelapse Stacker: {} input frames | window={} stride={} | local_mesh={}",
+                frames.len(),
+                cfg.window_size,
+                cfg.stride,
+                cfg.align.enable_local_mesh
+            );
+
+            let pb = ProgressBar::new(frames.len() as u64);
+            pb.set_style(
+                ProgressStyle::with_template(
+                    "{spinner:.green} [{elapsed_precise}] [{bar:32.cyan/blue}] {pos}/{len} ({eta}) {msg}",
+                )
+                .unwrap()
+                .progress_chars("#>-"),
+            );
+
+            let report = process_sequence(
+                &frames,
+                &output,
+                sky_mask.as_ref(),
+                &dark_paths,
+                &flat_paths,
+                &cfg,
+                None,
+                |prog| {
+                    pb.set_length(prog.total_outputs as u64);
+                    pb.set_position(prog.completed_outputs as u64);
+                    let ram_part = prog
+                        .rss_mb
+                        .map(|mb| format!(" | RAM {:.0}MB", mb))
+                        .unwrap_or_default();
+                    if prog.alignment_failures > 0 {
+                        pb.set_message(format!(
+                            "{} | stars={} rms={:.2}px | skipped={}{}",
+                            prog.current_frame_name,
+                            prog.matched_stars,
+                            prog.rms_error_px,
+                            prog.alignment_failures,
+                            ram_part
+                        ));
+                    } else {
+                        pb.set_message(format!(
+                            "{} | stars={} rms={:.2}px{}",
+                            prog.current_frame_name, prog.matched_stars, prog.rms_error_px, ram_part
+                        ));
+                    }
+                },
+            )?;
+            pb.finish_with_message("Complete!");
+
+            let peak_ram = report
+                .peak_rss_mb
+                .map(|mb| format!(" | peak RAM={:.0} MB", mb))
+                .unwrap_or_default();
+            println!(
+                "Finished {} output frames in {:.2}s ({:.2} frames/s) | avg stars={:.1}, avg RMS={:.2}px | skipped={}{}",
+                report.output_frames,
+                report.elapsed_secs,
+                report.output_frames as f64 / report.elapsed_secs.max(1e-6),
+                report.avg_matched_stars,
+                report.avg_rms_error_px,
+                report.alignment_failures,
+                peak_ram
+            );
+            let t = report.stage_timings;
+            println!(
+                "Timings: cal_masters={:.2}s | decode+cal={:.2}s | demosaic={:.2}s | stars={:.2}s | align={:.2}s | stack={:.2}s | write={:.2}s",
+                t.calibration_masters_secs,
+                t.decode_calibrate_secs,
+                t.demosaic_secs,
+                t.star_detect_secs,
+                t.align_secs,
+                t.stack_secs,
+                t.write_secs
+            );
+            if report.alignment_failures > 0 {
+                eprintln!(
+                    "Warning: {} neighbor frame comparison(s) failed star alignment and were excluded from stacking.",
+                    report.alignment_failures
+                );
+            }
+            Ok(())
+        }
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "tlstack-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rayon.workspace = true
+nalgebra.workspace = true
+tiff.workspace = true
+png.workspace = true
+image.workspace = true
+rawler.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+log.workspace = true

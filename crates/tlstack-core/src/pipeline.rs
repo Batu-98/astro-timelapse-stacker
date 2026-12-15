@@ -1,0 +1,797 @@
+use crate::align::{align_stars, AlignConfig, StarTransform};
+use crate::calibration::{
+    build_master_dark_from_paths, build_master_flat_from_paths, calibrate_bayer, calibrate_rgb,
+    MasterDark, MasterFlat,
+};
+use crate::demosaic::demosaic_bayer;
+use crate::error::{Result, TlError};
+use crate::image_buf::{DecodedFrame, LinearImage, SkyMask};
+use crate::io::{
+    decode_frame, save_image, FfmpegVideoWriter, InputColorSpace, OutputFormat, OutputGamma,
+    VideoCodec,
+};
+use crate::stack::{stack_window, GroundMode, StackParams};
+use crate::stars::{detect_stars, Star, StarDetectConfig};
+use crate::sysinfo::process_memory_mb;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// How start/end boundary frames are handled when `window_size > 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EdgeHandling {
+    /// Only emit full windows of size `N`: yields `(M - N) / stride + 1` frames with uniform noise level.
+    FullWindowsOnly,
+    /// Emit an output frame centered on every stride step `0, stride, 2*stride, ...` by clamping the
+    /// window at sequence boundaries (keeps exact 1:1 frame count when `stride == 1`).
+    KeepFrameCount,
+}
+
+impl Default for EdgeHandling {
+    fn default() -> Self {
+        Self::FullWindowsOnly
+    }
+}
+
+/// Optional direct FFmpeg video export settings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VideoExportConfig {
+    pub output_path: PathBuf,
+    pub fps: u32,
+    pub codec: VideoCodec,
+}
+
+/// Complete configuration for a Timelapse Stacker job.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StackConfig {
+    /// Number of consecutive frames to stack per output frame (`N >= 2`).
+    pub window_size: usize,
+    /// Step between successive windows (`1` = smooth sliding window, `N` = disjoint chunks).
+    pub stride: usize,
+    /// Boundary behavior at the start/end of the sequence.
+    pub edge_handling: EdgeHandling,
+    /// Alignment & wide-angle local distortion mesh settings.
+    pub align: AlignConfig,
+    /// Star detection settings.
+    pub star_detect: StarDetectConfig,
+    /// Stacking & horizon blending settings.
+    pub stack: StackParams,
+    /// Feather radius in pixels applied to the Sky Mask before blending.
+    pub mask_feather_px: f32,
+    /// Automatic hot/cold pixel sigma threshold (`None` disables automatic removal).
+    pub hot_pixel_sigma: Option<f32>,
+    /// Assumed color space for non-RAW inputs (TIFF/PNG/JPEG).
+    pub input_color: InputColorSpace,
+    /// Output sequence format (16-bit TIFF, 16-bit PNG, or 8-bit JPEG).
+    pub output_format: OutputFormat,
+    /// Output transfer curve (sRGB, Rec.709, or Linear).
+    pub output_gamma: OutputGamma,
+    /// Optional output exposure adjustment in EV stops (default: 0.0).
+    pub exposure_stops: f32,
+    /// Whether to write image sequence files to `output_dir`.
+    pub write_sequence: bool,
+    /// Output filename prefix (e.g. `"stacked_"` -> `stacked_00001.tif`).
+    pub output_prefix: String,
+    /// Optional direct FFmpeg video export (streams stacked frames directly to ffmpeg).
+    pub video_export: Option<VideoExportConfig>,
+}
+
+impl Default for StackConfig {
+    fn default() -> Self {
+        Self {
+            window_size: 3,
+            stride: 1,
+            edge_handling: EdgeHandling::FullWindowsOnly,
+            align: AlignConfig::default(),
+            star_detect: StarDetectConfig::default(),
+            stack: StackParams::default(),
+            mask_feather_px: 12.0,
+            hot_pixel_sigma: Some(5.0),
+            input_color: InputColorSpace::Srgb,
+            output_format: OutputFormat::Tiff16,
+            output_gamma: OutputGamma::Srgb,
+            exposure_stops: 0.0,
+            write_sequence: true,
+            output_prefix: "stacked_".to_string(),
+            video_export: None,
+        }
+    }
+}
+
+/// Per-stage wall-clock timing breakdown collected during sequence processing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StageTimings {
+    pub calibration_masters_secs: f64,
+    pub decode_calibrate_secs: f64,
+    pub demosaic_secs: f64,
+    pub star_detect_secs: f64,
+    pub align_secs: f64,
+    pub stack_secs: f64,
+    pub write_secs: f64,
+}
+
+/// Real-time progress update sent to CLI / GUI observers.
+#[derive(Clone, Debug)]
+pub struct ProgressUpdate {
+    pub stage: String,
+    pub completed_outputs: usize,
+    pub total_outputs: usize,
+    pub current_frame_name: String,
+    pub matched_stars: usize,
+    pub rms_error_px: f32,
+    pub alignment_failures: usize,
+    pub elapsed_secs: f64,
+    pub frames_per_sec: f64,
+    pub eta_secs: Option<f64>,
+    pub rss_mb: Option<f64>,
+    pub peak_rss_mb: Option<f64>,
+}
+
+/// Summary report returned upon successful sequence processing.
+#[derive(Clone, Debug)]
+pub struct RunReport {
+    pub input_frames: usize,
+    pub output_frames: usize,
+    pub elapsed_secs: f64,
+    pub avg_matched_stars: f32,
+    pub avg_rms_error_px: f32,
+    pub alignment_failures: usize,
+    pub stage_timings: StageTimings,
+    pub peak_rss_mb: Option<f64>,
+    pub output_paths: Vec<PathBuf>,
+}
+
+/// Result of a fast single-window preview (for instant Before/After GUI inspection).
+#[derive(Clone, Debug)]
+pub struct PreviewResult {
+    pub reference_image: LinearImage,
+    pub stacked_image: LinearImage,
+    pub reference_stars: Vec<Star>,
+    pub avg_inliers: usize,
+    pub avg_rms_px: f32,
+    pub alignment_failures: usize,
+    pub elapsed_secs: f64,
+}
+
+/// Compute the list of `(window_start, window_end_exclusive, ref_idx_in_window)` specs for a sequence.
+pub fn plan_windows(
+    num_frames: usize,
+    window_size: usize,
+    stride: usize,
+    edge_handling: EdgeHandling,
+) -> Result<Vec<(usize, usize, usize)>> {
+    if window_size < 1 {
+        return Err(TlError::InvalidConfig("window_size must be >= 1".into()));
+    }
+    if stride < 1 {
+        return Err(TlError::InvalidConfig("stride must be >= 1".into()));
+    }
+    if num_frames == 0 {
+        return Err(TlError::InvalidConfig("No input frames provided".into()));
+    }
+    let mut windows = Vec::new();
+    match edge_handling {
+        EdgeHandling::FullWindowsOnly => {
+            if num_frames < window_size {
+                return Err(TlError::InvalidConfig(format!(
+                    "Need at least {} frames for window_size={}, found {}",
+                    window_size, window_size, num_frames
+                )));
+            }
+            let mut start = 0usize;
+            while start + window_size <= num_frames {
+                let end = start + window_size;
+                let ref_rel = window_size / 2;
+                windows.push((start, end, ref_rel));
+                start += stride;
+            }
+        }
+        EdgeHandling::KeepFrameCount => {
+            let half_left = window_size / 2;
+            let half_right = window_size - half_left - 1;
+            let mut center = 0usize;
+            while center < num_frames {
+                let start = center.saturating_sub(half_left);
+                let end = (center + half_right + 1).min(num_frames);
+                let ref_rel = center - start;
+                windows.push((start, end, ref_rel));
+                center += stride;
+            }
+        }
+    }
+    Ok(windows)
+}
+
+struct CachedFrame {
+    index: usize,
+    image: LinearImage,
+    stars: Vec<Star>,
+}
+
+fn decode_and_calibrate_frame_timed(
+    path: &Path,
+    dark: Option<&MasterDark>,
+    flat: Option<&MasterFlat>,
+    cfg: &StackConfig,
+) -> Result<(LinearImage, f64, f64)> {
+    let t_dc = Instant::now();
+    let decoded = decode_frame(path, cfg.input_color)?;
+    match decoded {
+        DecodedFrame::Bayer(mut bayer) => {
+            calibrate_bayer(&mut bayer, dark, flat, cfg.hot_pixel_sigma)?;
+            let dc_secs = t_dc.elapsed().as_secs_f64();
+            let t_dm = Instant::now();
+            let img = demosaic_bayer(&bayer);
+            let dm_secs = t_dm.elapsed().as_secs_f64();
+            Ok((img, dc_secs, dm_secs))
+        }
+        DecodedFrame::LinearRgb(mut rgb) => {
+            calibrate_rgb(&mut rgb, dark, flat, cfg.hot_pixel_sigma)?;
+            let dc_secs = t_dc.elapsed().as_secs_f64();
+            Ok((rgb, dc_secs, 0.0))
+        }
+    }
+}
+
+fn decode_and_calibrate_frame(
+    path: &Path,
+    dark: Option<&MasterDark>,
+    flat: Option<&MasterFlat>,
+    cfg: &StackConfig,
+) -> Result<LinearImage> {
+    Ok(decode_and_calibrate_frame_timed(path, dark, flat, cfg)?.0)
+}
+
+/// Load, calibrate, demosaic, and star-detect a single frame once.
+pub fn load_prepared_frame(
+    path: &Path,
+    dark: Option<&MasterDark>,
+    flat: Option<&MasterFlat>,
+    mask_for_stars: Option<&SkyMask>,
+    cfg: &StackConfig,
+) -> Result<(LinearImage, Vec<Star>)> {
+    let image = decode_and_calibrate_frame(path, dark, flat, cfg)?;
+    let stars = if cfg.window_size > 1 {
+        detect_stars(&image, mask_for_stars, &cfg.star_detect)
+    } else {
+        Vec::new()
+    };
+    Ok((image, stars))
+}
+
+/// Build Master Dark & Master Flat by streaming calibration files one at a time in bounded RAM.
+pub fn build_calibration_masters(
+    dark_paths: &[PathBuf],
+    flat_paths: &[PathBuf],
+    input_color: InputColorSpace,
+) -> Result<(Option<MasterDark>, Option<MasterFlat>)> {
+    let master_dark = if !dark_paths.is_empty() {
+        Some(build_master_dark_from_paths(dark_paths, input_color)?)
+    } else {
+        None
+    };
+
+    let master_flat = if !flat_paths.is_empty() {
+        Some(build_master_flat_from_paths(flat_paths, input_color)?)
+    } else {
+        None
+    };
+
+    Ok((master_dark, master_flat))
+}
+
+/// Stream-process an entire timelapse sequence using a bounded Ring Buffer of size `window_size`.
+/// Every input frame is decoded, calibrated, demosaiced, and star-detected **at most once**.
+pub fn process_sequence(
+    input_frames: &[PathBuf],
+    output_dir: &Path,
+    sky_mask: Option<&SkyMask>,
+    dark_paths: &[PathBuf],
+    flat_paths: &[PathBuf],
+    cfg: &StackConfig,
+    cancel: Option<Arc<AtomicBool>>,
+    mut on_progress: impl FnMut(ProgressUpdate),
+) -> Result<RunReport> {
+    let t0 = Instant::now();
+    let windows = plan_windows(
+        input_frames.len(),
+        cfg.window_size,
+        cfg.stride,
+        cfg.edge_handling,
+    )?;
+
+    if !cfg.write_sequence && cfg.video_export.is_none() {
+        return Err(TlError::InvalidConfig(
+            "No output enabled: enable image sequence output or specify a video export path."
+                .into(),
+        ));
+    }
+
+    let init_mem = process_memory_mb();
+    on_progress(ProgressUpdate {
+        stage: "Building calibration masters...".into(),
+        completed_outputs: 0,
+        total_outputs: windows.len(),
+        current_frame_name: String::new(),
+        matched_stars: 0,
+        rms_error_px: 0.0,
+        alignment_failures: 0,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+        frames_per_sec: 0.0,
+        eta_secs: None,
+        rss_mb: init_mem.map(|m| m.rss_mb),
+        peak_rss_mb: init_mem.map(|m| m.peak_rss_mb),
+    });
+    let t_cal = Instant::now();
+    let (master_dark, master_flat) =
+        build_calibration_masters(dark_paths, flat_paths, cfg.input_color)?;
+    let cal_secs = t_cal.elapsed().as_secs_f64();
+
+    let mut report = process_sequence_with_masters(
+        input_frames,
+        output_dir,
+        sky_mask,
+        master_dark.as_ref(),
+        master_flat.as_ref(),
+        cfg,
+        cancel,
+        on_progress,
+    )?;
+    report.stage_timings.calibration_masters_secs = cal_secs;
+    report.elapsed_secs = t0.elapsed().as_secs_f64();
+    Ok(report)
+}
+
+/// Stream-process a timelapse sequence using pre-built/cached `MasterDark` and `MasterFlat`.
+pub fn process_sequence_with_masters(
+    input_frames: &[PathBuf],
+    output_dir: &Path,
+    sky_mask: Option<&SkyMask>,
+    master_dark: Option<&MasterDark>,
+    master_flat: Option<&MasterFlat>,
+    cfg: &StackConfig,
+    cancel: Option<Arc<AtomicBool>>,
+    mut on_progress: impl FnMut(ProgressUpdate),
+) -> Result<RunReport> {
+    let t0 = Instant::now();
+    let windows = plan_windows(
+        input_frames.len(),
+        cfg.window_size,
+        cfg.stride,
+        cfg.edge_handling,
+    )?;
+
+    if !cfg.write_sequence && cfg.video_export.is_none() {
+        return Err(TlError::InvalidConfig(
+            "No output enabled: enable image sequence output or specify a video export path."
+                .into(),
+        ));
+    }
+
+    if cfg.write_sequence {
+        std::fs::create_dir_all(output_dir)?;
+    }
+
+    // Ring buffer keeps only the active window's frames in memory!
+    let mut ring: VecDeque<CachedFrame> = VecDeque::with_capacity(cfg.window_size + 1);
+    let mut prepared_mask: Option<SkyMask> = None;
+    let mut video_writer: Option<FfmpegVideoWriter> = None;
+    let mut output_paths = Vec::with_capacity(windows.len());
+    let mut total_inliers = 0usize;
+    let mut total_rms = 0.0f64;
+    let mut align_samples = 0usize;
+    let mut total_alignment_failures = 0usize;
+    let mut expected_dims: Option<(u32, u32)> = None;
+    let mut timings = StageTimings::default();
+
+    for (out_idx, &(win_start, win_end, ref_rel)) in windows.iter().enumerate() {
+        if let Some(flag) = &cancel {
+            if flag.load(Ordering::Relaxed) {
+                return Err(TlError::Cancelled);
+            }
+        }
+
+        // Evict frames that fell behind `win_start`
+        while let Some(front) = ring.front() {
+            if front.index < win_start {
+                ring.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        // Load any missing frames in `[win_start, win_end)`
+        for frame_idx in win_start..win_end {
+            if ring.iter().any(|c| c.index == frame_idx) {
+                continue;
+            }
+            if let Some(flag) = &cancel {
+                if flag.load(Ordering::Relaxed) {
+                    return Err(TlError::Cancelled);
+                }
+            }
+
+            let path = &input_frames[frame_idx];
+            let (image, dc_secs, dm_secs) =
+                decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg)?;
+            timings.decode_calibrate_secs += dc_secs;
+            timings.demosaic_secs += dm_secs;
+
+            match expected_dims {
+                None => {
+                    expected_dims = Some((image.width, image.height));
+                    if sky_mask.is_some() {
+                        prepared_mask = prepare_mask(sky_mask, image.width, image.height, cfg);
+                    }
+                    if let Some(vcfg) = &cfg.video_export {
+                        let t_vw = Instant::now();
+                        video_writer = Some(FfmpegVideoWriter::spawn(
+                            &vcfg.output_path,
+                            image.width,
+                            image.height,
+                            vcfg.fps,
+                            vcfg.codec,
+                            cfg.output_gamma,
+                            cfg.exposure_stops,
+                        )?);
+                        timings.write_secs += t_vw.elapsed().as_secs_f64();
+                    }
+                }
+                Some((ew, eh)) => {
+                    if image.width != ew || image.height != eh {
+                        return Err(TlError::DimensionMismatch {
+                            expected_w: ew,
+                            expected_h: eh,
+                            got_w: image.width,
+                            got_h: image.height,
+                        });
+                    }
+                }
+            }
+
+            // Detect stars only AFTER image dimensions are verified against prepared_mask
+            let t_sd = Instant::now();
+            let stars = if cfg.window_size > 1 {
+                detect_stars(&image, prepared_mask.as_ref(), &cfg.star_detect)
+            } else {
+                Vec::new()
+            };
+            timings.star_detect_secs += t_sd.elapsed().as_secs_f64();
+
+            ring.push_back(CachedFrame {
+                index: frame_idx,
+                image,
+                stars,
+            });
+        }
+
+        // Gather references for the current window from the ring buffer
+        let win_frames: Vec<&CachedFrame> = ring
+            .iter()
+            .filter(|c| c.index >= win_start && c.index < win_end)
+            .collect();
+        let ref_frame = win_frames[ref_rel];
+        let (w, h) = (ref_frame.image.width, ref_frame.image.height);
+
+        // Align every neighbor frame in the window to the center reference frame;
+        // frames that fail alignment are excluded rather than stacked unaligned.
+        let mut aligned_imgs: Vec<&LinearImage> = Vec::with_capacity(win_frames.len());
+        let mut aligned_transforms: Vec<StarTransform> = Vec::with_capacity(win_frames.len());
+        let mut aligned_ref_rel = 0usize;
+        let mut win_inliers_sum = 0usize;
+        let mut win_rms_sum = 0.0f32;
+        let mut win_neighbors = 0usize;
+        let mut win_alignment_failures = 0usize;
+
+        let t_align = Instant::now();
+        for (k, cf) in win_frames.iter().enumerate() {
+            if k == ref_rel {
+                aligned_ref_rel = aligned_imgs.len();
+                aligned_imgs.push(&cf.image);
+                aligned_transforms.push(StarTransform::identity());
+            } else {
+                match align_stars(&ref_frame.stars, &cf.stars, w, h, &cfg.align) {
+                    Ok(tf) => {
+                        win_inliers_sum += tf.inlier_count;
+                        win_rms_sum += tf.rms_error_px;
+                        win_neighbors += 1;
+                        aligned_imgs.push(&cf.image);
+                        aligned_transforms.push(tf);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Window {}: skipping unaligned frame {} (ref {}): {}",
+                            out_idx + 1,
+                            cf.index,
+                            ref_frame.index,
+                            e
+                        );
+                        win_alignment_failures += 1;
+                        total_alignment_failures += 1;
+                    }
+                }
+            }
+        }
+        timings.align_secs += t_align.elapsed().as_secs_f64();
+
+        let avg_inliers = if win_neighbors > 0 {
+            win_inliers_sum / win_neighbors
+        } else {
+            ref_frame.stars.len()
+        };
+        let avg_rms = if win_neighbors > 0 {
+            win_rms_sum / win_neighbors as f32
+        } else {
+            0.0
+        };
+        if win_neighbors > 0 {
+            total_inliers += win_inliers_sum;
+            total_rms += win_rms_sum as f64;
+            align_samples += win_neighbors;
+        }
+
+        let t_stack = Instant::now();
+        let stacked = stack_window(
+            &aligned_imgs,
+            &aligned_transforms,
+            aligned_ref_rel,
+            prepared_mask.as_ref(),
+            &cfg.stack,
+        );
+        timings.stack_secs += t_stack.elapsed().as_secs_f64();
+
+        let t_write = Instant::now();
+        if cfg.write_sequence {
+            let fname = format!(
+                "{}{:05}.{}",
+                cfg.output_prefix,
+                out_idx + 1,
+                cfg.output_format.extension()
+            );
+            let out_path = output_dir.join(fname);
+            save_image(
+                &stacked,
+                &out_path,
+                cfg.output_format,
+                cfg.output_gamma,
+                cfg.exposure_stops,
+            )?;
+            output_paths.push(out_path);
+        }
+
+        if let Some(vw) = video_writer.as_mut() {
+            vw.write_frame(&stacked)?;
+        }
+        timings.write_secs += t_write.elapsed().as_secs_f64();
+
+        let cur_name = input_frames[ref_frame.index]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        let completed = out_idx + 1;
+        let elapsed_secs = t0.elapsed().as_secs_f64();
+        let frames_per_sec = completed as f64 / elapsed_secs.max(1e-6);
+        let remaining = windows.len().saturating_sub(completed);
+        let eta_secs = if completed > 0 && remaining > 0 {
+            Some((remaining as f64) / frames_per_sec.max(1e-6))
+        } else if remaining == 0 {
+            Some(0.0)
+        } else {
+            None
+        };
+        let mem = process_memory_mb();
+
+        on_progress(ProgressUpdate {
+            stage: format!("Stacking window {}/{}", completed, windows.len()),
+            completed_outputs: completed,
+            total_outputs: windows.len(),
+            current_frame_name: cur_name,
+            matched_stars: avg_inliers,
+            rms_error_px: avg_rms,
+            alignment_failures: win_alignment_failures,
+            elapsed_secs,
+            frames_per_sec,
+            eta_secs,
+            rss_mb: mem.map(|m| m.rss_mb),
+            peak_rss_mb: mem.map(|m| m.peak_rss_mb),
+        });
+    }
+
+    if let Some(vw) = video_writer {
+        let t_finish = Instant::now();
+        vw.finish()?;
+        timings.write_secs += t_finish.elapsed().as_secs_f64();
+    }
+
+    let final_mem = process_memory_mb();
+    Ok(RunReport {
+        input_frames: input_frames.len(),
+        output_frames: windows.len(),
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+        avg_matched_stars: if align_samples > 0 {
+            total_inliers as f32 / align_samples as f32
+        } else {
+            0.0
+        },
+        avg_rms_error_px: if align_samples > 0 {
+            (total_rms / align_samples as f64) as f32
+        } else {
+            0.0
+        },
+        alignment_failures: total_alignment_failures,
+        stage_timings: timings,
+        peak_rss_mb: final_mem.map(|m| m.peak_rss_mb),
+        output_paths,
+    })
+}
+
+/// Fast single-window preview around `center_idx` (for GUI Before/After split inspection).
+pub fn preview_single_window(
+    input_frames: &[PathBuf],
+    center_idx: usize,
+    sky_mask: Option<&SkyMask>,
+    dark_paths: &[PathBuf],
+    flat_paths: &[PathBuf],
+    cfg: &StackConfig,
+) -> Result<PreviewResult> {
+    if cfg.window_size < 1 {
+        return Err(TlError::InvalidConfig("window_size must be >= 1".into()));
+    }
+    if input_frames.is_empty() {
+        return Err(TlError::InvalidConfig("No input frames provided".into()));
+    }
+    let (master_dark, master_flat) =
+        build_calibration_masters(dark_paths, flat_paths, cfg.input_color)?;
+    preview_single_window_with_masters(
+        input_frames,
+        center_idx,
+        sky_mask,
+        master_dark.as_ref(),
+        master_flat.as_ref(),
+        cfg,
+    )
+}
+
+/// Fast single-window preview around `center_idx` using pre-built/cached calibration masters.
+pub fn preview_single_window_with_masters(
+    input_frames: &[PathBuf],
+    center_idx: usize,
+    sky_mask: Option<&SkyMask>,
+    master_dark: Option<&MasterDark>,
+    master_flat: Option<&MasterFlat>,
+    cfg: &StackConfig,
+) -> Result<PreviewResult> {
+    let t0 = Instant::now();
+    if cfg.window_size < 1 {
+        return Err(TlError::InvalidConfig("window_size must be >= 1".into()));
+    }
+    if input_frames.is_empty() {
+        return Err(TlError::InvalidConfig("No input frames provided".into()));
+    }
+    let center = center_idx.min(input_frames.len() - 1);
+    let half_l = cfg.window_size / 2;
+    let start = center.saturating_sub(half_l);
+    let end = (start + cfg.window_size).min(input_frames.len());
+    let start = end.saturating_sub(cfg.window_size);
+    let ref_rel = center - start;
+
+    // Decode & calibrate center first to learn exact dimensions & prepare feathered mask
+    let center_img = decode_and_calibrate_frame(&input_frames[center], master_dark, master_flat, cfg)?;
+    let (w, h) = (center_img.width, center_img.height);
+    let prepared_mask = prepare_mask(sky_mask, w, h, cfg);
+    let mut center_img_opt = Some(center_img);
+
+    let mut loaded: Vec<(LinearImage, Vec<Star>)> = Vec::with_capacity(end - start);
+    for idx in start..end {
+        let img = if idx == center {
+            center_img_opt
+                .take()
+                .expect("center frame visited once in window")
+        } else {
+            let im = decode_and_calibrate_frame(&input_frames[idx], master_dark, master_flat, cfg)?;
+            if im.width != w || im.height != h {
+                return Err(TlError::DimensionMismatch {
+                    expected_w: w,
+                    expected_h: h,
+                    got_w: im.width,
+                    got_h: im.height,
+                });
+            }
+            im
+        };
+        let stars = if cfg.window_size > 1 {
+            detect_stars(&img, prepared_mask.as_ref(), &cfg.star_detect)
+        } else {
+            Vec::new()
+        };
+        loaded.push((img, stars));
+    }
+
+    let ref_stars = &loaded[ref_rel].1;
+    let mut aligned_imgs: Vec<&LinearImage> = Vec::with_capacity(loaded.len());
+    let mut aligned_transforms: Vec<StarTransform> = Vec::with_capacity(loaded.len());
+    let mut aligned_ref_rel = 0usize;
+    let mut sum_inliers = 0usize;
+    let mut sum_rms = 0.0f32;
+    let mut neighbors = 0usize;
+    let mut alignment_failures = 0usize;
+
+    for (k, (img, stars)) in loaded.iter().enumerate() {
+        if k == ref_rel {
+            aligned_ref_rel = aligned_imgs.len();
+            aligned_imgs.push(img);
+            aligned_transforms.push(StarTransform::identity());
+        } else {
+            match align_stars(ref_stars, stars, w, h, &cfg.align) {
+                Ok(tf) => {
+                    sum_inliers += tf.inlier_count;
+                    sum_rms += tf.rms_error_px;
+                    neighbors += 1;
+                    aligned_imgs.push(img);
+                    aligned_transforms.push(tf);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Preview: skipping unaligned frame {} (ref {}): {}",
+                        start + k,
+                        center,
+                        e
+                    );
+                    alignment_failures += 1;
+                }
+            }
+        }
+    }
+
+    let stacked = stack_window(
+        &aligned_imgs,
+        &aligned_transforms,
+        aligned_ref_rel,
+        prepared_mask.as_ref(),
+        &cfg.stack,
+    );
+    drop(aligned_imgs);
+    let (reference_image, reference_stars) = loaded.swap_remove(ref_rel);
+
+    Ok(PreviewResult {
+        reference_image,
+        stacked_image: stacked,
+        reference_stars,
+        avg_inliers: if neighbors > 0 {
+            sum_inliers / neighbors
+        } else {
+            0
+        },
+        avg_rms_px: if neighbors > 0 {
+            sum_rms / neighbors as f32
+        } else {
+            0.0
+        },
+        alignment_failures,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+    })
+}
+
+fn prepare_mask(
+    sky_mask: Option<&SkyMask>,
+    width: u32,
+    height: u32,
+    cfg: &StackConfig,
+) -> Option<SkyMask> {
+    if cfg.stack.ground_mode == GroundMode::AllSky {
+        return None;
+    }
+    sky_mask.map(|m| {
+        let resized = m.resized(width, height);
+        if cfg.mask_feather_px > 0.5 {
+            resized.feathered(cfg.mask_feather_px)
+        } else {
+            resized
+        }
+    })
+}

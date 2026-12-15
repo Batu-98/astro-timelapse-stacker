@@ -1,0 +1,36 @@
+use std::path::PathBuf;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum TlError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("Unsupported or unreadable image '{path}': {message}")]
+    ImageDecode { path: PathBuf, message: String },
+
+    #[error("Image encode failed for '{path}': {message}")]
+    ImageEncode { path: PathBuf, message: String },
+
+    #[error("Dimension mismatch: expected {expected_w}x{expected_h}, got {got_w}x{got_h}")]
+    DimensionMismatch {
+        expected_w: u32,
+        expected_h: u32,
+        got_w: u32,
+        got_h: u32,
+    },
+
+    #[error("Invalid configuration: {0}")]
+    InvalidConfig(String),
+
+    #[error("Alignment failed: {0}")]
+    Alignment(String),
+
+    #[error("Processing cancelled by user")]
+    Cancelled,
+
+    #[error("FFmpeg error: {0}")]
+    Ffmpeg(String),
+}
+
+pub type Result<T> = std::result::Result<T, TlError>;

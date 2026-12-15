@@ -1,0 +1,15 @@
+[package]
+name = "tlstack-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tlstack-gui"
+path = "src/main.rs"
+
+[dependencies]
+tlstack-core = { path = "../tlstack-core" }
+eframe.workspace = true
+rfd.workspace = true
+serde.workspace = true

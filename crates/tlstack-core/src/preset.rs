@@ -1,0 +1,303 @@
+use crate::align::AlignConfig;
+use crate::error::{Result, TlError};
+use crate::io::{InputColorSpace, OutputFormat, OutputGamma, VideoCodec};
+use crate::pipeline::{EdgeHandling, StackConfig, VideoExportConfig};
+use crate::stack::{GroundMode, StackMode, StackParams};
+use crate::stars::StarDetectConfig;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Flat representation of `StackMode` for safe TOML serialization without sub-tables.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PresetStackMode {
+    KappaSigma,
+    Mean,
+    Median,
+}
+
+impl Default for PresetStackMode {
+    fn default() -> Self {
+        Self::KappaSigma
+    }
+}
+
+/// Flat, human-editable TOML preset storing all `StackConfig` & video export settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StackPreset {
+    pub name: String,
+    pub window_size: usize,
+    pub stride: usize,
+    pub edge_handling: EdgeHandling,
+    pub stack_mode: PresetStackMode,
+    pub kappa: f32,
+    pub ground_mode: GroundMode,
+    pub bright_outlier_guard_n2: bool,
+    pub normalize_sky_brightness: bool,
+    pub mask_feather_px: f32,
+    pub enable_local_mesh: bool,
+    pub ransac_inlier_px: f32,
+    pub mesh_inlier_px: f32,
+    pub mesh_cols: usize,
+    pub mesh_rows: usize,
+    pub star_threshold_sigma: f32,
+    pub star_max_stars: usize,
+    pub star_min_mask_alpha: f32,
+    pub enable_hot_pixel: bool,
+    pub hot_pixel_sigma: f32,
+    pub input_color: InputColorSpace,
+    pub output_format: OutputFormat,
+    pub output_gamma: OutputGamma,
+    pub exposure_stops: f32,
+    pub write_sequence: bool,
+    pub output_prefix: String,
+    pub enable_video: bool,
+    pub video_codec: VideoCodec,
+    pub video_fps: u32,
+    pub video_filename: String,
+}
+
+impl Default for StackPreset {
+    fn default() -> Self {
+        let cfg = StackConfig::default();
+        Self::from_stack_config("Default", &cfg)
+    }
+}
+
+impl StackPreset {
+    /// Convert a `StackConfig` into a flat `StackPreset`.
+    pub fn from_stack_config(name: impl Into<String>, cfg: &StackConfig) -> Self {
+        let (stack_mode, kappa) = match cfg.stack.mode {
+            StackMode::KappaSigma { kappa } => (PresetStackMode::KappaSigma, kappa),
+            StackMode::Mean => (PresetStackMode::Mean, 2.5),
+            StackMode::Median => (PresetStackMode::Median, 2.5),
+        };
+        let (enable_hot_pixel, hot_pixel_sigma) = match cfg.hot_pixel_sigma {
+            Some(s) if s > 0.0 => (true, s),
+            _ => (false, 5.0),
+        };
+        let (enable_video, video_codec, video_fps, video_filename) = match &cfg.video_export {
+            Some(v) => {
+                let fname = v
+                    .output_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("timelapse_stacked.mp4")
+                    .to_string();
+                (true, v.codec, v.fps.max(1), fname)
+            }
+            None => (
+                false,
+                VideoCodec::H264Mp4,
+                24,
+                "timelapse_stacked.mp4".to_string(),
+            ),
+        };
+        Self {
+            name: name.into(),
+            window_size: cfg.window_size,
+            stride: cfg.stride,
+            edge_handling: cfg.edge_handling,
+            stack_mode,
+            kappa,
+            ground_mode: cfg.stack.ground_mode,
+            bright_outlier_guard_n2: cfg.stack.bright_outlier_guard_n2,
+            normalize_sky_brightness: cfg.stack.normalize_sky_brightness,
+            mask_feather_px: cfg.mask_feather_px,
+            enable_local_mesh: cfg.align.enable_local_mesh,
+            ransac_inlier_px: cfg.align.ransac_inlier_px,
+            mesh_inlier_px: cfg.align.mesh_inlier_px,
+            mesh_cols: cfg.align.mesh_cols,
+            mesh_rows: cfg.align.mesh_rows,
+            star_threshold_sigma: cfg.star_detect.threshold_sigma,
+            star_max_stars: cfg.star_detect.max_stars,
+            star_min_mask_alpha: cfg.star_detect.min_mask_alpha,
+            enable_hot_pixel,
+            hot_pixel_sigma,
+            input_color: cfg.input_color,
+            output_format: cfg.output_format,
+            output_gamma: cfg.output_gamma,
+            exposure_stops: cfg.exposure_stops,
+            write_sequence: cfg.write_sequence,
+            output_prefix: cfg.output_prefix.clone(),
+            enable_video,
+            video_codec,
+            video_fps,
+            video_filename,
+        }
+    }
+
+    /// Resolve this preset into a `StackConfig`, placing any enabled video inside `output_dir`
+    /// (unless `video_filename` is already an absolute path).
+    pub fn to_stack_config(&self, output_dir: Option<&Path>) -> StackConfig {
+        let mode = match self.stack_mode {
+            PresetStackMode::KappaSigma => StackMode::KappaSigma { kappa: self.kappa },
+            PresetStackMode::Mean => StackMode::Mean,
+            PresetStackMode::Median => StackMode::Median,
+        };
+        let video_export = if self.enable_video {
+            let mut raw_name = self.video_filename.trim().to_string();
+            if raw_name.is_empty() {
+                raw_name = "timelapse_stacked.mp4".to_string();
+            }
+            if self.video_codec == VideoCodec::ProRes422Hq && !raw_name.ends_with(".mov") {
+                raw_name = format!("{}.mov", raw_name.trim_end_matches(".mp4"));
+            }
+            let p = PathBuf::from(&raw_name);
+            let resolved_path = if p.is_absolute() {
+                Some(p)
+            } else {
+                output_dir.map(|dir| dir.join(p))
+            };
+            resolved_path.map(|output_path| VideoExportConfig {
+                output_path,
+                fps: self.video_fps.max(1),
+                codec: self.video_codec,
+            })
+        } else {
+            None
+        };
+
+        StackConfig {
+            window_size: self.window_size,
+            stride: self.stride,
+            edge_handling: self.edge_handling,
+            align: AlignConfig {
+                enable_local_mesh: self.enable_local_mesh,
+                ransac_inlier_px: self.ransac_inlier_px,
+                mesh_inlier_px: self.mesh_inlier_px,
+                mesh_cols: self.mesh_cols,
+                mesh_rows: self.mesh_rows,
+            },
+            star_detect: StarDetectConfig {
+                threshold_sigma: self.star_threshold_sigma,
+                max_stars: self.star_max_stars,
+                min_mask_alpha: self.star_min_mask_alpha,
+            },
+            stack: StackParams {
+                mode,
+                ground_mode: self.ground_mode,
+                bright_outlier_guard_n2: self.bright_outlier_guard_n2,
+                normalize_sky_brightness: self.normalize_sky_brightness,
+            },
+            mask_feather_px: self.mask_feather_px,
+            hot_pixel_sigma: if self.enable_hot_pixel && self.hot_pixel_sigma > 0.0 {
+                Some(self.hot_pixel_sigma)
+            } else {
+                None
+            },
+            input_color: self.input_color,
+            output_format: self.output_format,
+            output_gamma: self.output_gamma,
+            exposure_stops: self.exposure_stops,
+            write_sequence: self.write_sequence,
+            output_prefix: self.output_prefix.clone(),
+            video_export,
+        }
+    }
+
+    pub fn to_toml_string(&self) -> Result<String> {
+        toml::to_string_pretty(self)
+            .map_err(|e| TlError::InvalidConfig(format!("Failed to serialize preset TOML: {e}")))
+    }
+
+    pub fn from_toml_str(s: &str) -> Result<Self> {
+        toml::from_str(s)
+            .map_err(|e| TlError::InvalidConfig(format!("Failed to parse preset TOML: {e}")))
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let body = self.to_toml_string()?;
+        std::fs::write(path, body)?;
+        Ok(())
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let body = std::fs::read_to_string(path)?;
+        Self::from_toml_str(&body)
+    }
+
+    /// Built-in presets tailored for common night-sky timelapse workflows.
+    pub fn builtin_presets() -> Vec<StackPreset> {
+        vec![
+            StackPreset {
+                name: "Milky Way Smooth (N=5, Sigma)".to_string(),
+                window_size: 5,
+                stride: 1,
+                stack_mode: PresetStackMode::KappaSigma,
+                kappa: 2.5,
+                ground_mode: GroundMode::WindowStack,
+                ..Default::default()
+            },
+            StackPreset {
+                name: "Fast 2-Frame Clean (N=2, Mean)".to_string(),
+                window_size: 2,
+                stride: 1,
+                stack_mode: PresetStackMode::Mean,
+                ground_mode: GroundMode::WindowStack,
+                ..Default::default()
+            },
+            StackPreset {
+                name: "Windy Foreground (N=5, Ref Ground)".to_string(),
+                window_size: 5,
+                stride: 1,
+                stack_mode: PresetStackMode::KappaSigma,
+                kappa: 2.5,
+                ground_mode: GroundMode::ReferenceOnly,
+                ..Default::default()
+            },
+            StackPreset {
+                name: "10-bit HEVC Video Only (N=5)".to_string(),
+                window_size: 5,
+                stride: 1,
+                stack_mode: PresetStackMode::KappaSigma,
+                kappa: 2.5,
+                ground_mode: GroundMode::WindowStack,
+                output_gamma: OutputGamma::Rec709,
+                write_sequence: false,
+                enable_video: true,
+                video_codec: VideoCodec::Hevc10Mp4,
+                video_fps: 24,
+                video_filename: "timelapse_stacked.mp4".to_string(),
+                ..Default::default()
+            },
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_preset_toml_roundtrip_and_partial_defaults() {
+        let presets = StackPreset::builtin_presets();
+        assert_eq!(presets.len(), 4);
+        for p in &presets {
+            let s = p.to_toml_string().expect("serialize preset");
+            let parsed = StackPreset::from_toml_str(&s).expect("parse preset");
+            assert_eq!(p, &parsed);
+        }
+
+        let partial = r#"
+            name = "Custom Night"
+            window_size = 7
+            enable_video = true
+            video_codec = "ProRes422Hq"
+        "#;
+        let parsed = StackPreset::from_toml_str(partial).expect("parse partial TOML");
+        assert_eq!(parsed.name, "Custom Night");
+        assert_eq!(parsed.window_size, 7);
+        assert_eq!(parsed.stride, 1);
+        let cfg = parsed.to_stack_config(Some(Path::new("/tmp/out")));
+        assert_eq!(cfg.window_size, 7);
+        let v = cfg.video_export.expect("video enabled");
+        assert!(v.output_path.ends_with("timelapse_stacked.mov"));
+    }
+}

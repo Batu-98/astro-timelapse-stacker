@@ -1,0 +1,103 @@
+# Astro Timelapse Stacker
+
+Lightweight, multi-threaded **night-sky timelapse sliding-window astro stacker** written in pure Rust (`tlstack-core`, `tlstack` CLI, and `tlstack-gui` native desktop app).
+
+Designed to combine **Sequator-class astronomical stacking** (sub-pixel star alignment, wide-angle local lens distortion mesh, freeze-ground horizon masking, kappa-sigma satellite/airplane trail rejection, and pre-demosaic Dark/Flat/Hot-Pixel calibration) with a **bounded-RAM Ring-Buffer sliding-window pipeline** so every input RAW/TIFF frame is decoded only once.
+
+## Key Features
+
+- **Sliding-Window & Block Stacking**: Configurable window size $N \ge 2$ and stride $S \ge 1$ (`stride = 1` keeps smooth timelapse motion; `stride = N` creates disjoint chunks), with `FullWindowsOnly` or `KeepFrameCount` edge handling.
+- **Ring-Buffer Streaming Engine**: Each frame is decoded, calibrated, demosaiced, and star-detected **exactly once**, keeping peak RAM tightly bounded even on 500+ frame 24–60 MP RAW sequences.
+- **RAW + Standard Image Support**: Reads CR2, CR3, ARW, NEF, DNG, RAF, ORF, RW2, and 16-bit TIFF/PNG/JPEG (auto-deduplicating RAW+JPEG pairs); outputs 16-bit TIFF, 16-bit PNG, or 8-bit JPEG with selectable `sRGB`, `Rec.709`, or `Linear` transfer curve.
+- **Pre-Demosaic Calibration**: Streaming Master Dark, channel-normalized Master Flat, and star-preserving Hot/Cold Pixel removal directly on Bayer CFA sensor data before Malvar-He-Cutler demosaicing.
+- **Star Alignment + Wide-Angle Local Distortion Compensation**:
+  - Masked sub-pixel star detection (grid-bucketed across center & corners)
+  - Geometric triangle-hash + proximity RANSAC projective Homography (`3×3`)
+  - Regularized 2D local displacement mesh (`16×12`) to correct corner star curvature on 14mm–24mm wide-angle lenses
+- **Freeze Ground + Anti-Ghosting Horizon Warp**: Warps the Sky Mask alongside each neighbor frame so foreground mountain/tree pixels are never pulled into the sky stack (`WindowStack`, `ReferenceOnly`, or `AllSky` modes + configurable Gaussian feathering).
+- **Airplane / Satellite Trail Removal**: Robust MAD-based **Kappa-Sigma Clipping** (plus optional $N=2$ bright-streak guard & per-window sky brightness normalization for twilight/moonrise transitions).
+- **Direct FFmpeg Video Export**: Streams 16-bit `rgb48le` frames directly to `ffmpeg` stdin with proper BT.709 color tags for H.264 MP4, 10-bit HEVC MP4, or Apple ProRes 422 HQ `.mov` without intermediate temp files.
+- **TOML Presets & Multi-Folder Batch Queue**: Save/load `.toml` stacking presets in both CLI and GUI, use built-in presets, and queue multiple sequence folders with shared calibration-master caching.
+- **Lightweight Native Desktop GUI (`egui`)**:
+  - Drag-and-drop folders, collapsible **Frames** list with per-frame enable/disable and live active-window (`[W]`) highlight
+  - Interactive Sky Mask brush / eraser / straight horizon line with 15-step **Undo (`Ctrl+Z`)** and PNG import/export
+  - Live **Original / Split / Stacked** preview with a directly draggable canvas divider, cursor-centered zoom, true `100%` (1:1 pixel) view, live FPS/ETA/RAM monitor, and `New Session` / `Reset` workflow
+
+## Workspace Layout
+
+- `crates/tlstack-core` — Pure Rust astro-stacking & streaming pipeline library
+- `crates/tlstack-cli` — Command-line tool (`tlstack`) for batch/scripted runs, TOML presets & synthetic demo generation
+- `crates/tlstack-gui` — Lightweight native desktop GUI (`tlstack-gui`)
+
+## Prerequisites
+
+- **Rust** toolchain (`1.80+` recommended)
+- **FFmpeg** on `PATH` (optional — only required for direct `--video` / GUI video export)
+
+## Quick Start
+
+### Build Release Binaries
+
+```bash
+cargo build --release
+```
+
+Produces:
+- `target/release/tlstack` (`.exe` on Windows) — CLI
+- `target/release/tlstack-gui` (`.exe` on Windows) — Native Desktop GUI
+
+### Run Automated Verification Tests
+
+```bash
+cargo test --release --workspace
+```
+
+### CLI Usage Examples
+
+Generate a synthetic night-sky timelapse (rotating stars, wide-angle distortion, mountain ridge, noise, hot pixels, and a satellite trail):
+
+```bash
+tlstack gen-demo --output ./demo_in --frames 9
+```
+
+Stack 5 consecutive frames with a sliding window (`stride=1`), Kappa-Sigma trail rejection, Freeze Ground mask, and direct H.264 MP4 video export:
+
+```bash
+tlstack stack \
+  --input ./demo_in \
+  --output ./demo_out \
+  --window 5 \
+  --stride 1 \
+  --mode sigma \
+  --ground window \
+  --mask ./demo_in/sky_mask.png \
+  --feather 12 \
+  --format tiff16 \
+  --gamma srgb \
+  --video ./demo_out/timelapse.mp4 \
+  --fps 24
+```
+
+Save and reuse a TOML preset (any CLI flag overrides the preset):
+
+```bash
+tlstack stack --input ./demo_in --output ./demo_out --window 5 --save-preset ./milkyway.toml
+tlstack stack --input ./night2 --output ./night2_out --preset ./milkyway.toml --window 3
+```
+
+### GUI Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `←` / `→` | Previous / Next frame |
+| `Space` | Run Window Preview / cycle Original → Split → Stacked |
+| `F` / `1` | Fit to viewport / 100% (1:1 pixels) — or double-click in Pan mode |
+| `P` / `B` / `E` / `H` | Pan / Paint Sky / Erase Ground / Horizon Line |
+| `[` / `]` | Decrease / Increase brush size |
+| `M` | Toggle Sky Mask overlay |
+| `Ctrl+Z` | Undo last Sky Mask edit |
+| Middle / Right-drag | Pan viewport with any tool active |
+
+## License
+
+Licensed under the [MIT License](LICENSE).

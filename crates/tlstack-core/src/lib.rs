@@ -1,0 +1,74 @@
+pub mod align;
+pub mod calibration;
+pub mod demosaic;
+pub mod error;
+pub mod image_buf;
+pub mod io;
+pub mod pipeline;
+pub mod preset;
+pub mod stack;
+pub mod stars;
+pub mod synthetic;
+pub mod sysinfo;
+pub mod warp;
+
+pub use align::{align_stars, AlignConfig, LocalMesh, StarTransform};
+pub use calibration::{
+    build_master_dark, build_master_dark_from_paths, build_master_flat,
+    build_master_flat_from_paths, MasterDark, MasterFlat,
+};
+pub use error::{Result, TlError};
+pub use image_buf::{BayerImage, CfaPattern, DecodedFrame, LinearImage, SkyMask};
+pub use io::{
+    decode_frame, discover_frames_in_dir, save_image, FfmpegVideoWriter, InputColorSpace,
+    OutputFormat, OutputGamma, VideoCodec,
+};
+pub use pipeline::{
+    build_calibration_masters, plan_windows, preview_single_window,
+    preview_single_window_with_masters, process_sequence, process_sequence_with_masters,
+    EdgeHandling, PreviewResult, ProgressUpdate, RunReport, StackConfig, StageTimings,
+    VideoExportConfig,
+};
+pub use preset::{PresetStackMode, StackPreset};
+pub use stack::{stack_window, GroundMode, StackMode, StackParams};
+pub use stars::{detect_stars, Star, StarDetectConfig};
+pub use sysinfo::{process_memory_mb, ProcessMemoryMb};
+
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[{}] {}", record.level(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static STDERR_LOGGER: StderrLogger = StderrLogger;
+
+/// Initialize a minimal stderr logger for CLI/GUI binaries (idempotent).
+/// Defaults to `Warn` unless `RUST_LOG` specifies `error|warn|info|debug|trace|off`.
+pub fn init_stderr_logger() {
+    let level = match std::env::var("RUST_LOG")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "off" => log::LevelFilter::Off,
+        "error" => log::LevelFilter::Error,
+        "info" => log::LevelFilter::Info,
+        "debug" => log::LevelFilter::Debug,
+        "trace" => log::LevelFilter::Trace,
+        _ => log::LevelFilter::Warn,
+    };
+    if log::set_logger(&STDERR_LOGGER).is_ok() {
+        log::set_max_level(level);
+    }
+}
