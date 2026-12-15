@@ -4,9 +4,35 @@ Lightweight, multi-threaded **night-sky timelapse sliding-window astro stacker**
 
 Designed to combine **Sequator-class astronomical stacking** (sub-pixel star alignment, wide-angle local lens distortion mesh, freeze-ground horizon masking, kappa-sigma satellite/airplane trail rejection, and pre-demosaic Dark/Flat/Hot-Pixel calibration) with a **bounded-RAM Ring-Buffer sliding-window pipeline** so every input RAW/TIFF frame is decoded only once.
 
+## How Does Sliding-Window Stacking Work? (The Simple Version)
+
+Shooting a night-sky timelapse usually forces an annoying trade-off:
+- **Using single photos as-is** leaves you with grainy, noisy frames — and any passing airplane or satellite leaves an ugly streak.
+- **Traditional astro stacking** merges *all* 300 photos into **1** clean still image — great for a single wallpaper, useless for a moving timelapse video.
+
+**Sliding-window stacking** gives you the best of both worlds. Instead of squashing all 300 photos into 1 image, it slides a small "window" across your sequence and blends just a few neighboring photos for **each** output frame:
+
+```text
+Your raw photos:   [ 1 ]  [ 2 ]  [ 3 ]  [ 4 ]  [ 5 ]  [ 6 ]  ...
+
+Output frame 1  <-  stack [ 1, 2, 3 ]
+Output frame 2  <-     stack [ 2, 3, 4 ]
+Output frame 3  <-        stack [ 3, 4, 5 ]
+Output frame 4  <-           stack [ 4, 5, 6 ]
+```
+
+- **Why the stars stay sharp:** Between frames `1`, `2`, and `3`, the Earth rotates slightly, so the stars shift. For every window, Astro Timelapse Stacker aligns the stars from neighboring frames onto the middle frame before blending — while keeping the landscape/horizon frozen in place.
+- **Why noise & airplanes disappear:** Random sensor grain and fast-moving airplane or satellite streaks only show up in a single frame of the window, so blending the window cancels them out automatically.
+- **What `Window Size (N)` and `Stride` mean:**
+  - **`Window Size (N)`** = how many neighboring photos are stacked for each output frame (e.g., `N = 3` or `5`; higher = cleaner sky).
+  - **`Stride (S)`** = how many frames the window jumps forward each step:
+    - `stride = 1` *(Sliding)*: `[1,2,3]`, `[2,3,4]`, `[3,4,5]` — keeps your timelapse smooth and nearly full length.
+    - `stride = N` *(Blocks)*: `[1,2,3]`, `[4,5,6]`, `[7,8,9]` — groups frames into non-overlapping blocks for a shorter, faster timelapse.
+- **Why it stays fast and light on RAM:** Notice photo `3` is reused across three different windows above. Instead of decoding that huge RAW file three times, the built-in **ring buffer** decodes it once, holds only the small active window in memory, and frees old frames as soon as the window moves past them.
+
 ## Key Features
 
-- **Sliding-Window & Block Stacking**: Configurable window size $N \ge 2$ and stride $S \ge 1$ (`stride = 1` keeps smooth timelapse motion; `stride = N` creates disjoint chunks), with `FullWindowsOnly` or `KeepFrameCount` edge handling.
+- **Sliding-Window & Block Stacking**: Configurable window size (`N >= 2`) and stride (`S >= 1`), with `FullWindowsOnly` or `KeepFrameCount` edge handling.
 - **Ring-Buffer Streaming Engine**: Each frame is decoded, calibrated, demosaiced, and star-detected **exactly once**, keeping peak RAM tightly bounded even on 500+ frame 24–60 MP RAW sequences.
 - **RAW + Standard Image Support**: Reads CR2, CR3, ARW, NEF, DNG, RAF, ORF, RW2, and 16-bit TIFF/PNG/JPEG (auto-deduplicating RAW+JPEG pairs); outputs 16-bit TIFF, 16-bit PNG, or 8-bit JPEG with selectable `sRGB`, `Rec.709`, or `Linear` transfer curve.
 - **Pre-Demosaic Calibration**: Streaming Master Dark, channel-normalized Master Flat, and star-preserving Hot/Cold Pixel removal directly on Bayer CFA sensor data before Malvar-He-Cutler demosaicing.
