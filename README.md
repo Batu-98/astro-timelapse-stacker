@@ -43,6 +43,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - **Freeze Ground + Anti-Ghosting Horizon Warp**: Warps the Sky Mask alongside each neighbor frame so foreground mountain/tree pixels are never pulled into the sky stack (`WindowStack`, `ReferenceOnly`, or `AllSky` modes + configurable Gaussian feathering).
 - **Airplane / Satellite Trail Removal**: Robust MAD-based **Kappa-Sigma Clipping** (plus optional $N=2$ bright-streak guard & per-window sky brightness normalization for twilight/moonrise transitions).
 - **Direct FFmpeg Video Export**: Streams 16-bit `rgb48le` frames directly to `ffmpeg` stdin with proper BT.709 color tags for H.264 MP4, 10-bit HEVC MP4, or Apple ProRes 422 HQ `.mov` without intermediate temp files.
+- **Bonus Meteor Trails (Photoshop Layered TIFF)**: Automatically scans every frame for bright linear trails and exports **only frames containing trails** into a single Photoshop-compatible 16-bit RGBA Layered TIFF (`Tag 37724` / `Lr16` — compatible with Photoshop, Affinity Photo, GIMP, and Krita) with transparent backgrounds, visible-by-default layers, non-destructive `[Meteor]` / `[Plane?]` / `[Sat?]` layer labels, optional **Align to Reference (Radiant)** star-warping, and a **Meteor-Only** scan mode.
 - **TOML Presets & Multi-Folder Batch Queue**: Save/load `.toml` stacking presets in both CLI and GUI, use built-in presets, and queue multiple sequence folders with shared calibration-master caching.
 - **Lightweight Native Desktop GUI (`egui`)**:
   - Drag-and-drop folders, collapsible **Frames** list with per-frame enable/disable and live active-window (`[W]`) highlight
@@ -109,6 +110,17 @@ Save and reuse a TOML preset (any CLI flag overrides the preset):
 ```bash
 tlstack stack --input ./demo_in --output ./demo_out --window 5 --save-preset ./milkyway.toml
 tlstack stack --input ./night2 --output ./night2_out --preset ./milkyway.toml --window 3
+```
+
+Bonus Meteor Trails scan (no stacked frames written, star-aligned to a single reference sky frame):
+
+```bash
+tlstack stack \
+  --input ./perseids_raw \
+  --output ./perseids_out \
+  --horizon 0.8 \
+  --meteor-only \
+  --meteor-align reference
 ```
 
 ### GUI Keyboard Shortcuts
