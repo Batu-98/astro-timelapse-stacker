@@ -124,6 +124,14 @@ tlstack stack --input ./night2 --output ./night2_out --preset ./milkyway.toml --
 | `Ctrl+Z` | Undo last Sky Mask edit |
 | Middle / Right-drag | Pan viewport with any tool active |
 
+## Support
+
+If you find **Astro Timelapse Stacker** useful for your night-sky timelapses and want to support ongoing development, consider buying me a coffee!
+
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/batuhanozmen)
+
+https://buymeacoffee.com/batuhanozmen
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
