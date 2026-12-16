@@ -157,14 +157,10 @@ impl TlStackApp {
         }
         if menu_item(ui, ph::BOOK_OPEN, "How Sliding-Window Stacking Works", "", true) {
             let url = format!("{REPO_URL}#how-does-sliding-window-stacking-work-the-simple-version");
-            if let Err(e) = open_url(&url) {
-                self.notify(ToastKind::Error, e);
-            }
+            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
         }
         if menu_item(ui, ph::GITHUB_LOGO, "GitHub / Report an Issue", "", true) {
-            if let Err(e) = open_url(&format!("{REPO_URL}/issues")) {
-                self.notify(ToastKind::Error, e);
-            }
+            ui.ctx().open_url(egui::OpenUrl::new_tab(format!("{REPO_URL}/issues")));
         }
         ui.separator();
         if menu_item(ui, ph::INFO, "About", "", true) {

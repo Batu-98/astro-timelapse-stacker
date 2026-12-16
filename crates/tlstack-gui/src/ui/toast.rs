@@ -77,11 +77,12 @@ impl ToastQueue {
         while self.toasts.len() > MAX_VISIBLE {
             // Oldest non-sticky first, then the oldest sticky message without actions.
             // Run results (toasts with actions) go only if nothing else is left.
-            let idx = self
-                .toasts
+            // The toast just pushed (last) is never the one evicted.
+            let older = &self.toasts[..self.toasts.len() - 1];
+            let idx = older
                 .iter()
                 .position(|t| !t.sticky)
-                .or_else(|| self.toasts.iter().position(|t| t.actions.is_empty()))
+                .or_else(|| older.iter().position(|t| t.actions.is_empty()))
                 .unwrap_or(0);
             self.toasts.remove(idx);
         }
@@ -208,6 +209,18 @@ mod tests {
         q.push(ToastKind::Success, "done".into(), vec![ToastAction::NewSession], 0.0);
         q.prune(10_000.0);
         assert_eq!(q.visible().len(), 2);
+    }
+
+    #[test]
+    fn new_info_survives_full_sticky_stack() {
+        let mut q = ToastQueue::default();
+        for i in 0..MAX_VISIBLE {
+            q.push(ToastKind::Error, format!("decode {i}"), vec![], 0.0);
+        }
+        let saved = q.push(ToastKind::Success, "Saved".into(), vec![], 1.0);
+        assert_eq!(q.visible().len(), MAX_VISIBLE);
+        assert!(q.visible().iter().any(|t| t.id == saved));
+        assert!(!q.visible().iter().any(|t| t.text == "decode 0"));
     }
 
     #[test]

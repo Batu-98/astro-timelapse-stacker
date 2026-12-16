@@ -88,25 +88,3 @@ pub(crate) fn open_in_file_manager(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to open {}: {e}", target.display()))
 }
 
-/// Opens a web URL in the default browser (same per-OS launcher as `open_in_file_manager`).
-pub(crate) fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("explorer");
-        c.arg(url);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(url);
-        c
-    };
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Failed to open {url}: {e}"))
-}

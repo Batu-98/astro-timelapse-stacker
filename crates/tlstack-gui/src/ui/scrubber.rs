@@ -30,9 +30,13 @@ pub(crate) fn excluded_runs(excluded: &[bool], width_px: usize) -> Vec<(usize, u
     if n == 0 || width_px == 0 {
         return runs;
     }
+    let w = width_px as f32;
+    let half = if n > 1 { w / (n - 1) as f32 / 2.0 } else { w / 2.0 };
     for (i, _) in excluded.iter().enumerate().filter(|(_, &e)| e) {
-        let start = i * width_px / n;
-        let end = ((i + 1) * width_px / n).max(start + 1).min(width_px);
+        // Centred on the frame's x (as `index_to_x`), so the marker sits under the cursor.
+        let c = index_to_x(i, n, 0.0, w);
+        let start = ((c - half).floor().max(0.0) as usize).min(width_px - 1);
+        let end = ((c + half).ceil() as usize).max(start + 1).min(width_px);
         match runs.last_mut() {
             Some(last) if start <= last.1 => last.1 = last.1.max(end),
             _ => runs.push((start, end)),
@@ -131,6 +135,18 @@ mod tests {
         let runs = excluded_runs(&ex, 200);
         assert_eq!(runs.len(), 1);
         assert!(runs[0].0 >= 9 && runs[0].1 <= 41);
+    }
+
+    #[test]
+    fn excluded_marker_sits_on_frame_centre() {
+        let mut ex = vec![false; 10];
+        ex[8] = true;
+        let runs = excluded_runs(&ex, 100);
+        let cx = index_to_x(8, 10, 0.0, 100.0) as usize; // 88
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].0 <= cx && cx < runs[0].1, "{runs:?} vs {cx}");
+        // A click at the marker's left edge must select the excluded frame.
+        assert_eq!(x_to_index(runs[0].0 as f32 + 0.5, 10, 0.0, 100.0), 8);
     }
 
     #[test]

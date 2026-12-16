@@ -44,22 +44,14 @@ impl TlStackApp {
                 .on_hover_text("Mark entire image as sky")
                 .clicked()
             {
-                self.push_mask_undo();
-                if let Some(m) = &mut self.sky_mask {
-                    m.alpha.fill(1.0);
-                    self.mask_tex_dirty = true;
-                }
+                self.fill_mask(true);
             }
             if cols[1]
                 .add_sized([cols[1].available_width(), 26.0], egui::Button::new(label(ph::TRASH, "Clear (ground)")))
                 .on_hover_text("Mark entire image as ground")
                 .clicked()
             {
-                self.push_mask_undo();
-                if let Some(m) = &mut self.sky_mask {
-                    m.alpha.fill(0.0);
-                    self.mask_tex_dirty = true;
-                }
+                self.fill_mask(false);
             }
         });
         ui.columns(2, |cols| {
@@ -74,6 +66,7 @@ impl TlStackApp {
                             self.push_mask_undo();
                             self.sky_mask = Some(m);
                             self.mask_tex_dirty = true;
+                            self.mark_mask_edited();
                             self.notify(ToastKind::Success, format!("Loaded sky mask from {}", p.display()));
                         }
                         Err(e) => self.notify(ToastKind::Error, format!("Failed loading sky mask: {e}")),

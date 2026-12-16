@@ -96,7 +96,7 @@ impl TlStackApp {
 
     /// Entries of the "Recent" menu (sidebar and File ▸ Open Recent).
     pub(crate) fn recent_menu_items(&mut self, ui: &mut egui::Ui) {
-        self.refresh_recent_status();
+        self.refresh_recent_status(ui.ctx());
         let entries = self.recent.entries().to_vec();
         if entries.is_empty() {
             ui.label(egui::RichText::new("No recent folders").weak());

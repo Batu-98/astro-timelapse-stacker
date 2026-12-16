@@ -130,13 +130,21 @@ impl TlStackApp {
             .set_file_name("tlstack_preset.toml")
             .save_file()
         {
-            match self.to_stack_preset().save_to_file(&path) {
-                Ok(()) => {
-                    self.baseline_preset = self.to_stack_preset();
-                    self.notify(ToastKind::Success, format!("Saved preset to {}", path.display()));
-                }
-                Err(e) => self.notify(ToastKind::Error, format!("Failed saving preset: {e}")),
+            self.save_preset_to(&path);
+        }
+    }
+
+    pub(crate) fn save_preset_to(&mut self, path: &Path) {
+        // The saved file becomes the preset the settings come from, named after the file.
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()) {
+            self.selected_preset_name = stem.to_string();
+        }
+        match self.to_stack_preset().save_to_file(path) {
+            Ok(()) => {
+                self.baseline_preset = self.to_stack_preset();
+                self.notify(ToastKind::Success, format!("Saved preset to {}", path.display()));
             }
+            Err(e) => self.notify(ToastKind::Error, format!("Failed saving preset: {e}")),
         }
     }
 
@@ -170,7 +178,7 @@ impl TlStackApp {
     }
 
     /// Re-checks recent folders on a background thread, at most every 5 s.
-    pub(crate) fn refresh_recent_status(&mut self) {
+    pub(crate) fn refresh_recent_status(&mut self, ctx: &egui::Context) {
         if self.now - self.recent_checked_at < 5.0 || self.recent_check_inflight.load(Ordering::Relaxed) {
             return;
         }
@@ -179,6 +187,7 @@ impl TlStackApp {
         let entries: Vec<RecentFolder> = self.recent.entries().to_vec();
         let status = Arc::clone(&self.recent_status);
         let inflight = Arc::clone(&self.recent_check_inflight);
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let results: Vec<(PathBuf, bool)> = entries.into_iter().map(|f| { let m = is_missing(&f); (f.path, m) }).collect();
             if let Ok(mut map) = status.lock() {
@@ -186,6 +195,8 @@ impl TlStackApp {
                 map.extend(results);
             }
             inflight.store(false, Ordering::Relaxed);
+            // Show a "not found" label without waiting for the next input event.
+            ctx.request_repaint();
         });
     }
 
@@ -243,6 +254,7 @@ impl TlStackApp {
             theme: self.theme,
             recent: self.recent.clone(),
             open_section: self.open_section,
+            baseline_preset: Some(self.baseline_preset.clone()),
         }
     }
 
@@ -317,9 +329,10 @@ impl TlStackApp {
             }
             self.mask_undo_stack.push(m.clone());
             self.mask_untouched_undo.push(self.mask_untouched);
+            // Every mask edit pushes an undo snapshot first, so this is the single "edited" hook.
+            // Without a mask there is nothing to edit yet.
+            self.mark_mask_edited();
         }
-        // Every mask edit pushes an undo snapshot first, so this is the single "edited" hook.
-        self.mark_mask_edited();
     }
 
     pub(crate) fn undo_mask(&mut self) {
@@ -399,6 +412,25 @@ impl TlStackApp {
     }
 
     pub(crate) fn load_input_dir(&mut self, dir: PathBuf) {
+        // Every entry point (dialog, drag-and-drop, recent list, rescan) goes through here.
+        if self.is_batch_running {
+            self.notify(ToastKind::Info, "Wait for the running job to finish or cancel it before opening another folder.");
+            return;
+        }
+        // Rescanning the same folder keeps the painted mask, exclusions and the current frame.
+        let rescan = self.input_dir.as_deref() == Some(dir.as_path());
+        let keep_mask = rescan && self.sky_mask.is_some();
+        let excluded_before: std::collections::HashSet<PathBuf> = if rescan {
+            self.input_frames
+                .iter()
+                .zip(&self.frame_enabled)
+                .filter(|(_, e)| !**e)
+                .map(|(p, _)| p.clone())
+                .collect()
+        } else {
+            Default::default()
+        };
+        let current_before = if rescan { self.input_frames.get(self.current_frame_idx).cloned() } else { None };
         match discover_frames_in_dir(&dir) {
             Ok(frames) if !frames.is_empty() => {
                 self.session_id = self.session_id.wrapping_add(1);
@@ -412,7 +444,9 @@ impl TlStackApp {
                 }
                 // Auto-load sky_mask.png if present in the input folder (e.g. from demo generator)
                 let auto_mask = dir.join("sky_mask.png");
-                if auto_mask.exists() {
+                if keep_mask {
+                    // Rescan: the mask being edited (and its undo history) stays.
+                } else if auto_mask.exists() {
                     match SkyMask::load_png(&auto_mask) {
                         Ok(m) => {
                             self.sky_mask = Some(m);
@@ -430,18 +464,22 @@ impl TlStackApp {
                     self.mask_tex = None;
                     self.mask_untouched = true;
                 }
-                self.mask_undo_stack.clear();
-                self.mask_untouched_undo.clear();
+                if !keep_mask {
+                    self.mask_undo_stack.clear();
+                    self.mask_untouched_undo.clear();
+                }
                 self.frame_sizes_bytes = frames
                     .iter()
                     .map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
                     .collect();
-                self.frame_enabled = vec![true; frames.len()];
+                self.frame_enabled = frames.iter().map(|p| !excluded_before.contains(p)).collect();
                 self.frame_filter.clear();
                 self.input_dir = Some(dir.clone());
                 self.last_input_dir = Some(dir);
                 self.input_frames = frames;
-                self.current_frame_idx = self.input_frames.len() / 2;
+                self.current_frame_idx = current_before
+                    .and_then(|c| self.input_frames.iter().position(|p| *p == c))
+                    .unwrap_or(self.input_frames.len() / 2);
                 self.stacked_preview = None;
                 self.stacked_tex = None;
                 self.view_mode = PreviewViewMode::Original;
@@ -1087,6 +1125,103 @@ mod tests {
         app.apply_stack_preset(&StackPreset::builtin_presets()[0]);
         app.cfg.window_size += 1;
         assert!(app.preset_is_modified());
+    }
+
+    fn temp_frames_dir(tag: &str, names: &[&str]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tlstack_gui_test_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in names {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn modified_mark_survives_restart_without_stored_baseline() {
+        // State saved by the previous version: a builtin preset name with edited settings.
+        let mut src = TlStackApp::new_for_test();
+        src.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+        src.cfg.window_size += 2;
+        let mut saved = src.to_persisted_state();
+        saved.baseline_preset = None;
+        let mut app = TlStackApp::new_for_test();
+        app.restore_persisted(saved);
+        assert!(app.preset_is_modified());
+    }
+
+    #[test]
+    fn modified_mark_survives_restart_with_stored_baseline() {
+        let mut src = TlStackApp::new_for_test();
+        src.kappa = 3.7;
+        let mut app = TlStackApp::new_for_test();
+        app.restore_persisted(src.to_persisted_state());
+        assert!(app.preset_is_modified());
+    }
+
+    #[test]
+    fn saving_preset_renames_it_after_the_file() {
+        let dir = temp_frames_dir("save_preset", &[]);
+        let mut app = TlStackApp::new_for_test();
+        app.kappa = 3.7;
+        let path = dir.join("my_night.toml");
+        app.save_preset_to(&path);
+        assert_eq!(app.selected_preset_name, "my_night");
+        assert!(!app.preset_is_modified());
+        assert_eq!(StackPreset::load_from_file(&path).unwrap().name, "my_night");
+    }
+
+    #[test]
+    fn load_is_ignored_while_batch_runs() {
+        let dir = temp_frames_dir("busy", &["a1.png", "a2.png"]);
+        let mut app = TlStackApp::new_for_test();
+        app.is_batch_running = true;
+        app.load_input_dir(dir);
+        assert!(app.input_dir.is_none());
+    }
+
+    #[test]
+    fn rescan_keeps_mask_and_exclusions() {
+        let dir = temp_frames_dir("rescan", &["a1.png", "a2.png", "a3.png"]);
+        let mut app = TlStackApp::new_for_test();
+        app.load_input_dir(dir.clone());
+        app.frame_enabled[1] = false; // a2
+        let mut m = SkyMask::full_sky(8, 8);
+        m.alpha.fill(0.25);
+        app.sky_mask = Some(m);
+        app.mask_untouched = false;
+        std::fs::write(dir.join("a0.png"), b"x").unwrap();
+        app.load_input_dir(dir.clone());
+        assert_eq!(app.input_frames.len(), 4);
+        let a2 = app.input_frames.iter().position(|p| p.ends_with("a2.png")).unwrap();
+        assert_eq!(app.frame_enabled.iter().filter(|e| !**e).count(), 1);
+        assert!(!app.frame_enabled[a2]);
+        assert_eq!(app.sky_mask.as_ref().map(|m| m.alpha[0]), Some(0.25));
+        assert!(!app.mask_untouched);
+    }
+
+    #[test]
+    fn preview_done_reports_unaligned_frames() {
+        let mut app = TlStackApp::new_for_test();
+        app.is_previewing = true;
+        let img = || tlstack_core::image_buf::LinearImage::new_zeroed(2, 2);
+        app.tx
+            .send(WorkerMsg::PreviewDone {
+                session_id: app.session_id,
+                result: Ok(tlstack_core::pipeline::PreviewResult {
+                    reference_image: img(),
+                    stacked_image: img(),
+                    reference_stars: Vec::new(),
+                    avg_inliers: 40,
+                    avg_rms_px: 0.5,
+                    alignment_failures: 3,
+                    elapsed_secs: 1.0,
+                }),
+            })
+            .unwrap();
+        app.poll_messages(&egui::Context::default());
+        let t = app.toasts.visible().iter().find(|t| t.text.contains("skipped 3")).expect("preview toast");
+        assert!(t.kind == crate::ui::toast::ToastKind::Warning);
     }
 
     #[test]

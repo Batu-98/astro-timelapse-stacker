@@ -6,7 +6,7 @@ use crate::ui::widgets::*;
 impl TlStackApp {
     pub(crate) fn show_empty_state_card(&mut self, ui: &mut egui::Ui) {
         let p = palette(ui.visuals());
-        self.refresh_recent_status();
+        self.refresh_recent_status(ui.ctx());
         let recent: Vec<RecentFolder> = self.recent.entries().iter().take(5).cloned().collect();
         let now = unix_now();
         let mut open_clicked = false;

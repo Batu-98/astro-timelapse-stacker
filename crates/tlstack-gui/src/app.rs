@@ -242,48 +242,69 @@ impl TlStackApp {
 
         if let Some(storage) = cc.storage {
             if let Some(saved) = eframe::get_value::<PersistedGuiState>(storage, eframe::APP_KEY) {
-                app.apply_stack_preset(&saved.preset);
-                app.theme = saved.theme;
-                app.open_section = saved.open_section;
-                app.recent = saved.recent.clone();
-                if app.recent.entries().is_empty() {
-                    // First launch after upgrade: seed from the single remembered folder (count/time unknown).
-                    if let Some(d) = saved.last_input_dir.clone() {
-                        app.recent.touch(d, 0, 0);
-                    }
-                }
-                app.preview_exposure = saved.preview_exposure.clamp(-2.0, 4.0);
-                app.show_stars_overlay = saved.show_stars_overlay;
-                app.show_mask_overlay = saved.show_mask_overlay;
-                app.show_frames_panel = saved.show_frames_panel;
-                app.meteor_use_current_ref = saved.meteor_use_current_ref;
-                app.brush_radius_norm = saved.brush_radius_norm.clamp(0.01, 0.20);
-                app.last_input_dir = saved.last_input_dir.filter(|d| d.is_dir());
-                if saved.last_output_dir.as_ref().is_some_and(|d| d.is_dir()) {
-                    app.output_dir = saved.last_output_dir;
-                    app.output_dir_is_auto = false;
-                }
-                if let Some(ddir) = saved.last_dark_dir.filter(|d| d.is_dir()) {
-                    if let Ok(fs) = discover_frames_in_dir(&ddir) {
-                        if !fs.is_empty() {
-                            app.dark_dir = Some(ddir);
-                            app.dark_frames = fs;
-                        }
-                    }
-                }
-                if let Some(fdir) = saved.last_flat_dir.filter(|d| d.is_dir()) {
-                    if let Ok(fs) = discover_frames_in_dir(&fdir) {
-                        if !fs.is_empty() {
-                            app.flat_dir = Some(fdir);
-                            app.flat_frames = fs;
-                        }
-                    }
-                }
+                app.restore_persisted(saved);
             }
         }
         crate::ui::icons::install_fonts(&cc.egui_ctx);
         crate::ui::theme::install(&cc.egui_ctx, app.theme);
         app
+    }
+
+    /// Applies the state saved by the previous run.
+    pub(crate) fn restore_persisted(&mut self, saved: PersistedGuiState) {
+        self.apply_stack_preset(&saved.preset);
+        // Keep the "modified" mark across restarts: compare against what the settings were
+        // applied from, not against the restored settings themselves.
+        let baseline = saved.baseline_preset.clone().or_else(|| {
+            StackPreset::builtin_presets()
+                .into_iter()
+                .chain(std::iter::once(StackPreset::default()))
+                .find(|p| p.name == saved.preset.name)
+        });
+        if let Some(b) = baseline {
+            let settings = self.to_stack_preset();
+            self.apply_stack_preset(&b);
+            self.baseline_preset = self.to_stack_preset();
+            let keep = self.baseline_preset.clone();
+            self.apply_stack_preset(&settings);
+            self.baseline_preset = keep;
+        }
+        self.theme = saved.theme;
+        self.open_section = saved.open_section;
+        self.recent = saved.recent.clone();
+        if self.recent.entries().is_empty() {
+            // First launch after upgrade: seed from the single remembered folder (count/time unknown).
+            if let Some(d) = saved.last_input_dir.clone() {
+                self.recent.touch(d, 0, 0);
+            }
+        }
+        self.preview_exposure = saved.preview_exposure.clamp(-2.0, 4.0);
+        self.show_stars_overlay = saved.show_stars_overlay;
+        self.show_mask_overlay = saved.show_mask_overlay;
+        self.show_frames_panel = saved.show_frames_panel;
+        self.meteor_use_current_ref = saved.meteor_use_current_ref;
+        self.brush_radius_norm = saved.brush_radius_norm.clamp(0.01, 0.20);
+        self.last_input_dir = saved.last_input_dir.filter(|d| d.is_dir());
+        if saved.last_output_dir.as_ref().is_some_and(|d| d.is_dir()) {
+            self.output_dir = saved.last_output_dir;
+            self.output_dir_is_auto = false;
+        }
+        if let Some(ddir) = saved.last_dark_dir.filter(|d| d.is_dir()) {
+            if let Ok(fs) = discover_frames_in_dir(&ddir) {
+                if !fs.is_empty() {
+                    self.dark_dir = Some(ddir);
+                    self.dark_frames = fs;
+                }
+            }
+        }
+        if let Some(fdir) = saved.last_flat_dir.filter(|d| d.is_dir()) {
+            if let Ok(fs) = discover_frames_in_dir(&fdir) {
+                if !fs.is_empty() {
+                    self.flat_dir = Some(fdir);
+                    self.flat_frames = fs;
+                }
+            }
+        }
     }
 
 }

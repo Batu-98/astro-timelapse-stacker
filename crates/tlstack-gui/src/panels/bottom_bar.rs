@@ -111,8 +111,6 @@ impl TlStackApp {
                             if let Some(i) = crate::ui::scrubber::scrubber(ui, self.current_frame_idx, n, range, &excluded) {
                                 self.select_frame(i);
                             }
-                        } else if !self.preview_stats.is_empty() {
-                            ui.label(egui::RichText::new(&self.preview_stats).small().color(p.faint));
                         }
                     });
                 });

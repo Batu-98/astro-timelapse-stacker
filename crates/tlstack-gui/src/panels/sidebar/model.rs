@@ -70,8 +70,15 @@ impl TlStackApp {
                 format!("{} frames · {darks}", self.enabled_frame_count())
             }
             Section::Window => {
-                let blocks = self.cfg.window_size > 1 && self.cfg.stride == self.cfg.window_size;
-                format!("N={} · {}", self.cfg.window_size, if blocks { "Blocks" } else { "Sliding" })
+                let n = self.cfg.window_size;
+                let mode = if n > 1 && self.cfg.stride == n {
+                    "Blocks".to_string()
+                } else if self.cfg.stride <= 1 {
+                    "Sliding".to_string()
+                } else {
+                    format!("stride {}", self.cfg.stride)
+                };
+                format!("N={n} · {mode}")
             }
             Section::Align => match self.mode_choice {
                 StackModeChoice::KappaSigma => format!("Kappa-Sigma {:.1}", self.kappa),
@@ -169,6 +176,17 @@ impl TlStackApp {
     pub(crate) fn mark_mask_edited(&mut self) {
         self.mask_untouched = false;
     }
+
+    /// Mask ▸ Fill sky (`true`) / Clear (ground) (`false`).
+    pub(crate) fn fill_mask(&mut self, sky: bool) {
+        self.push_mask_undo();
+        if let Some(m) = &mut self.sky_mask {
+            m.alpha.fill(if sky { 1.0 } else { 0.0 });
+            self.mask_tex_dirty = true;
+            // All sky is the default mask: it still needs painting.
+            self.mask_untouched = sky;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +229,33 @@ mod tests {
         assert_eq!(a.section_summary(Section::Sequence), "No folder");
         assert_eq!(a.section_summary(Section::Queue), "Empty");
         assert_eq!(a.section_summary(Section::Window), format!("N={} · Sliding", a.cfg.window_size));
+    }
+
+    #[test]
+    fn window_summary_shows_custom_stride() {
+        let mut a = TlStackApp::new_for_test();
+        a.cfg.window_size = 5;
+        a.cfg.stride = 3;
+        assert_eq!(a.section_summary(Section::Window), "N=5 · stride 3");
+    }
+
+    #[test]
+    fn undo_without_mask_keeps_untouched() {
+        let mut a = TlStackApp::new_for_test();
+        a.push_mask_undo();
+        assert!(a.mask_untouched);
+    }
+
+    #[test]
+    fn fill_sky_counts_as_untouched_clear_as_edited() {
+        let mut a = TlStackApp::new_for_test();
+        a.sky_mask = Some(SkyMask::full_sky(8, 8));
+        a.fill_mask(false);
+        assert!(!a.mask_untouched);
+        a.fill_mask(true);
+        assert!(a.mask_untouched);
+        a.undo_mask();
+        assert!(!a.mask_untouched);
     }
 
     #[test]

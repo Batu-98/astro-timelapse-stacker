@@ -20,6 +20,8 @@ pub(crate) struct PersistedGuiState {
     pub(crate) theme: crate::ui::theme::ThemeChoice,
     pub(crate) open_section: Option<crate::panels::sidebar::Section>,
     pub(crate) recent: RecentList,
+    /// Preset the settings were last applied from, so the "modified" mark survives a restart.
+    pub(crate) baseline_preset: Option<StackPreset>,
 }
 
 impl Default for PersistedGuiState {
@@ -39,6 +41,7 @@ impl Default for PersistedGuiState {
             theme: crate::ui::theme::ThemeChoice::System,
             open_section: Some(crate::panels::sidebar::Section::Sequence),
             recent: RecentList::default(),
+            baseline_preset: None,
         }
     }
 }
