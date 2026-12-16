@@ -1,0 +1,97 @@
+use crate::prelude::*;
+use crate::ui::icons::ph;
+use crate::ui::widgets::*;
+
+impl TlStackApp {
+    /// `Astro Settings` card: every option is an independent ON/OFF switch.
+    pub(crate) fn section_astro(&mut self, ui: &mut egui::Ui) {
+        let before = self.cfg.astro;
+
+        sub_header(ui, "Anti-flicker");
+        toggle_row(ui, "Anti-flicker", &mut self.cfg.flicker.enabled).on_hover_text(
+            "Removes frame-to-frame brightness jitter and abrupt exposure steps while keeping the overall sunset / moonrise ramp",
+        );
+        if self.cfg.flicker.enabled {
+            slider_row(
+                ui,
+                "Strength",
+                &mut self.cfg.flicker.strength,
+                0.0..=1.0,
+                "",
+                Some("0 = untouched, 1 = every frame moved onto the smoothed brightness curve"),
+            );
+            slider_row(
+                ui,
+                "Smoothing window",
+                &mut self.cfg.flicker.radius_frames,
+                3..=60,
+                " frames",
+                Some("Half-width of the brightness smoothing window; longer removes slower flicker but follows fast ramps less closely"),
+            );
+            info_box(
+                ui,
+                ph::INFO,
+                "Applied on export only: the whole sequence is measured in a first pass, so a single-window preview cannot show it.",
+            );
+        }
+
+        sub_header(ui, "Stars");
+        toggle_row(ui, "Star saturation", &mut self.cfg.astro.star_saturation_enabled)
+            .on_hover_text("Boosts the colour of star light through a soft star mask; the sky background is left alone");
+        if self.cfg.astro.star_saturation_enabled {
+            slider_row(
+                ui,
+                "Saturation",
+                &mut self.cfg.astro.star_saturation,
+                0.0..=3.0,
+                "x",
+                Some("1.0 = unchanged; clipped white star cores stay white"),
+            );
+            slider_row(
+                ui,
+                "Mask feather",
+                &mut self.cfg.astro.star_mask_feather,
+                0.0..=12.0,
+                "",
+                Some("Soft edge of the star mask, proportional to image size (pixels at a 1600 px short edge)"),
+            );
+        }
+        toggle_row(ui, "Star reduction", &mut self.cfg.astro.star_reduction_enabled)
+            .on_hover_text("Pulls star halos in towards the core; cores keep their brightness and no dark ring is created");
+        if self.cfg.astro.star_reduction_enabled {
+            slider_row(
+                ui,
+                "Reduction",
+                &mut self.cfg.astro.star_reduction_strength,
+                0.0..=1.0,
+                "",
+                Some("How far star halos are pulled in"),
+            );
+        }
+
+        sub_header(ui, "Colour");
+        toggle_row(ui, "Star colour calibration", &mut self.cfg.astro.color_calibration_enabled).on_hover_text(
+            "Balances the overall colour cast from light pollution and atmosphere so the median star is neutral (no catalogue or plate solving needed)",
+        );
+        toggle_row(ui, "Chroma denoise", &mut self.cfg.astro.chroma_denoise_enabled)
+            .on_hover_text("Removes colour noise only; luminance detail and star colour are protected");
+        if self.cfg.astro.chroma_denoise_enabled {
+            slider_row(
+                ui,
+                "Denoise",
+                &mut self.cfg.astro.chroma_denoise_strength,
+                0.0..=1.0,
+                "",
+                Some("Chroma denoise strength; the radius is proportional to image size"),
+            );
+        }
+
+        if self.cfg.astro != before {
+            self.schedule_preview_refresh();
+        }
+        if self.cfg.astro.is_active() && self.stacked_preview.is_none() {
+            ui.add_space(4.0);
+            info_box(ui, ph::INFO, "Run Preview Window to see these on the stacked frame.");
+        }
+    }
+}

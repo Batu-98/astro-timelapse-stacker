@@ -1,4 +1,5 @@
 use crate::align::{align_stars, AlignConfig, StarTransform};
+use crate::astro::{apply_astro, AstroConfig, AstroState};
 use crate::cache::ScaledRadius;
 use crate::calibration::{
     build_master_dark_from_paths, build_master_flat_from_paths, calibrate_bayer, calibrate_rgb,
@@ -7,6 +8,7 @@ use crate::calibration::{
 use crate::compute::{install_or_run, ComputeSettings};
 use crate::demosaic::demosaic_bayer;
 use crate::error::{Result, TlError};
+use crate::flicker::{apply_gain_in_place, deflicker_gains, measure_frame_luma, FlickerConfig};
 use crate::image_buf::{DecodedFrame, LinearImage, SkyMask};
 use crate::io::{
     decode_frame, save_image_with_watermark, FfmpegVideoWriter, InputColorSpace, OutputFormat,
@@ -20,6 +22,7 @@ use crate::stars::{detect_stars, Star, StarDetectConfig};
 use crate::sysinfo::process_memory_mb;
 use crate::transform::Orientation;
 use crate::watermark::{LoadedWatermark, WatermarkConfig};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -36,6 +39,64 @@ pub enum EdgeHandling {
     /// Emit an output frame centered on every stride step `0, stride, 2*stride, ...` by clamping the
     /// window at sequence boundaries (keeps exact 1:1 frame count when `stride == 1`).
     KeepFrameCount,
+}
+
+/// What to emit for a window whose reference frame has too few stars to align (daylight,
+/// twilight, heavy cloud).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PassthroughMode {
+    /// Pass the reference frame through untouched.
+    #[default]
+    ReferenceOnly,
+    /// Combine the window's frames without alignment (lower noise; anything that moves blurs).
+    UnalignedBlend,
+}
+
+/// Graceful handling of starless windows instead of reporting every neighbour as unaligned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PassthroughConfig {
+    pub enabled: bool,
+    /// A reference frame with fewer detected stars than this is treated as starless.
+    pub min_stars: usize,
+    pub mode: PassthroughMode,
+}
+
+impl Default for PassthroughConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            // Same as the aligner's own minimum: by default only windows that could not have
+            // been aligned anyway are passed through.
+            min_stars: 4,
+            mode: PassthroughMode::ReferenceOnly,
+        }
+    }
+}
+
+impl PassthroughConfig {
+    /// True when a window with this many reference stars should skip alignment.
+    pub fn applies(&self, window_size: usize, ref_stars: usize) -> bool {
+        self.enabled && window_size > 1 && ref_stars < self.min_stars
+    }
+}
+
+/// Frames and transforms to stack for a starless window.
+fn passthrough_inputs<'a>(
+    mode: PassthroughMode,
+    frames: &[&'a LinearImage],
+    ref_rel: usize,
+) -> (Vec<&'a LinearImage>, Vec<StarTransform>, usize) {
+    match mode {
+        PassthroughMode::ReferenceOnly => {
+            (vec![frames[ref_rel]], vec![StarTransform::identity()], 0)
+        }
+        PassthroughMode::UnalignedBlend => (
+            frames.to_vec(),
+            vec![StarTransform::identity(); frames.len()],
+            ref_rel,
+        ),
+    }
 }
 
 /// Optional direct FFmpeg video export settings.
@@ -91,6 +152,15 @@ pub struct StackConfig {
     /// Runtime CPU thread budget and compute profile.
     #[serde(default)]
     pub compute: ComputeSettings,
+    /// Starless / daylight window handling.
+    #[serde(default)]
+    pub passthrough: PassthroughConfig,
+    /// Ramp-preserving anti-flicker (measured in a first pass, applied per input frame).
+    #[serde(default)]
+    pub flicker: FlickerConfig,
+    /// Astro stage applied to every stacked output frame (each option independent, all off by default).
+    #[serde(default)]
+    pub astro: AstroConfig,
 }
 
 impl Default for StackConfig {
@@ -115,6 +185,9 @@ impl Default for StackConfig {
             orientation: Orientation::IDENTITY,
             watermark: WatermarkConfig::default(),
             compute: ComputeSettings::default(),
+            passthrough: PassthroughConfig::default(),
+            flicker: FlickerConfig::default(),
+            astro: AstroConfig::default(),
         }
     }
 }
@@ -130,6 +203,9 @@ pub struct StageTimings {
     pub stack_secs: f64,
     pub write_secs: f64,
     pub meteor_detect_secs: f64,
+    /// Anti-flicker first pass (brightness measurement of every input frame).
+    pub flicker_measure_secs: f64,
+    pub astro_secs: f64,
 }
 
 /// Real-time progress update sent to CLI / GUI observers.
@@ -162,6 +238,8 @@ pub struct RunReport {
     pub peak_rss_mb: Option<f64>,
     pub output_paths: Vec<PathBuf>,
     pub meteor_report: Option<MeteorReport>,
+    /// Output frames emitted through the starless passthrough path.
+    pub passthrough_frames: usize,
 }
 
 /// Result of a fast single-window preview (for instant Before/After GUI inspection).
@@ -174,6 +252,8 @@ pub struct PreviewResult {
     pub avg_rms_px: f32,
     pub alignment_failures: usize,
     pub elapsed_secs: f64,
+    /// True when the window was starless and went through the passthrough path.
+    pub passthrough: bool,
 }
 
 /// Compute the list of `(window_start, window_end_exclusive, ref_idx_in_window)` specs for a sequence.
@@ -445,6 +525,28 @@ pub fn process_sequence_with_masters(
     let mut total_alignment_failures = 0usize;
     let mut expected_dims: Option<(u32, u32)> = None;
     let mut timings = StageTimings::default();
+    let mut passthrough_frames = 0usize;
+    let mut astro_state = AstroState::default();
+
+    let flicker_gains: Option<Vec<f32>> =
+        if cfg.flicker.is_active() && !is_meteor_only && input_frames.len() >= 3 {
+            let t_fl = Instant::now();
+            // Same rule as the stack itself: in all-sky mode a leftover painted mask is ignored.
+            let gains = measure_flicker_gains(
+                input_frames,
+                sky_mask.filter(|_| cfg.stack.ground_mode != GroundMode::AllSky),
+                cfg,
+                worker_pool.as_ref(),
+                cancel.as_ref(),
+                (t0, windows.len()),
+                &mut on_progress,
+            )?;
+            timings.flicker_measure_secs = t_fl.elapsed().as_secs_f64();
+            Some(gains)
+        } else {
+            None
+        };
+    let gain_for = |idx: usize| flicker_gains.as_ref().map_or(1.0, |g| g[idx]);
 
     for (out_idx, &(win_start, win_end, ref_rel)) in windows.iter().enumerate() {
         if let Some(flag) = &cancel {
@@ -491,7 +593,12 @@ pub fn process_sequence_with_masters(
             }
 
             let (image, dc_secs, dm_secs) = install_or_run(worker_pool.as_ref(), || {
-                decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg)
+                decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg).map(
+                    |(mut img, dc, dm)| {
+                        apply_gain_in_place(&mut img, gain_for(frame_idx));
+                        (img, dc, dm)
+                    },
+                )
             })?;
             timings.decode_calibrate_secs += dc_secs;
             timings.demosaic_secs += dm_secs;
@@ -582,8 +689,22 @@ pub fn process_sequence_with_masters(
         let mut win_neighbors = 0usize;
         let mut win_alignment_failures = 0usize;
 
+        let passthrough = !is_meteor_only
+            && cfg
+                .passthrough
+                .applies(cfg.window_size, ref_frame.stars.len());
+        if passthrough {
+            passthrough_frames += 1;
+            let imgs: Vec<&LinearImage> = win_frames.iter().map(|c| &c.image).collect();
+            (aligned_imgs, aligned_transforms, aligned_ref_rel) =
+                passthrough_inputs(cfg.passthrough.mode, &imgs, ref_rel);
+        }
+
         let t_align = Instant::now();
         for (k, cf) in win_frames.iter().enumerate() {
+            if passthrough {
+                break;
+            }
             if k == ref_rel {
                 aligned_ref_rel = aligned_imgs.len();
                 aligned_imgs.push(&cf.image);
@@ -684,12 +805,13 @@ pub fn process_sequence_with_masters(
             }
         } else {
             let t_stack = Instant::now();
-            let stacked = install_or_run(worker_pool.as_ref(), || {
+            let mut stacked = install_or_run(worker_pool.as_ref(), || {
                 stack_window(
                     &aligned_imgs,
                     &aligned_transforms,
                     aligned_ref_rel,
-                    prepared_mask.as_ref(),
+                    // A starless window has no sky motion to separate from the ground.
+                    prepared_mask.as_ref().filter(|_| !passthrough),
                     &cfg.stack,
                 )
             });
@@ -697,7 +819,7 @@ pub fn process_sequence_with_masters(
 
             if let Some(tracker) = meteor_tracker.as_mut() {
                 if !scanned[ref_frame.index] && win_frames.len() >= 2 {
-                    if aligned_imgs.len() >= 2 {
+                    if aligned_imgs.len() >= 2 && !passthrough {
                         let t_md = Instant::now();
                         if aligned_imgs.len() >= 3 && !matches!(cfg.stack.mode, StackMode::Mean) {
                             install_or_run(worker_pool.as_ref(), || {
@@ -736,6 +858,21 @@ pub fn process_sequence_with_masters(
                     }
                     scanned[ref_frame.index] = true;
                 }
+            }
+
+            // Astro stage: after the meteor scan (which compares against the plain stack),
+            // before orientation, so the sky mask still lines up.
+            if cfg.astro.is_active() {
+                let t_astro = Instant::now();
+                install_or_run(worker_pool.as_ref(), || {
+                    apply_astro(
+                        &mut stacked,
+                        prepared_mask.as_ref(),
+                        &cfg.astro,
+                        &mut astro_state,
+                    )
+                });
+                timings.astro_secs += t_astro.elapsed().as_secs_f64();
             }
 
             let t_write = Instant::now();
@@ -856,7 +993,12 @@ pub fn process_sequence_with_masters(
                         continue;
                     }
                     let (image, dc_secs, dm_secs) = install_or_run(worker_pool.as_ref(), || {
-                        decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg)
+                        decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg).map(
+                            |(mut img, dc, dm)| {
+                                apply_gain_in_place(&mut img, gain_for(need_idx));
+                                (img, dc, dm)
+                            },
+                        )
                     })?;
                     timings.decode_calibrate_secs += dc_secs;
                     timings.demosaic_secs += dm_secs;
@@ -937,7 +1079,60 @@ pub fn process_sequence_with_masters(
         peak_rss_mb: final_mem.map(|m| m.peak_rss_mb),
         output_paths,
         meteor_report,
+        passthrough_frames,
     })
+}
+
+/// Anti-flicker first pass: one brightness value per input frame, then one gain per frame.
+/// Frames are decoded a few at a time and dropped again, so peak memory is a handful of
+/// decoded frames regardless of sequence length.
+fn measure_flicker_gains(
+    input_frames: &[PathBuf],
+    sky_mask: Option<&SkyMask>,
+    cfg: &StackConfig,
+    pool: Option<&rayon::ThreadPool>,
+    cancel: Option<&Arc<AtomicBool>>,
+    (t0, total_outputs): (Instant, usize),
+    on_progress: &mut impl FnMut(ProgressUpdate),
+) -> Result<Vec<f32>> {
+    const MAX_PARALLEL_DECODES: usize = 4;
+    let batch = cfg.compute.effective_threads().clamp(1, MAX_PARALLEL_DECODES);
+    let mut lumas = Vec::with_capacity(input_frames.len());
+    for chunk in input_frames.chunks(batch) {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(TlError::Cancelled);
+        }
+        let measured: Result<Vec<f32>> = install_or_run(pool, || {
+            chunk
+                .par_iter()
+                .map(|path| {
+                    decode_frame(path, cfg.input_color)
+                        .map(|frame| measure_frame_luma(&frame, sky_mask))
+                })
+                .collect()
+        });
+        lumas.extend(measured?);
+        let mem = process_memory_mb();
+        on_progress(ProgressUpdate {
+            stage: format!(
+                "Measuring brightness {}/{}",
+                lumas.len(),
+                input_frames.len()
+            ),
+            completed_outputs: 0,
+            total_outputs,
+            current_frame_name: String::new(),
+            matched_stars: 0,
+            rms_error_px: 0.0,
+            alignment_failures: 0,
+            elapsed_secs: t0.elapsed().as_secs_f64(),
+            frames_per_sec: 0.0,
+            eta_secs: None,
+            rss_mb: mem.map(|m| m.rss_mb),
+            peak_rss_mb: mem.map(|m| m.peak_rss_mb),
+        });
+    }
+    Ok(deflicker_gains(&lumas, &cfg.flicker))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1101,7 +1296,17 @@ fn preview_single_window_in_current_pool(
     let mut neighbors = 0usize;
     let mut alignment_failures = 0usize;
 
+    let passthrough = cfg.passthrough.applies(cfg.window_size, ref_stars.len());
+    if passthrough {
+        let imgs: Vec<&LinearImage> = loaded.iter().map(|(img, _)| img).collect();
+        (aligned_imgs, aligned_transforms, aligned_ref_rel) =
+            passthrough_inputs(cfg.passthrough.mode, &imgs, ref_rel);
+    }
+
     for (k, (img, stars)) in loaded.iter().enumerate() {
+        if passthrough {
+            break;
+        }
         if k == ref_rel {
             aligned_ref_rel = aligned_imgs.len();
             aligned_imgs.push(img);
@@ -1132,7 +1337,7 @@ fn preview_single_window_in_current_pool(
         &aligned_imgs,
         &aligned_transforms,
         aligned_ref_rel,
-        prepared_mask.as_ref(),
+        prepared_mask.as_ref().filter(|_| !passthrough),
         &cfg.stack,
     );
     drop(aligned_imgs);
@@ -1150,6 +1355,7 @@ fn preview_single_window_in_current_pool(
         },
         alignment_failures,
         elapsed_secs: t0.elapsed().as_secs_f64(),
+        passthrough,
     })
 }
 

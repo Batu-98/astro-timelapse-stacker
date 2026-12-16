@@ -10,11 +10,13 @@ pub(crate) use std::sync::{mpsc, Arc, Condvar, Mutex};
 pub(crate) use std::time::{Duration, Instant};
 pub(crate) use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 pub(crate) use tlstack_core::{
-    build_master_dark_from_paths, build_master_flat_from_paths, composite_watermark_u8_rgb,
+    apply_astro, build_master_dark_from_paths, build_master_flat_from_paths, composite_watermark_u8_rgb,
     decode_frame, delete_watermark_preset, discover_frames_in_dir, downsample_proxy,
     hash_stage_key, list_watermark_presets, plan_windows, preview_single_window_with_masters,
     process_memory_mb, process_sequence_with_masters, save_image, save_watermark_preset,
-    watermark_presets_dir, ComputeSettings, DecodedFrame, EdgeHandling, GroundMode,
+    read_frame_meta, resolve_optics, watermark_presets_dir, AstroConfig, AstroState,
+    ComputeSettings, DecodedFrame, EdgeHandling, FrameMeta, GroundMode, OpticsOverride,
+    OpticsSource, PassthroughMode,
     InputColorSpace, LinearImage, LoadedPresetFile, LoadedWatermark, MasterDark, MasterFlat,
     MeteorCoordMode, MeteorSensitivity, Orientation, OutputFormat, OutputGamma, PerformanceProfile,
     PresetStackMode, PreviewResult, ProcessMemoryMb, ProgressUpdate, RunReport, SkyMask,

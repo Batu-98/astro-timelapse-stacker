@@ -1,9 +1,11 @@
 use crate::align::AlignConfig;
+use crate::astro::AstroConfig;
+use crate::flicker::FlickerConfig;
 use crate::compute::ComputeSettings;
 use crate::error::{Result, TlError};
 use crate::io::{InputColorSpace, OutputFormat, OutputGamma, VideoCodec};
 use crate::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
-use crate::pipeline::{EdgeHandling, StackConfig, VideoExportConfig};
+use crate::pipeline::{EdgeHandling, PassthroughConfig, StackConfig, VideoExportConfig};
 use crate::stack::{GroundMode, StackMode, StackParams};
 use crate::stars::StarDetectConfig;
 use crate::transform::Orientation;
@@ -68,6 +70,9 @@ pub struct StackPreset {
     pub meteor_filename: String,
     pub orientation: Orientation,
     pub watermark: WatermarkConfig,
+    pub passthrough: PassthroughConfig,
+    pub flicker: FlickerConfig,
+    pub astro: AstroConfig,
 }
 
 impl Default for StackPreset {
@@ -164,6 +169,9 @@ impl StackPreset {
             meteor_filename,
             orientation: cfg.orientation,
             watermark: cfg.watermark.clone(),
+            passthrough: cfg.passthrough,
+            flicker: cfg.flicker,
+            astro: cfg.astro,
         }
     }
 
@@ -267,6 +275,9 @@ impl StackPreset {
             orientation: self.orientation,
             watermark: self.watermark.clone(),
             compute: ComputeSettings::default(),
+            passthrough: self.passthrough,
+            flicker: self.flicker,
+            astro: self.astro,
         }
     }
 

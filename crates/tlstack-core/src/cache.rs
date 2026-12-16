@@ -116,6 +116,8 @@ pub enum StageId {
     DecodedProxy,
     StackedProxy,
     OrientedProxy,
+    /// Stacked proxy after the astro stage (keyed on the astro settings and the sky mask).
+    AstroProxy,
 }
 
 /// Telemetry counters for the interactive Proxy `StageCache`.

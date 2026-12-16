@@ -144,7 +144,13 @@ impl TlStackApp {
                     self.view_mode = PreviewViewMode::Split;
                     self.textures_dirty = true;
                     let kind = if res.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
-                    self.preview_stats = if res.alignment_failures > 0 {
+                    self.preview_stats = if res.passthrough {
+                        format!(
+                            "Preview ready in {:.2}s | starless frame ({} stars): passed through without alignment",
+                            res.elapsed_secs,
+                            self.preview_stars.len()
+                        )
+                    } else if res.alignment_failures > 0 {
                         format!(
                             "Preview ready in {:.2}s | {} matched stars | RMS {:.2}px | skipped {} unaligned",
                             res.elapsed_secs, res.avg_inliers, res.avg_rms_px, res.alignment_failures
@@ -254,6 +260,11 @@ impl TlStackApp {
                             report.avg_rms_error_px,
                             meteor_part
                         )
+                    };
+                    let summary = if report.passthrough_frames > 0 {
+                        format!("{summary} | {} starless passed through", report.passthrough_frames)
+                    } else {
+                        summary
                     };
                     let kind = if report.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
                     let mut actions = Vec::new();

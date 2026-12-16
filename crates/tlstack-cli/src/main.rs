@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 use tlstack_core::{
-    discover_frames_in_dir, load_watermark_preset, process_sequence, save_image, EdgeHandling,
-    GroundMode, InputColorSpace, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity,
+    decode_frame, discover_frames_in_dir, load_watermark_preset, process_sequence,
+    read_frame_meta, relative_ev, resolve_optics, save_image, EdgeHandling, FrameMeta,
+    GroundMode, InputColorSpace, OpticsOverride, PassthroughMode, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity,
     Orientation, OutputFormat, OutputGamma, PerformanceProfile, PresetStackMode, SkyMask,
     StackPreset, VideoCodec, VideoExportConfig, WatermarkAnchor,
 };
@@ -189,6 +190,61 @@ enum Commands {
         /// Optional manual worker thread count override
         #[arg(long)]
         threads: Option<usize>,
+
+        /// Treat starless (daylight / cloudy) windows as alignment failures instead of passing them through
+        #[arg(long)]
+        no_passthrough: bool,
+
+        /// What a starless window becomes (default: reference)
+        #[arg(long, value_enum)]
+        passthrough_mode: Option<PassthroughArg>,
+
+        /// A reference frame with fewer stars than this counts as starless (default: 4)
+        #[arg(long)]
+        min_stars: Option<usize>,
+
+        /// Enable ramp-preserving anti-flicker (adds a brightness-measurement pass over the inputs)
+        #[arg(long)]
+        anti_flicker: bool,
+
+        /// Anti-flicker strength 0.0..1.0 (default: 1.0)
+        #[arg(long)]
+        flicker_strength: Option<f32>,
+
+        /// Anti-flicker smoothing half-window in frames (default: 24)
+        #[arg(long)]
+        flicker_radius: Option<usize>,
+
+        /// Enable star saturation with this multiplier (1.0 = unchanged, e.g. 1.5)
+        #[arg(long)]
+        star_saturation: Option<f32>,
+
+        /// Enable star reduction with this strength 0.0..1.0
+        #[arg(long)]
+        star_reduction: Option<f32>,
+
+        /// Enable catalog-free star colour calibration
+        #[arg(long)]
+        star_color_calibration: bool,
+
+        /// Enable chroma denoise with this strength 0.0..1.0
+        #[arg(long)]
+        chroma_denoise: Option<f32>,
+    },
+
+    /// Print camera, lens and exposure metadata of a sequence with plate scale and field of view
+    Info {
+        /// Directory containing timelapse frames (RAW, TIFF, PNG, JPEG)
+        #[arg(short, long)]
+        input: PathBuf,
+
+        /// Manual focal length in mm (manual lenses, or to override EXIF)
+        #[arg(long)]
+        focal_length: Option<f32>,
+
+        /// Manual pixel pitch in micrometres (cameras missing from the sensor table)
+        #[arg(long)]
+        pixel_pitch: Option<f32>,
     },
 
     /// Generate a realistic synthetic night-sky timelapse dataset for testing
@@ -215,6 +271,14 @@ enum Commands {
 enum EdgeArg {
     Full,
     Keep,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum PassthroughArg {
+    /// Pass the reference frame through untouched
+    Reference,
+    /// Combine the window's frames without alignment
+    Blend,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -327,6 +391,71 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             );
             Ok(())
         }
+        Commands::Info {
+            input,
+            focal_length,
+            pixel_pitch,
+        } => {
+            let frames = discover_frames_in_dir(&input)?;
+            if frames.is_empty() {
+                return Err(tlstack_core::TlError::InvalidConfig(format!(
+                    "No supported frames found in {}",
+                    input.display()
+                )));
+            }
+            let metas: Vec<FrameMeta> = frames
+                .iter()
+                .map(|p| read_frame_meta(p).unwrap_or_default())
+                .collect();
+            let first = &metas[0];
+            let text = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".into());
+            println!("Frames:   {}", frames.len());
+            println!("Camera:   {} {}", text(&first.make), text(&first.model));
+            println!("Lens:     {}", text(&first.lens));
+            println!(
+                "Exposure: {} s | f/{} | ISO {} | {} mm",
+                first.exposure_time_s.map_or("?".into(), |v| format!("{v}")),
+                first.f_number.map_or("?".into(), |v| format!("{v}")),
+                first.iso.map_or("?".into(), |v| v.to_string()),
+                first.focal_length_mm.map_or("?".into(), |v| format!("{v}")),
+            );
+            let (width, height) = decode_frame(&frames[0], InputColorSpace::Srgb)?.dimensions();
+            let manual = OpticsOverride {
+                focal_length_mm: focal_length,
+                pixel_pitch_um: pixel_pitch,
+            };
+            match resolve_optics(first, &manual, width, height) {
+                Some(o) => println!(
+                    "Optics:   {:.1} mm ({:?}) | pixel pitch {:.2} um ({:?}) | {:.1} arcsec/px | FOV {:.1} x {:.1} deg",
+                    o.focal_length_mm,
+                    o.focal_source,
+                    o.pixel_pitch_um,
+                    o.pitch_source,
+                    o.plate_scale_arcsec_px,
+                    o.fov_deg.0,
+                    o.fov_deg.1
+                ),
+                None => println!(
+                    "Optics:   unknown (pass --focal-length and/or --pixel-pitch to compute plate scale)"
+                ),
+            }
+            let evs: Vec<f32> = relative_ev(&metas).into_iter().flatten().collect();
+            if evs.len() >= 2 {
+                let (lo, hi) = evs
+                    .iter()
+                    .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+                println!(
+                    "EV_meta:  {:+.2} .. {:+.2} stops relative to the first frame ({} of {} frames carry exposure data)",
+                    lo,
+                    hi,
+                    evs.len(),
+                    metas.len()
+                );
+            } else {
+                println!("EV_meta:  no exposure metadata");
+            }
+            Ok(())
+        }
         Commands::Stack {
             input,
             output,
@@ -369,6 +498,16 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             watermark_anchor,
             profile,
             threads,
+            no_passthrough,
+            passthrough_mode,
+            min_stars,
+            anti_flicker,
+            flicker_strength,
+            flicker_radius,
+            star_saturation,
+            star_reduction,
+            star_color_calibration,
+            chroma_denoise,
         } => {
             let mut active_preset = match preset {
                 Some(ref p) => StackPreset::load_from_file(p)?,
@@ -528,6 +667,43 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                 active_preset.watermark.anchor = parsed;
             }
 
+            if no_passthrough {
+                active_preset.passthrough.enabled = false;
+            }
+            if let Some(mode) = passthrough_mode {
+                active_preset.passthrough.mode = match mode {
+                    PassthroughArg::Reference => PassthroughMode::ReferenceOnly,
+                    PassthroughArg::Blend => PassthroughMode::UnalignedBlend,
+                };
+            }
+            if let Some(n) = min_stars {
+                active_preset.passthrough.min_stars = n;
+            }
+            if anti_flicker {
+                active_preset.flicker.enabled = true;
+            }
+            if let Some(v) = flicker_strength {
+                active_preset.flicker.strength = v.clamp(0.0, 1.0);
+            }
+            if let Some(r) = flicker_radius {
+                active_preset.flicker.radius_frames = r.clamp(1, 120);
+            }
+            if let Some(v) = star_saturation {
+                active_preset.astro.star_saturation_enabled = true;
+                active_preset.astro.star_saturation = v.clamp(0.0, 4.0);
+            }
+            if let Some(v) = star_reduction {
+                active_preset.astro.star_reduction_enabled = true;
+                active_preset.astro.star_reduction_strength = v.clamp(0.0, 1.0);
+            }
+            if star_color_calibration {
+                active_preset.astro.color_calibration_enabled = true;
+            }
+            if let Some(v) = chroma_denoise {
+                active_preset.astro.chroma_denoise_enabled = true;
+                active_preset.astro.chroma_denoise_strength = v.clamp(0.0, 1.0);
+            }
+
             if let Some(save_path) = save_preset {
                 active_preset.save_to_file(&save_path)?;
                 println!("Saved preset to {}", save_path.display());
@@ -681,6 +857,18 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                 t.write_secs,
                 t.meteor_detect_secs
             );
+            if t.flicker_measure_secs > 0.0 || t.astro_secs > 0.0 {
+                println!(
+                    "         anti-flicker pass={:.2}s | astro={:.2}s",
+                    t.flicker_measure_secs, t.astro_secs
+                );
+            }
+            if report.passthrough_frames > 0 {
+                println!(
+                    "Passthrough: {} starless output frame(s) were passed through without alignment.",
+                    report.passthrough_frames
+                );
+            }
             if let Some(mr) = &report.meteor_report {
                 if let Some(out_tif) = &mr.output_path {
                     println!(

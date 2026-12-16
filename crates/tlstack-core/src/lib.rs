@@ -1,9 +1,12 @@
 pub mod align;
+pub mod astro;
 pub mod cache;
 pub mod calibration;
 pub mod compute;
 pub mod demosaic;
 pub mod error;
+pub mod exif;
+pub mod flicker;
 pub mod image_buf;
 pub mod io;
 pub mod layered_tiff;
@@ -19,6 +22,7 @@ pub mod warp;
 pub mod watermark;
 
 pub use align::{align_stars, AlignConfig, LocalMesh, StarTransform};
+pub use astro::{apply_astro, AstroConfig, AstroState};
 pub use cache::{
     downsample_proxy, hash_stage_key, ScaledRadius, StageCache, StageCacheStats, StageId,
     MAX_PROXY_DIM,
@@ -29,6 +33,11 @@ pub use calibration::{
 };
 pub use compute::{ComputeMode, ComputeSettings, PerformanceProfile};
 pub use error::{Result, TlError};
+pub use exif::{
+    lookup_sensor, read_frame_meta, relative_ev, resolve_optics, FrameMeta, Optics,
+    OpticsOverride, OpticsSource, SensorInfo,
+};
+pub use flicker::{deflicker_gains, measure_frame_luma, smooth_luma_series, FlickerConfig};
 pub use image_buf::{BayerImage, CfaPattern, DecodedFrame, LinearImage, SkyMask};
 pub use io::{
     decode_frame, discover_frames_in_dir, save_image, save_image_with_watermark,
@@ -44,7 +53,7 @@ pub use meteor::{
 pub use pipeline::{
     build_calibration_masters, plan_windows, prepare_mask, preview_single_window,
     preview_single_window_with_masters, process_sequence, process_sequence_with_masters,
-    EdgeHandling, PreviewResult, ProgressUpdate, RunReport, StackConfig, StageTimings,
+    EdgeHandling, PassthroughConfig, PassthroughMode, PreviewResult, ProgressUpdate, RunReport, StackConfig, StageTimings,
     VideoExportConfig,
 };
 pub use preset::{LoadedPresetFile, PresetStackMode, StackPreset};

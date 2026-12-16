@@ -292,6 +292,7 @@ impl TlStackApp {
             baseline_preset: Some(self.baseline_preset.clone()),
             compute: self.compute,
             auto_preview: self.auto_preview,
+            optics_override: self.optics_override,
             orientation: self.cfg.orientation,
             watermark: self.cfg.watermark.clone(),
         }
@@ -517,6 +518,8 @@ impl TlStackApp {
                     .collect();
                 self.frame_enabled = frames.iter().map(|p| !excluded_before.contains(p)).collect();
                 self.frame_filter.clear();
+                // Header-only read of one file: cheap enough for the UI thread.
+                self.sequence_meta = frames.first().and_then(|p| read_frame_meta(p).ok());
                 self.input_dir = Some(dir.clone());
                 self.last_input_dir = Some(dir);
                 self.input_frames = frames;
@@ -1161,15 +1164,98 @@ impl TlStackApp {
     /// Oriented proxy of the stacked preview currently held in `stacked_preview`.
     #[cfg(test)]
     pub(crate) fn stacked_oriented_proxy(&mut self) -> Option<Arc<LinearImage>> {
-        let stk = self.stacked_preview.as_ref()?;
-        Some(oriented_proxy(
+        let stk = self.stacked_preview.clone()?;
+        let max_dim = self.compute.effective_proxy_max_dim();
+        Some(self.stacked_proxy_with_astro(&stk, max_dim))
+    }
+
+    /// The sky mask the astro stage sees (none in all-sky mode), as in the export.
+    fn astro_mask(&self) -> Option<&SkyMask> {
+        self.sky_mask
+            .as_ref()
+            .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky)
+    }
+
+    /// Oriented proxy of the stacked frame `stk`, with the astro stage applied when it is on.
+    fn stacked_proxy_with_astro(&mut self, stk: &LinearImage, max_dim: u32) -> Arc<LinearImage> {
+        if !self.cfg.astro.is_active() {
+            return oriented_proxy(
+                &mut self.stage_cache,
+                StageId::StackedProxy,
+                self.stacked_preview_gen,
+                max_dim,
+                self.cfg.orientation,
+                stk,
+            );
+        }
+        // Hashing a full-resolution mask is too slow to repeat on every slider step.
+        if self.mask_tex_dirty {
+            self.astro_mask_key = None;
+        }
+        let mask = self
+            .sky_mask
+            .as_ref()
+            .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky);
+        let mask_key = mask.map(|m| {
+            *self.astro_mask_key.get_or_insert_with(|| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (m.width, m.height).hash(&mut h);
+                for a in &m.alpha {
+                    h.write_u32(a.to_bits());
+                }
+                h.finish()
+            })
+        });
+        astro_oriented_proxy(
             &mut self.stage_cache,
-            StageId::StackedProxy,
             self.stacked_preview_gen,
-            self.compute.effective_proxy_max_dim(),
+            max_dim,
             self.cfg.orientation,
             stk,
-        ))
+            (&self.cfg.astro, mask, mask_key),
+            &self.compute,
+        )
+    }
+
+    /// RGB8 preview of the stacked frame. Stage order matches the export:
+    /// stack -> astro -> orientation -> watermark, on the Proxy or (Refresh) at full resolution.
+    pub(crate) fn build_stacked_preview_rgb(
+        &mut self,
+        source: &LinearImage,
+        max_tex_side: u32,
+        wm_loaded: Option<&LoadedWatermark>,
+    ) -> (u32, u32, Vec<u8>) {
+        if !self.cfg.astro.is_active() {
+            return self.build_preview_rgb(
+                StageId::StackedProxy,
+                self.stacked_preview_gen,
+                source,
+                max_tex_side,
+                wm_loaded,
+            );
+        }
+        let wm_cfg = self.cfg.watermark.clone();
+        let (w, h, mut rgb) = if self.preview_full_res {
+            // Full-resolution Refresh: nothing full-size enters the StageCache.
+            let mut img = source.clone();
+            let astro = self.cfg.astro;
+            let mask = self.astro_mask();
+            self.compute
+                .run_in_pool(|| apply_astro(&mut img, mask, &astro, &mut AstroState::default()));
+            if !self.cfg.orientation.is_identity() {
+                img = self.cfg.orientation.apply_to_image(&img);
+            }
+            img.to_srgb_u8_preview(max_tex_side.max(64), self.preview_exposure)
+        } else {
+            let max_dim = self.compute.effective_proxy_max_dim().min(max_tex_side.max(64));
+            let proxy = self.stacked_proxy_with_astro(source, max_dim);
+            proxy.to_srgb_u8_preview(max_dim, self.preview_exposure)
+        };
+        if let Some(wm) = wm_loaded {
+            composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg, OutputGamma::Srgb);
+        }
+        (w, h, rgb)
     }
 
     /// Render an RGB8 preview buffer for `source` using either the full-resolution Refresh path
@@ -1212,6 +1298,7 @@ impl TlStackApp {
     }
 
     pub(crate) fn rebuild_textures_if_needed(&mut self, ctx: &egui::Context) {
+        let stacked_redrawn = self.textures_dirty;
         if self.textures_dirty {
             self.textures_dirty = false;
             let max_tex_side = (ctx.input(|i| i.max_texture_side) as u32).clamp(600, 16384);
@@ -1233,13 +1320,7 @@ impl TlStackApp {
                 ));
             }
             if let Some(stk) = self.stacked_preview.clone() {
-                let (w, h, rgb) = self.build_preview_rgb(
-                    StageId::StackedProxy,
-                    self.stacked_preview_gen,
-                    &stk,
-                    max_tex_side,
-                    wm_loaded.as_deref(),
-                );
+                let (w, h, rgb) = self.build_stacked_preview_rgb(&stk, max_tex_side, wm_loaded.as_deref());
                 let color_img = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
                 self.stacked_tex = Some(ctx.load_texture(
                     "stacked_frame",
@@ -1253,6 +1334,12 @@ impl TlStackApp {
 
         if self.mask_tex_dirty {
             self.mask_tex_dirty = false;
+            self.astro_mask_key = None;
+            // The astro stage only works on the sky, so an edited mask changes the stacked
+            // preview too: redraw it (debounced, so a brush stroke stays smooth).
+            if self.cfg.astro.is_active() && self.stacked_preview.is_some() && !stacked_redrawn {
+                self.schedule_preview_refresh();
+            }
             if let Some(mask) = &self.sky_mask {
                 let mut rgba = vec![0u8; (mask.width as usize) * (mask.height as usize) * 4];
                 for (i, &a) in mask.alpha.iter().enumerate() {
@@ -1320,6 +1407,52 @@ fn oriented_proxy(
     oriented
 }
 
+/// Stacked proxy with the astro stage applied, then oriented.
+///
+/// Stage order matches the export: stack -> astro -> orientation. The astro result is cached
+/// on the settings and the sky mask, so turning the image or changing the watermark reuses it
+/// and only an astro control (or the mask) recomputes it.
+fn astro_oriented_proxy(
+    cache: &mut StageCache,
+    image_gen: u64,
+    max_dim: u32,
+    orient: Orientation,
+    source: &LinearImage,
+    (astro, mask, mask_key): (&AstroConfig, Option<&SkyMask>, Option<u64>),
+    compute: &ComputeSettings,
+) -> Arc<LinearImage> {
+    let astro_key = hash_stage_key(&(StageId::AstroProxy, image_gen, max_dim, astro.cache_key(), mask_key));
+    let oriented_key = hash_stage_key(&(astro_key, orient));
+    if !orient.is_identity() {
+        if let Some(hit) = cache.get(StageId::OrientedProxy, oriented_key) {
+            return hit;
+        }
+    }
+    let processed = if let Some(hit) = cache.get(StageId::AstroProxy, astro_key) {
+        hit
+    } else {
+        let base = oriented_proxy(
+            cache,
+            StageId::StackedProxy,
+            image_gen,
+            max_dim,
+            Orientation::IDENTITY,
+            source,
+        );
+        let mut img = (*base).clone();
+        compute.run_in_pool(|| apply_astro(&mut img, mask, astro, &mut AstroState::default()));
+        let img = Arc::new(img);
+        cache.insert(StageId::AstroProxy, astro_key, Arc::clone(&img));
+        img
+    };
+    if orient.is_identity() {
+        return processed;
+    }
+    let oriented = Arc::new(orient.apply_to_image(&processed));
+    cache.insert(StageId::OrientedProxy, oriented_key, Arc::clone(&oriented));
+    oriented
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1361,6 +1494,7 @@ mod tests {
                 avg_rms_px: 0.0,
                 alignment_failures: 0,
                 elapsed_secs: 0.0,
+                passthrough: false,
             }),
         };
         app.tx.send(preview(10)).unwrap();
@@ -1385,6 +1519,99 @@ mod tests {
         app.stacked_oriented_proxy().unwrap();
         assert_eq!(app.stage_cache.stats().hits, after.hits + 1);
         assert_eq!(app.stage_cache.stats().misses, after.misses);
+    }
+
+    /// A star field the astro stage has something to do with.
+    fn starry_image() -> LinearImage {
+        let (w, h) = (320u32, 240u32);
+        let mut img = LinearImage::new_zeroed(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let mut v = 0.05f32;
+                for gy in 0..5u32 {
+                    for gx in 0..7u32 {
+                        let (cx, cy) = (30.0 + gx as f32 * 43.0, 30.0 + gy as f32 * 45.0);
+                        let d2 = (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2);
+                        v += 0.3 * (-d2 / (2.0 * 1.6 * 1.6)).exp();
+                    }
+                }
+                img.set_rgb_f32(x, y, [v, v * 0.8, v * 0.6]);
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn astro_stage_shows_in_the_stacked_proxy_and_is_cached_across_orientation() {
+        let mut app = TlStackApp::new_for_test();
+        app.stacked_preview = Some(starry_image());
+        app.stacked_preview_gen = 1;
+        let plain = app.stacked_oriented_proxy().unwrap();
+
+        app.cfg.astro.star_reduction_enabled = true;
+        app.cfg.astro.star_reduction_strength = 1.0;
+        let reduced = app.stacked_oriented_proxy().unwrap();
+        assert!(reduced.data != plain.data, "astro settings must change the preview");
+
+        // Same settings again: served from the cache, bit-identical.
+        let hits = app.stage_cache.stats().hits;
+        let again = app.stacked_oriented_proxy().unwrap();
+        assert!(Arc::ptr_eq(&reduced, &again));
+        assert_eq!(app.stage_cache.stats().hits, hits + 1);
+
+        // Turning the image reuses the astro result instead of recomputing it.
+        app.cfg.orientation.rotate_cw();
+        let turned = app.stacked_oriented_proxy().unwrap();
+        assert_eq!((turned.width, turned.height), (reduced.height, reduced.width));
+        assert!(turned.data == app.cfg.orientation.apply_to_image(&reduced).data);
+
+        // A different setting is a different image; switching everything off restores the plain proxy.
+        app.cfg.orientation = Orientation::IDENTITY;
+        app.cfg.astro.star_reduction_strength = 0.3;
+        let lighter = app.stacked_oriented_proxy().unwrap();
+        assert!(lighter.data != reduced.data);
+
+        // The texture path uses the same image, on the Proxy and on a full-resolution Refresh.
+        app.preview_exposure = 0.0;
+        let shown = app.build_stacked_preview_rgb(&starry_image(), 4096, None);
+        assert!(shown.2 == lighter.to_srgb_u8_preview(4096, 0.0).2);
+        app.preview_full_res = true;
+        assert!(app.build_stacked_preview_rgb(&starry_image(), 4096, None).2 == shown.2);
+        app.preview_full_res = false;
+        app.cfg.astro.star_reduction_enabled = false;
+        assert!(app.stacked_oriented_proxy().unwrap().data == plain.data);
+
+        // The sky mask is part of the key: masking the stars out leaves them untouched.
+        app.cfg.astro.star_reduction_enabled = true;
+        app.sky_mask = Some(SkyMask::empty(320, 240));
+        app.mask_tex_dirty = true;
+        assert!(app.stacked_oriented_proxy().unwrap().data == plain.data);
+    }
+
+    #[test]
+    fn new_settings_survive_the_preset_and_persisted_state_round_trip() {
+        let mut app = TlStackApp::new_for_test();
+        app.cfg.flicker.enabled = true;
+        app.cfg.flicker.strength = 0.6;
+        app.cfg.passthrough.mode = PassthroughMode::UnalignedBlend;
+        app.cfg.passthrough.min_stars = 20;
+        app.cfg.astro.color_calibration_enabled = true;
+        app.cfg.astro.star_saturation = 2.2;
+        app.optics_override.focal_length_mm = Some(14.0);
+
+        let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+        let saved: PersistedGuiState = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved.optics_override.focal_length_mm, Some(14.0));
+
+        let mut restored = TlStackApp::new_for_test();
+        restored.apply_stack_preset(&saved.preset);
+        assert_eq!(restored.cfg.flicker, app.cfg.flicker);
+        assert_eq!(restored.cfg.passthrough, app.cfg.passthrough);
+        assert_eq!(restored.cfg.astro, app.cfg.astro);
+        assert_eq!(restored.build_effective_config().astro, app.cfg.astro);
+        assert!(!restored.preset_is_modified());
+        restored.cfg.astro.star_reduction_enabled = true;
+        assert!(restored.preset_is_modified());
     }
 
     #[test]
@@ -1503,6 +1730,7 @@ mod tests {
                     avg_rms_px: 0.5,
                     alignment_failures: 3,
                     elapsed_secs: 1.0,
+                    passthrough: false,
                 }),
             })
             .unwrap();

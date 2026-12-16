@@ -135,6 +135,13 @@ pub(crate) struct TlStackApp {
     pub(crate) recent_checked_at: f64,
     /// `mask_untouched` values saved alongside `mask_undo_stack` entries.
     pub(crate) mask_untouched_undo: Vec<bool>,
+    /// Capture metadata of the first frame of the loaded sequence.
+    pub(crate) sequence_meta: Option<FrameMeta>,
+    /// Manual focal length / pixel pitch overrides.
+    pub(crate) optics_override: OpticsOverride,
+    /// Content hash of `sky_mask` for the astro preview cache; `None` until needed and
+    /// again after every mask change.
+    pub(crate) astro_mask_key: Option<u64>,
 }
 
 impl Drop for TlStackApp {
@@ -252,6 +259,9 @@ impl TlStackApp {
             recent_check_inflight: Arc::new(AtomicBool::new(false)),
             recent_checked_at: f64::NEG_INFINITY,
             mask_untouched_undo: Vec::new(),
+            sequence_meta: None,
+            optics_override: OpticsOverride::default(),
+            astro_mask_key: None,
         }
     }
 
@@ -310,6 +320,7 @@ impl TlStackApp {
         self.stage_cache
             .set_budget_mb(self.compute.effective_cache_budget_mb());
         self.auto_preview = saved.auto_preview;
+        self.optics_override = saved.optics_override;
         // Preserve orientation & watermark across restarts (falling back to legacy preset fields if needed)
         self.cfg.orientation = if !saved.orientation.is_identity() {
             saved.orientation
