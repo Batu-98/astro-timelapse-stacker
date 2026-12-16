@@ -55,7 +55,7 @@ impl LocalAdjust {
 
     /// The same adjustments expressed for the global develop engine, so a layer and the
     /// global sliders of the same name do exactly the same thing.
-    fn as_develop(&self) -> DevelopConfig {
+    pub(crate) fn as_develop(&self) -> DevelopConfig {
         DevelopConfig {
             enabled: true,
             exposure: self.exposure.clamp(-5.0, 5.0),
@@ -439,7 +439,7 @@ fn sample_u8(data: &[u8], w: usize, h: usize, nx: f32, ny: f32) -> f32 {
 
 /// Where one layer acts, ready to be sampled.
 #[derive(Clone, Debug)]
-enum Plane {
+pub(crate) enum Plane {
     Radial {
         mask: RadialMask,
         /// Inner edge of the fade as a fraction of the radius.
@@ -591,6 +591,12 @@ impl MaskPlanes {
                 _ => 0,
             })
             .sum()
+    }
+
+    /// Expose built layer planes to crate-internal GPU backends.
+    #[cfg(feature = "gpu")]
+    pub(crate) fn layer_planes(&self) -> &[Option<Plane>] {
+        &self.layers
     }
 
     /// Mask value (`0..=1`) of layer `idx` at a sensor-space normalised point; `0` for a

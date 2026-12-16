@@ -3055,3 +3055,164 @@ fn test_faz4_star_shape_correction_rounds_elongated_stars_in_the_export() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_gpu_pipeline_parity_and_forced_cpu_fallback() {
+    use tlstack_core::{
+        gpu_device_info, set_force_gpu_failure_for_test, ComputeMode, LocalAdjust, MaskLayer,
+        MaskShape, RadialMask,
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tlstack_gpu_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let scene_cfg = SyntheticSceneConfig {
+        width: 240,
+        height: 160,
+        num_frames: 4,
+        rotation_per_frame_rad: 0.012,
+        radial_distortion_k1: -0.14,
+        noise_sigma: 0.025,
+        num_stars: 90,
+        satellite_frame: Some(1),
+        num_hot_pixels: 20,
+    };
+    let seq = generate_synthetic_sequence(&scene_cfg);
+    let mut paths = Vec::new();
+    for (i, f) in seq.frames.iter().enumerate() {
+        let p = in_dir.join(format!("frame_{i:03}.tif"));
+        save_image(f, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        paths.push(p);
+    }
+
+    let mut cfg = StackConfig::default();
+    cfg.window_size = 3;
+    cfg.stride = 1;
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Linear;
+    cfg.output_format = OutputFormat::Tiff16;
+    cfg.develop.enabled = true;
+    cfg.develop.exposure = 0.25;
+    cfg.develop.contrast = 15.0;
+    cfg.develop.clarity = 20.0;
+    cfg.develop.vibrance = 15.0;
+    cfg.masks.enabled = true;
+    cfg.masks.layers.push(MaskLayer {
+        name: "Glow".into(),
+        enabled: true,
+        invert: false,
+        opacity: 0.8,
+        feather: 35.0,
+        shape: MaskShape::Radial(RadialMask {
+            cx: 0.5,
+            cy: 0.35,
+            rx: 0.3,
+            ry: 0.2,
+            angle_deg: 0.0,
+        }),
+        adjust: LocalAdjust {
+            exposure: 0.2,
+            contrast: 10.0,
+            temperature: 8.0,
+            tint: 0.0,
+            saturation: 12.0,
+        },
+    });
+
+    // 1. CPU reference run
+    cfg.compute.compute_mode = ComputeMode::Cpu;
+    let rep_cpu = process_sequence(
+        &paths,
+        &tmp.join("out_cpu"),
+        Some(&seq.ground_truth_mask),
+        &[],
+        &[],
+        &cfg,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(rep_cpu.compute_backend_used, "CPU");
+    assert!(rep_cpu.gpu_fallback_warning.is_none());
+    let cpu_out: Vec<LinearImage> = rep_cpu.output_paths.iter().map(|p| tiff_rgb(p)).collect();
+
+    // 2. Forced GPU failure -> must fall back cleanly to CPU and produce bit-identical output + warning
+    cfg.compute.compute_mode = ComputeMode::Gpu;
+    set_force_gpu_failure_for_test(true);
+    let rep_fb = process_sequence(
+        &paths,
+        &tmp.join("out_fb"),
+        Some(&seq.ground_truth_mask),
+        &[],
+        &[],
+        &cfg,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    set_force_gpu_failure_for_test(false);
+    assert!(
+        rep_fb
+            .gpu_fallback_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("GPU unavailable — running on CPU")),
+        "expected fallback warning, got {:?}",
+        rep_fb.gpu_fallback_warning
+    );
+    let fb_out: Vec<LinearImage> = rep_fb.output_paths.iter().map(|p| tiff_rgb(p)).collect();
+    assert_eq!(cpu_out.len(), fb_out.len());
+    for (a, b) in cpu_out.iter().zip(&fb_out) {
+        assert_eq!(a.data, b.data, "CPU fallback must match CPU output bit-for-bit");
+    }
+
+    // 3. Real GPU run (when host has a GPU adapter) -> verify parity vs CPU
+    if gpu_device_info().available {
+        let rep_gpu = process_sequence(
+            &paths,
+            &tmp.join("out_gpu"),
+            Some(&seq.ground_truth_mask),
+            &[],
+            &[],
+            &cfg,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert!(
+            rep_gpu.compute_backend_used.starts_with("GPU"),
+            "expected GPU backend, got {}",
+            rep_gpu.compute_backend_used
+        );
+        assert!(rep_gpu.gpu_fallback_warning.is_none());
+        let gpu_out: Vec<LinearImage> = rep_gpu.output_paths.iter().map(|p| tiff_rgb(p)).collect();
+        assert_eq!(cpu_out.len(), gpu_out.len());
+        for (a, b) in cpu_out.iter().zip(&gpu_out) {
+            let mut within_4 = 0usize;
+            let mut sq = 0.0f64;
+            for (&x, &y) in a.data.iter().zip(&b.data) {
+                if x.abs_diff(y) <= 4 {
+                    within_4 += 1;
+                }
+                let d = (x as f64 - y as f64) / 65535.0;
+                sq += d * d;
+            }
+            let frac = within_4 as f64 / a.data.len() as f64;
+            let rmse = (sq / a.data.len() as f64).sqrt();
+            assert!(
+                frac >= 0.995 && rmse < 2e-4,
+                "E2E GPU vs CPU parity failed: within_4={:.3}%, rmse={rmse:.6}",
+                frac * 100.0
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

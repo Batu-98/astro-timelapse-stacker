@@ -162,6 +162,9 @@ impl TlStackApp {
                         )
                     };
                     self.notify(kind, self.preview_stats.clone());
+                    if let Some(warn) = res.gpu_fallback_warning {
+                        self.notify(ToastKind::Warning, warn);
+                    }
                 }
                 WorkerMsg::PreviewDone {
                     session_id,
@@ -274,6 +277,9 @@ impl TlStackApp {
                     actions.push(ToastAction::NewSession);
                     self.status_line.clear();
                     self.notify_with(kind, summary, actions);
+                    if let Some(warn) = report.gpu_fallback_warning {
+                        self.notify(ToastKind::Warning, warn);
+                    }
                 }
                 WorkerMsg::BatchDone {
                     output_dir: _,

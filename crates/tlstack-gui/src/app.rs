@@ -167,6 +167,8 @@ pub(crate) struct TlStackApp {
     /// Tint the area covered by the selected layer.
     pub(crate) show_layer_overlay: bool,
     pub(crate) layer_overlay_tex: Option<(u64, egui::TextureHandle)>,
+    /// Lazily queried GPU compute adapter info shown in Program Settings (never polled per frame).
+    pub(crate) cached_gpu_info: Option<GpuDeviceInfo>,
 }
 
 impl Drop for TlStackApp {
@@ -301,6 +303,7 @@ impl TlStackApp {
             layer_stroke_last: None,
             show_layer_overlay: true,
             layer_overlay_tex: None,
+            cached_gpu_info: None,
         }
     }
 

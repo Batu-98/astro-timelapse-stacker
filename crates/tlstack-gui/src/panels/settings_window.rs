@@ -1,6 +1,6 @@
 //! Program Settings modal window opened from the top menu bar.
-//! Controls CPU performance profile, manual thread override, and Proxy StageCache limits.
-//! (GPU backend options are intentionally hidden until Faz 5 / v0.5.0.)
+//! Controls Compute Backend (CPU / GPU / Auto), CPU performance profile, manual thread override,
+//! and Proxy StageCache limits.
 
 use crate::prelude::*;
 use crate::ui::icons::ph;
@@ -13,6 +13,10 @@ impl TlStackApp {
         if !self.show_settings {
             return;
         }
+        let gpu_info = self
+            .cached_gpu_info
+            .get_or_insert_with(gpu_device_info)
+            .clone();
         let mut open = self.show_settings;
         let mut close_clicked = false;
         let total_cores = ComputeSettings::available_cores();
@@ -25,6 +29,42 @@ impl TlStackApp {
             .show(ctx, |ui| {
                 let p = palette(ui.visuals());
 
+                sub_header(ui, "Compute Backend");
+                let prev_mode = self.compute.compute_mode;
+                segmented(
+                    ui,
+                    &mut self.compute.compute_mode,
+                    &[
+                        (ComputeMode::Cpu, "CPU"),
+                        (ComputeMode::Gpu, "GPU"),
+                        (ComputeMode::AutoFastest, "Auto (Fastest)"),
+                    ],
+                );
+                if self.compute.compute_mode != prev_mode {
+                    self.textures_dirty = true;
+                }
+                let gpu_status = if gpu_info.available {
+                    format!("Detected GPU: {} ({})", gpu_info.name, gpu_info.backend)
+                } else {
+                    match &gpu_info.error {
+                        Some(err) => format!("GPU unavailable ({err}) — CPU fallback active"),
+                        None => "GPU unavailable — CPU fallback active".to_string(),
+                    }
+                };
+                ui.label(
+                    RichText::new(gpu_status)
+                        .small()
+                        .color(if gpu_info.available { p.muted } else { p.warn }),
+                );
+                ui.label(
+                    RichText::new(
+                        "Auto keeps interactive proxies (<= 2 MP) on CPU for instant slider response and accelerates full-res Refresh & Batch Export on GPU.",
+                    )
+                    .small()
+                    .color(p.faint),
+                );
+
+                ui.add_space(6.0);
                 sub_header(ui, "CPU & Threading");
                 ui.label(RichText::new("Performance profile").weak());
                 let prev_profile = self.compute.profile;

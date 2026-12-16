@@ -6,7 +6,7 @@ use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig}
 use tlstack_core::{
     decode_frame, discover_frames_in_dir, load_watermark_preset, process_sequence,
     count_exif_steps, import_xmp_sequence, read_frame_meta, read_sequence_meta, relative_ev,
-    resolve_optics, save_image, DevelopConfig, EdgeHandling, FrameMeta, Sidecar,
+    resolve_optics, save_image, ComputeMode, DevelopConfig, EdgeHandling, FrameMeta, Sidecar,
     GroundMode, InputColorSpace, OpticsOverride, PassthroughMode, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity,
     Orientation, OutputFormat, OutputGamma, PerformanceProfile, PresetStackMode, SkyMask,
     StackPreset, VideoCodec, VideoExportConfig, WatermarkAnchor,
@@ -297,6 +297,10 @@ enum Commands {
         #[arg(long)]
         threads: Option<usize>,
 
+        /// Compute backend for stacking & develop/masks (cpu, gpu, or auto; default: auto)
+        #[arg(long, value_enum)]
+        compute: Option<ComputeArg>,
+
         /// Treat starless (daylight / cloudy) windows as alignment failures instead of passing them through
         #[arg(long)]
         no_passthrough: bool,
@@ -449,6 +453,13 @@ enum ProfileArg {
     Eco,
     Balanced,
     Max,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ComputeArg {
+    Cpu,
+    Gpu,
+    Auto,
 }
 
 fn main() -> ExitCode {
@@ -607,6 +618,7 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             watermark_anchor,
             profile,
             threads,
+            compute,
             no_passthrough,
             passthrough_mode,
             min_stars,
@@ -842,6 +854,13 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             if let Some(t) = threads {
                 cfg.compute.manual_threads = Some(t.max(1));
             }
+            if let Some(c) = compute {
+                cfg.compute.compute_mode = match c {
+                    ComputeArg::Cpu => ComputeMode::Cpu,
+                    ComputeArg::Gpu => ComputeMode::Gpu,
+                    ComputeArg::Auto => ComputeMode::AutoFastest,
+                };
+            }
             if let Some(vpath) = video {
                 cfg.video_export = Some(VideoExportConfig {
                     output_path: vpath,
@@ -1012,10 +1031,11 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                 .map(|mb| format!(" | peak RAM={:.0} MB", mb))
                 .unwrap_or_default();
             println!(
-                "Finished {} output frames in {:.2}s ({:.2} frames/s) | avg stars={:.1}, avg RMS={:.2}px | skipped={}{}",
+                "Finished {} output frames in {:.2}s ({:.2} frames/s) | backend={} | avg stars={:.1}, avg RMS={:.2}px | skipped={}{}",
                 report.output_frames,
                 report.elapsed_secs,
                 report.output_frames as f64 / report.elapsed_secs.max(1e-6),
+                report.compute_backend_used,
                 report.avg_matched_stars,
                 report.avg_rms_error_px,
                 report.alignment_failures,
@@ -1074,6 +1094,9 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                         mr.scanned_frames
                     );
                 }
+            }
+            if let Some(warn) = &report.gpu_fallback_warning {
+                eprintln!("Warning: {warn}");
             }
             if report.alignment_failures > 0 {
                 eprintln!(

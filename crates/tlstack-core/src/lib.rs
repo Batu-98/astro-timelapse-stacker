@@ -8,6 +8,7 @@ pub mod error;
 pub mod develop;
 pub mod exif;
 pub mod flicker;
+pub mod gpu;
 pub mod image_buf;
 pub mod keyframes;
 pub mod io;
@@ -37,6 +38,10 @@ pub use calibration::{
     build_master_flat_from_paths, MasterDark, MasterFlat,
 };
 pub use compute::{ComputeMode, ComputeSettings, PerformanceProfile};
+pub use gpu::{
+    apply_develop_and_masks_with_compute, gpu_device_info, set_force_gpu_failure_for_test,
+    stack_window_with_compute, ComputeRunInfo, GpuDeviceInfo, AUTO_GPU_MIN_PIXELS,
+};
 pub use develop::{
     apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,
 };

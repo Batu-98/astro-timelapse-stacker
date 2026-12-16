@@ -295,7 +295,7 @@ fn combine_samples(vals: &mut [f32], mode: StackMode, bright_guard_n2: bool) -> 
     }
 }
 
-fn estimate_sky_median_rgb(img: &LinearImage, mask: Option<&SkyMask>) -> [f32; 3] {
+pub(crate) fn estimate_sky_median_rgb(img: &LinearImage, mask: Option<&SkyMask>) -> [f32; 3] {
     let n_pix = img.pixel_count();
     let step = (n_pix / 8192).max(1);
     let mut rs = Vec::with_capacity(8192);
