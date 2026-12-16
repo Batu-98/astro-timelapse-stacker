@@ -6,6 +6,7 @@ mod panels;
 mod prelude;
 mod shortcuts;
 mod state;
+mod ui;
 mod util;
 mod worker;
 

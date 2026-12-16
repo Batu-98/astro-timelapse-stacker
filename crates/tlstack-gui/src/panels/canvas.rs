@@ -100,7 +100,7 @@ impl TlStackApp {
             let rect = ui.available_rect_before_wrap();
             self.last_viewport_size = rect.size();
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(8, 10, 15));
+            painter.rect_filled(rect, 0.0, crate::ui::theme::CANVAS_BG);
 
             let is_hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 

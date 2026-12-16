@@ -91,6 +91,7 @@ pub(crate) struct TlStackApp {
     pub(crate) last_mem_poll: Instant,
     pub(crate) cached_mem: Option<ProcessMemoryMb>,
     pub(crate) status_line: String,
+    pub(crate) theme: crate::ui::theme::ThemeChoice,
 }
 
 impl Drop for TlStackApp {
@@ -105,12 +106,6 @@ impl Drop for TlStackApp {
 
 impl TlStackApp {
     pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        // Sleek dark astro-friendly palette
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = egui::Color32::from_rgb(18, 20, 28);
-        visuals.window_fill = egui::Color32::from_rgb(22, 25, 34);
-        visuals.extreme_bg_color = egui::Color32::from_rgb(10, 12, 18);
-        cc.egui_ctx.set_visuals(visuals);
 
         let (tx, rx) = mpsc::channel();
         let frame_loader_slot = Arc::new((
@@ -196,11 +191,13 @@ impl TlStackApp {
             last_mem_poll: Instant::now() - Duration::from_secs(5),
             cached_mem: process_memory_mb(),
             status_line: "Drop a folder of RAW/TIFF/PNG frames or click 'Open Input Folder' (or 'Generate Demo').".into(),
+            theme: crate::ui::theme::ThemeChoice::System,
         };
 
         if let Some(storage) = cc.storage {
             if let Some(saved) = eframe::get_value::<PersistedGuiState>(storage, eframe::APP_KEY) {
                 app.apply_stack_preset(&saved.preset);
+                app.theme = saved.theme;
                 app.preview_exposure = saved.preview_exposure.clamp(-2.0, 4.0);
                 app.show_stars_overlay = saved.show_stars_overlay;
                 app.show_mask_overlay = saved.show_mask_overlay;
@@ -230,6 +227,7 @@ impl TlStackApp {
                 }
             }
         }
+        crate::ui::theme::install(&cc.egui_ctx, app.theme);
         app
     }
 

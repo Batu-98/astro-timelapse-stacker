@@ -106,6 +106,7 @@ impl TlStackApp {
             },
             last_dark_dir: self.dark_dir.clone(),
             last_flat_dir: self.flat_dir.clone(),
+            theme: self.theme,
         }
     }
 

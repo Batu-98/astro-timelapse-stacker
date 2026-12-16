@@ -14,6 +14,7 @@ pub(crate) struct PersistedGuiState {
     pub(crate) last_output_dir: Option<PathBuf>,
     pub(crate) last_dark_dir: Option<PathBuf>,
     pub(crate) last_flat_dir: Option<PathBuf>,
+    pub(crate) theme: crate::ui::theme::ThemeChoice,
 }
 
 impl Default for PersistedGuiState {
@@ -30,6 +31,7 @@ impl Default for PersistedGuiState {
             last_output_dir: None,
             last_dark_dir: None,
             last_flat_dir: None,
+            theme: crate::ui::theme::ThemeChoice::System,
         }
     }
 }
@@ -89,4 +91,19 @@ pub(crate) enum StackModeChoice {
     KappaSigma,
     Mean,
     Median,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::ThemeChoice;
+
+    #[test]
+    fn persisted_state_without_new_fields_deserializes() {
+        let old = r#"{"preview_exposure":0.5,"show_mask_overlay":false}"#;
+        let s: PersistedGuiState = serde_json::from_str(old).unwrap();
+        assert_eq!(s.theme, ThemeChoice::System);
+        assert_eq!(s.preview_exposure, 0.5);
+        assert!(!s.show_mask_overlay);
+    }
 }
