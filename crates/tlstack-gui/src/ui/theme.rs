@@ -27,7 +27,6 @@ pub(crate) const CANVAS_BG: Color32 = Color32::from_rgb(7, 8, 12);
 
 /// Semantic colours that egui's `Visuals` has no slot for.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // some tokens are only used by later widgets
 pub(crate) struct Palette {
     pub(crate) accent: Color32,
     pub(crate) accent_weak: Color32,
@@ -71,7 +70,6 @@ const LIGHT: Palette = Palette {
 };
 
 /// Palette matching the given visuals (chosen by `dark_mode`).
-#[allow(dead_code)] // first used by the widget kit
 pub(crate) fn palette(v: &Visuals) -> Palette {
     if v.dark_mode {
         DARK

@@ -71,6 +71,7 @@ impl TlStackApp {
             });
         });
         self.show_about_window(ctx);
+        self.show_shortcuts_window(ctx);
     }
 
     fn file_menu(&mut self, ui: &mut egui::Ui) {

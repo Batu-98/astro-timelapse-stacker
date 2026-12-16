@@ -46,9 +46,21 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - **Bonus Meteor Trails (Photoshop Layered TIFF)**: Automatically scans every frame for bright linear trails and exports **only frames containing trails** into a single Photoshop-compatible 16-bit RGBA Layered TIFF (`Tag 37724` / `Lr16` — compatible with Photoshop, Affinity Photo, GIMP, and Krita) with transparent backgrounds, visible-by-default layers, non-destructive `[Meteor]` / `[Plane?]` / `[Sat?]` layer labels, optional **Align to Reference (Radiant)** star-warping, and a **Meteor-Only** scan mode.
 - **TOML Presets & Multi-Folder Batch Queue**: Save/load `.toml` stacking presets in both CLI and GUI, use built-in presets, and queue multiple sequence folders with shared calibration-master caching.
 - **Lightweight Native Desktop GUI (`egui`)**:
-  - Drag-and-drop folders, collapsible **Frames** list with per-frame enable/disable and live active-window (`[W]`) highlight
-  - Interactive Sky Mask brush / eraser / straight horizon line with 15-step **Undo (`Ctrl+Z`)** and PNG import/export
-  - Live **Original / Split / Stacked** preview with a directly draggable canvas divider, cursor-centered zoom, true `100%` (1:1 pixel) view, live FPS/ETA/RAM monitor, and `New Session` / `Reset` workflow
+  - **Dark / Light / System themes** (top-right switch, remembered between runs) with Phosphor icons throughout; the preview canvas stays dark in both
+  - **Menu bar** (File / View / Help) with a preset picker that flags unsaved changes as *modified*
+  - **Icon-card accordion** sidebar: one section open at a time, each closed card shows a one-line summary and a status dot (amber when something needs attention, such as an unpainted sky mask)
+  - **Contextual mask toolbar** floating over the preview while the Freeze Ground card is open (Pan / Paint / Erase / Horizon, brush size, Undo); `B` / `E` / `H` open it from anywhere
+  - **Frame scrubber** in the bottom bar showing the current stacking window and excluded frames, with progress and Cancel while a batch runs
+  - **Toast notifications**: info fades after a few seconds, warnings, errors and run results stay until dismissed and offer *Open folder* / *New session*
+  - **Recent folders** on the start screen and in *File ▸ Open Recent*, with frame counts and missing-folder detection
+  - **Keyboard shortcuts window** (`?` or the keyboard icon)
+  - Frames list with per-frame include/exclude, filter, live window highlight and reference badge; drag-and-drop folders; Original / Split / Stacked preview with a draggable divider and true 1:1 zoom
+
+<p align="center">
+  <img src="docs/screenshots/gui-empty.png" alt="Start screen with recent folders" width="32%">
+  <img src="docs/screenshots/gui-dark.png" alt="Dark theme with the Freeze Ground card and mask toolbar" width="32%">
+  <img src="docs/screenshots/gui-light.png" alt="Light theme" width="32%">
+</p>
 
 ## Workspace Layout
 
@@ -125,15 +137,20 @@ tlstack stack \
 
 ### GUI Keyboard Shortcuts
 
+Press `?` in the app for the full list. Single-letter keys are ignored while a text field has focus.
+
 | Shortcut | Action |
 | --- | --- |
 | `←` / `→` | Previous / Next frame |
 | `Space` | Run Window Preview / cycle Original → Split → Stacked |
-| `F` / `1` | Fit to viewport / 100% (1:1 pixels) — or double-click in Pan mode |
-| `P` / `B` / `E` / `H` | Pan / Paint Sky / Erase Ground / Horizon Line |
+| `V` | Cycle Original → Split → Stacked |
+| `F` / `1` | Fit to viewport / 1:1 pixels — or double-click in Pan mode |
+| `L` / `S` / `M` | Frames panel / alignment stars / sky mask overlay |
+| `P` / `B` / `E` / `H` | Pan / Paint Sky / Erase Ground / Horizon Line (B, E, H open the mask tools) |
 | `[` / `]` | Decrease / Increase brush size |
-| `M` | Toggle Sky Mask overlay |
 | `Ctrl+Z` | Undo last Sky Mask edit |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | New session / Open input folder / Save preset |
+| `?` / `Esc` | Show / close the shortcuts window |
 | Middle / Right-drag | Pan viewport with any tool active |
 
 ## Support

@@ -51,7 +51,7 @@ impl TlStackApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.frame_filter)
                             .hint_text(format!("{}  Filter", ph::MAGNIFYING_GLASS))
-                            .desired_width(ui.available_width() - 80.0),
+                            .desired_width(ui.available_width() - 92.0),
                     );
                     ui.add_enabled_ui(can_edit, |ui| {
                         let all_on = self.frame_enabled.iter().all(|&e| e);

@@ -1,6 +1,4 @@
 //! Small reusable widgets shared by every panel.
-// Some widgets are first used by later GUI phases; drop this once all are wired in.
-#![allow(dead_code)]
 
 use crate::prelude::*;
 use crate::ui::icons::{self, ph};
