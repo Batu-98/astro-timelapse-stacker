@@ -5,14 +5,17 @@ pub mod calibration;
 pub mod compute;
 pub mod demosaic;
 pub mod error;
+pub mod develop;
 pub mod exif;
 pub mod flicker;
 pub mod image_buf;
+pub mod keyframes;
 pub mod io;
 pub mod layered_tiff;
 pub mod meteor;
 pub mod pipeline;
 pub mod preset;
+pub mod sidecar;
 pub mod stack;
 pub mod stars;
 pub mod synthetic;
@@ -32,7 +35,14 @@ pub use calibration::{
     build_master_flat_from_paths, MasterDark, MasterFlat,
 };
 pub use compute::{ComputeMode, ComputeSettings, PerformanceProfile};
+pub use develop::{
+    apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,
+};
 pub use error::{Result, TlError};
+pub use keyframes::{
+    count_exif_steps, exif_step_gains, frame_key, read_sequence_meta, sequence_exif_gains,
+    Keyframe, KeyframeConfig, ResolvedKeyframes,
+};
 pub use exif::{
     lookup_sensor, read_frame_meta, relative_ev, resolve_optics, FrameMeta, Optics,
     OpticsOverride, OpticsSource, SensorInfo,
@@ -57,6 +67,10 @@ pub use pipeline::{
     VideoExportConfig,
 };
 pub use preset::{LoadedPresetFile, PresetStackMode, StackPreset};
+pub use sidecar::{
+    import_xmp_sequence, parse_xmp, read_xmp, sidecar_path_for_dir, xmp_sidecar_for, Sidecar,
+    XmpImport, XmpSettings, SIDECAR_FILE_NAME,
+};
 pub use stack::{stack_window, GroundMode, StackMode, StackParams};
 pub use stars::{detect_stars, Star, StarDetectConfig};
 pub use sysinfo::{process_memory_mb, ProcessMemoryMb};

@@ -1,6 +1,8 @@
 use crate::align::{align_stars, AlignConfig, StarTransform};
 use crate::astro::{apply_astro, AstroConfig, AstroState};
 use crate::cache::ScaledRadius;
+use crate::develop::{apply_develop, DevelopConfig};
+use crate::keyframes::{sequence_exif_gains, KeyframeConfig};
 use crate::calibration::{
     build_master_dark_from_paths, build_master_flat_from_paths, calibrate_bayer, calibrate_rgb,
     MasterDark, MasterFlat,
@@ -161,6 +163,12 @@ pub struct StackConfig {
     /// Astro stage applied to every stacked output frame (each option independent, all off by default).
     #[serde(default)]
     pub astro: AstroConfig,
+    /// Develop stage (tone, colour, curves) applied after the astro stage; off by default.
+    #[serde(default)]
+    pub develop: DevelopConfig,
+    /// Holy Grail: metadata exposure-step compensation and develop keyframes.
+    #[serde(default)]
+    pub keyframes: KeyframeConfig,
 }
 
 impl Default for StackConfig {
@@ -188,6 +196,8 @@ impl Default for StackConfig {
             passthrough: PassthroughConfig::default(),
             flicker: FlickerConfig::default(),
             astro: AstroConfig::default(),
+            develop: DevelopConfig::default(),
+            keyframes: KeyframeConfig::default(),
         }
     }
 }
@@ -206,6 +216,7 @@ pub struct StageTimings {
     /// Anti-flicker first pass (brightness measurement of every input frame).
     pub flicker_measure_secs: f64,
     pub astro_secs: f64,
+    pub develop_secs: f64,
 }
 
 /// Real-time progress update sent to CLI / GUI observers.
@@ -240,6 +251,10 @@ pub struct RunReport {
     pub meteor_report: Option<MeteorReport>,
     /// Output frames emitted through the starless passthrough path.
     pub passthrough_frames: usize,
+    /// Input frames whose brightness was adjusted by metadata exposure-step compensation.
+    pub exif_compensated_frames: usize,
+    /// Keyframes naming a file that is not part of the sequence (ignored).
+    pub unmatched_keyframes: Vec<String>,
 }
 
 /// Result of a fast single-window preview (for instant Before/After GUI inspection).
@@ -528,13 +543,29 @@ pub fn process_sequence_with_masters(
     let mut passthrough_frames = 0usize;
     let mut astro_state = AstroState::default();
 
+    // Holy Grail step compensation comes first: anti-flicker then measures frames that
+    // already have their steps removed, so the two never correct the same jump twice.
+    let exif_gains: Option<Arc<Vec<f32>>> = if cfg.keyframes.exif_compensation && !is_meteor_only {
+        let gains = install_or_run(worker_pool.as_ref(), || sequence_exif_gains(input_frames));
+        gains.iter().any(|g| (g - 1.0).abs() > 1e-4).then_some(gains)
+    } else {
+        None
+    };
+    let exif_compensated_frames = exif_gains
+        .as_ref()
+        .map_or(0, |g| g.iter().filter(|v| (**v - 1.0).abs() > 1e-4).count());
+    let resolved_keyframes = cfg.keyframes.resolve(input_frames);
+
     let flicker_gains: Option<Vec<f32>> =
         if cfg.flicker.is_active() && !is_meteor_only && input_frames.len() >= 3 {
             let t_fl = Instant::now();
             // Same rule as the stack itself: in all-sky mode a leftover painted mask is ignored.
             let gains = measure_flicker_gains(
                 input_frames,
-                sky_mask.filter(|_| cfg.stack.ground_mode != GroundMode::AllSky),
+                (
+                    sky_mask.filter(|_| cfg.stack.ground_mode != GroundMode::AllSky),
+                    exif_gains.as_ref().map(|g| g.as_slice()),
+                ),
                 cfg,
                 worker_pool.as_ref(),
                 cancel.as_ref(),
@@ -546,7 +577,9 @@ pub fn process_sequence_with_masters(
         } else {
             None
         };
-    let gain_for = |idx: usize| flicker_gains.as_ref().map_or(1.0, |g| g[idx]);
+    let gain_for = |idx: usize| {
+        exif_gains.as_ref().map_or(1.0, |g| g[idx]) * flicker_gains.as_ref().map_or(1.0, |g| g[idx])
+    };
 
     for (out_idx, &(win_start, win_end, ref_rel)) in windows.iter().enumerate() {
         if let Some(flag) = &cancel {
@@ -875,6 +908,15 @@ pub fn process_sequence_with_masters(
                 timings.astro_secs += t_astro.elapsed().as_secs_f64();
             }
 
+            // Develop stage: tone and colour of the finished frame, with any keyframes
+            // resolved for this window's reference frame. Before orientation, like astro.
+            if cfg.develop.is_active() || (cfg.develop.enabled && !resolved_keyframes.is_empty()) {
+                let t_dev = Instant::now();
+                let develop = resolved_keyframes.develop_for(&cfg.develop, ref_frame.index);
+                install_or_run(worker_pool.as_ref(), || apply_develop(&mut stacked, &develop, None));
+                timings.develop_secs += t_dev.elapsed().as_secs_f64();
+            }
+
             let t_write = Instant::now();
             let oriented_owned = if cfg.orientation.is_identity() {
                 None
@@ -1080,6 +1122,8 @@ pub fn process_sequence_with_masters(
         output_paths,
         meteor_report,
         passthrough_frames,
+        exif_compensated_frames,
+        unmatched_keyframes: resolved_keyframes.unmatched.clone(),
     })
 }
 
@@ -1088,7 +1132,7 @@ pub fn process_sequence_with_masters(
 /// decoded frames regardless of sequence length.
 fn measure_flicker_gains(
     input_frames: &[PathBuf],
-    sky_mask: Option<&SkyMask>,
+    (sky_mask, input_gains): (Option<&SkyMask>, Option<&[f32]>),
     cfg: &StackConfig,
     pool: Option<&rayon::ThreadPool>,
     cancel: Option<&Arc<AtomicBool>>,
@@ -1131,6 +1175,12 @@ fn measure_flicker_gains(
             rss_mb: mem.map(|m| m.rss_mb),
             peak_rss_mb: mem.map(|m| m.peak_rss_mb),
         });
+    }
+    // Measure the sequence as it will be stacked: with any earlier input gain applied.
+    if let Some(gains) = input_gains {
+        for (l, g) in lumas.iter_mut().zip(gains) {
+            *l *= g;
+        }
     }
     Ok(deflicker_gains(&lumas, &cfg.flicker))
 }
@@ -1255,20 +1305,35 @@ fn preview_single_window_in_current_pool(
     let start = end.saturating_sub(cfg.window_size);
     let ref_rel = center - start;
 
+    // Same Holy Grail step compensation as the export, so the preview shows export brightness.
+    let exif_gains = cfg
+        .keyframes
+        .exif_compensation
+        .then(|| sequence_exif_gains(input_frames));
+    let decode_and_calibrate_frame =
+        |idx: usize, dark: Option<&MasterDark>, flat: Option<&MasterFlat>, cfg: &StackConfig| {
+            decode_and_calibrate_frame(&input_frames[idx], dark, flat, cfg).map(|mut img| {
+                if let Some(gains) = &exif_gains {
+                    apply_gain_in_place(&mut img, gains[idx]);
+                }
+                img
+            })
+        };
+
     // Decode & calibrate center first to learn exact dimensions & prepare feathered mask
-    let center_img = decode_and_calibrate_frame(&input_frames[center], master_dark, master_flat, cfg)?;
+    let center_img = decode_and_calibrate_frame(center, master_dark, master_flat, cfg)?;
     let (w, h) = (center_img.width, center_img.height);
     let prepared_mask = prepare_mask(sky_mask, w, h, cfg);
     let mut center_img_opt = Some(center_img);
 
     let mut loaded: Vec<(LinearImage, Vec<Star>)> = Vec::with_capacity(end - start);
-    for (idx, frame_path) in input_frames.iter().enumerate().take(end).skip(start) {
+    for idx in start..end {
         let img = if idx == center {
             center_img_opt
                 .take()
                 .expect("center frame visited once in window")
         } else {
-            let im = decode_and_calibrate_frame(frame_path, master_dark, master_flat, cfg)?;
+            let im = decode_and_calibrate_frame(idx, master_dark, master_flat, cfg)?;
             if im.width != w || im.height != h {
                 return Err(TlError::DimensionMismatch {
                     expected_w: w,

@@ -2,6 +2,7 @@ use crate::prelude::*;
 
 mod align;
 mod astro;
+pub(crate) mod develop;
 mod card;
 mod mask;
 mod model;
@@ -32,6 +33,7 @@ impl TlStackApp {
                             Section::Align => self.section_align(ui),
                             Section::Astro => self.section_astro(ui),
                             Section::Mask => self.section_mask(ui),
+                            Section::Develop => self.section_develop(ui),
                             Section::Output => self.section_output(ui),
                             Section::Queue => self.section_queue(ui),
                         });

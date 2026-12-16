@@ -637,7 +637,7 @@ fn saturate_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, saturat
 }
 
 /// Three box-blur passes (a close approximation of a Gaussian) on a single plane.
-fn box_blur3(plane: &mut [f32], w: usize, h: usize, radius: usize) {
+pub(crate) fn box_blur3(plane: &mut [f32], w: usize, h: usize, radius: usize) {
     if radius == 0 || w == 0 || h == 0 {
         return;
     }

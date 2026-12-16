@@ -142,6 +142,13 @@ pub(crate) struct TlStackApp {
     /// Content hash of `sky_mask` for the astro preview cache; `None` until needed and
     /// again after every mask change.
     pub(crate) astro_mask_key: Option<u64>,
+    /// Blurred luminance planes for the develop preview of the original (0) and stacked (1)
+    /// proxy, keyed on the image they were built from. Slider drags reuse them.
+    pub(crate) develop_bases: [Option<(u64, Arc<DetailBase>)>; 2],
+    /// Tone curve shown in the curve editor.
+    pub(crate) curve_channel: crate::panels::sidebar::develop::CurveChannel,
+    /// Develop settings and keyframes as last loaded from / saved to the sidecar.
+    pub(crate) sidecar_baseline: Sidecar,
 }
 
 impl Drop for TlStackApp {
@@ -262,6 +269,9 @@ impl TlStackApp {
             sequence_meta: None,
             optics_override: OpticsOverride::default(),
             astro_mask_key: None,
+            develop_bases: [None, None],
+            curve_channel: Default::default(),
+            sidecar_baseline: Sidecar::default(),
         }
     }
 
@@ -321,6 +331,10 @@ impl TlStackApp {
             .set_budget_mb(self.compute.effective_cache_budget_mb());
         self.auto_preview = saved.auto_preview;
         self.optics_override = saved.optics_override;
+        // The develop look is session state like orientation: restored as saved, not reset
+        // by the preset baseline juggling above.
+        self.cfg.develop = saved.preset.develop.clone();
+        self.cfg.keyframes.exif_compensation = saved.preset.exif_compensation;
         // Preserve orientation & watermark across restarts (falling back to legacy preset fields if needed)
         self.cfg.orientation = if !saved.orientation.is_identity() {
             saved.orientation

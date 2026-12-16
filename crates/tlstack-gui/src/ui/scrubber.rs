@@ -52,6 +52,7 @@ pub(crate) fn scrubber(
     n: usize,
     window: std::ops::Range<usize>,
     excluded: &[bool],
+    keyframes: &[usize],
 ) -> Option<usize> {
     let p = palette(ui.visuals());
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 20.0), Sense::click_and_drag());
@@ -84,6 +85,22 @@ pub(crate) fn scrubber(
         painter.rect_filled(band, CornerRadius::same(3), p.accent.gamma_multiply(0.55));
     }
 
+    // Keyframe markers: a small diamond above the track.
+    for &k in keyframes.iter().filter(|k| **k < n) {
+        let x = index_to_x(k, n, left, width);
+        let c = egui::pos2(x, cy - 7.0);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(c.x, c.y - 3.5),
+                egui::pos2(c.x + 3.5, c.y),
+                egui::pos2(c.x, c.y + 3.5),
+                egui::pos2(c.x - 3.5, c.y),
+            ],
+            p.ok,
+            egui::Stroke::NONE,
+        ));
+    }
+
     // Knob
     let kx = index_to_x(current, n, left, width);
     painter.rect_filled(
@@ -94,7 +111,12 @@ pub(crate) fn scrubber(
 
     if let Some(pos) = resp.hover_pos() {
         let i = x_to_index(pos.x, n, left, width);
-        resp.clone().on_hover_text_at_pointer(format!("Frame {}", i + 1));
+        let label = if keyframes.contains(&i) {
+            format!("Frame {} · keyframe", i + 1)
+        } else {
+            format!("Frame {}", i + 1)
+        };
+        resp.clone().on_hover_text_at_pointer(label);
     }
     if resp.clicked() || resp.dragged() {
         if let Some(pos) = resp.interact_pointer_pos() {

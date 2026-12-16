@@ -1,0 +1,935 @@
+//! Non-destructive sidecars.
+//!
+//! * **`.tlstack.xml` (read + write).** One file per sequence folder holding the develop
+//!   settings, tone curves and keyframes. Source frames are never touched: the sidecar is a
+//!   separate file, written to a temporary name first and then renamed into place.
+//! * **Adobe `.xmp` (read only).** The portable basics of a Lightroom / Camera Raw sidecar
+//!   (`crs:Temperature`, `crs:Tint`, `crs:Exposure2012`, `crs:ToneCurvePV2012*`) are imported.
+//!   Nothing in this module ever opens an `.xmp` for writing.
+
+use crate::develop::{CurvePoints, DevelopConfig};
+use crate::error::{Result, TlError};
+use crate::io::is_supported_image_path;
+use crate::keyframes::{frame_key, Keyframe, KeyframeConfig};
+use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
+use quick_xml::{Reader, Writer};
+use std::path::{Path, PathBuf};
+
+/// File name of the sequence sidecar inside a frame folder.
+pub const SIDECAR_FILE_NAME: &str = "sequence.tlstack.xml";
+const SIDECAR_VERSION: &str = "1";
+
+/// Where the sidecar of the sequence in `dir` lives.
+pub fn sidecar_path_for_dir(dir: &Path) -> PathBuf {
+    dir.join(SIDECAR_FILE_NAME)
+}
+
+/// Everything a `.tlstack.xml` stores.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sidecar {
+    pub develop: DevelopConfig,
+    pub keyframes: KeyframeConfig,
+}
+
+fn xml_err(context: &str, e: impl std::fmt::Display) -> TlError {
+    TlError::InvalidConfig(format!("{context}: {e}"))
+}
+
+const DEVELOP_FIELDS: [&str; 13] = [
+    "temperature",
+    "tint",
+    "exposure",
+    "contrast",
+    "highlights",
+    "shadows",
+    "whites",
+    "blacks",
+    "texture",
+    "clarity",
+    "deblur",
+    "vibrance",
+    "saturation",
+];
+
+fn develop_field<'a>(d: &'a mut DevelopConfig, name: &str) -> Option<&'a mut f32> {
+    Some(match name {
+        "temperature" => &mut d.temperature,
+        "tint" => &mut d.tint,
+        "exposure" => &mut d.exposure,
+        "contrast" => &mut d.contrast,
+        "highlights" => &mut d.highlights,
+        "shadows" => &mut d.shadows,
+        "whites" => &mut d.whites,
+        "blacks" => &mut d.blacks,
+        "texture" => &mut d.texture,
+        "clarity" => &mut d.clarity,
+        "deblur" => &mut d.deblur,
+        "vibrance" => &mut d.vibrance,
+        "saturation" => &mut d.saturation,
+        _ => return None,
+    })
+}
+
+fn curve_slot<'a>(d: &'a mut DevelopConfig, channel: &str) -> Option<&'a mut CurvePoints> {
+    Some(match channel {
+        "rgb" => &mut d.curves.rgb,
+        "red" => &mut d.curves.red,
+        "green" => &mut d.curves.green,
+        "blue" => &mut d.curves.blue,
+        _ => return None,
+    })
+}
+
+/// Attributes of an element as `(local name, unescaped value)` pairs.
+fn attributes(e: &BytesStart) -> Vec<(String, String)> {
+    e.attributes()
+        .flatten()
+        .map(|a| {
+            let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+            let value = a
+                .unescape_value()
+                .map(|v| v.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
+            (key, value)
+        })
+        .collect()
+}
+
+fn parse_f32(text: &str) -> Option<f32> {
+    text.trim().trim_start_matches('+').parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+impl Sidecar {
+    pub fn to_xml_string(&self) -> Result<String> {
+        let mut w = Writer::new_with_indent(Vec::new(), b' ', 2);
+        let werr = |e| xml_err("Failed to write sidecar XML", e);
+        w.write_event(Event::Decl(BytesDecl::new("1.0", Some("UTF-8"), None)))
+            .map_err(werr)?;
+        let mut root = BytesStart::new("tlstack");
+        root.push_attribute(("version", SIDECAR_VERSION));
+        w.write_event(Event::Start(root)).map_err(werr)?;
+
+        let mut dev = BytesStart::new("develop");
+        dev.push_attribute(("enabled", if self.develop.enabled { "true" } else { "false" }));
+        let mut copy = self.develop.clone();
+        for name in DEVELOP_FIELDS {
+            let value = develop_field(&mut copy, name).map(|v| *v).unwrap_or(0.0);
+            dev.push_attribute((name, value.to_string().as_str()));
+        }
+        w.write_event(Event::Empty(dev)).map_err(werr)?;
+
+        let write_curve = |w: &mut Writer<Vec<u8>>, channel: &str, curve: &CurvePoints| -> Result<()> {
+            let mut start = BytesStart::new("curve");
+            start.push_attribute(("channel", channel));
+            w.write_event(Event::Start(start)).map_err(werr)?;
+            for p in &curve.0 {
+                let mut point = BytesStart::new("point");
+                point.push_attribute(("x", p[0].to_string().as_str()));
+                point.push_attribute(("y", p[1].to_string().as_str()));
+                w.write_event(Event::Empty(point)).map_err(werr)?;
+            }
+            w.write_event(Event::End(BytesEnd::new("curve"))).map_err(werr)
+        };
+        let curves = &self.develop.curves;
+        for (channel, curve) in [
+            ("rgb", &curves.rgb),
+            ("red", &curves.red),
+            ("green", &curves.green),
+            ("blue", &curves.blue),
+        ] {
+            write_curve(&mut w, channel, curve)?;
+        }
+
+        let mut keys = BytesStart::new("keyframes");
+        keys.push_attribute((
+            "exifCompensation",
+            if self.keyframes.exif_compensation { "true" } else { "false" },
+        ));
+        w.write_event(Event::Start(keys)).map_err(werr)?;
+        for kf in &self.keyframes.keyframes {
+            let mut start = BytesStart::new("keyframe");
+            start.push_attribute(("frame", kf.frame.as_str()));
+            start.push_attribute(("exposure", kf.exposure.to_string().as_str()));
+            start.push_attribute(("temperature", kf.temperature.to_string().as_str()));
+            start.push_attribute(("tint", kf.tint.to_string().as_str()));
+            match &kf.curve {
+                Some(curve) => {
+                    w.write_event(Event::Start(start)).map_err(werr)?;
+                    write_curve(&mut w, "rgb", curve)?;
+                    w.write_event(Event::End(BytesEnd::new("keyframe"))).map_err(werr)?;
+                }
+                None => w.write_event(Event::Empty(start)).map_err(werr)?,
+            }
+        }
+        w.write_event(Event::End(BytesEnd::new("keyframes"))).map_err(werr)?;
+        w.write_event(Event::End(BytesEnd::new("tlstack"))).map_err(werr)?;
+        let mut text = String::from_utf8(w.into_inner()).map_err(|e| xml_err("Sidecar is not UTF-8", e))?;
+        text.push('\n');
+        Ok(text)
+    }
+
+    /// Parse a `.tlstack.xml`. Unknown elements and attributes are ignored, and anything
+    /// missing keeps its default, so files from older or newer versions still load.
+    pub fn from_xml_str(text: &str) -> Result<Self> {
+        let mut reader = Reader::from_str(text);
+        let mut out = Sidecar::default();
+        let mut saw_root = false;
+        let mut keyframe: Option<Keyframe> = None;
+        let mut curve: Option<(String, Vec<[f32; 2]>)> = None;
+
+        // An empty element is handled as an opening immediately followed by a closing.
+        let open = |e: &BytesStart,
+                        out: &mut Sidecar,
+                        keyframe: &mut Option<Keyframe>,
+                        curve: &mut Option<(String, Vec<[f32; 2]>)>,
+                        saw_root: &mut bool| {
+            let attrs = attributes(e);
+            let get = |name: &str| attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+            match e.name().as_ref() {
+                b"tlstack" => *saw_root = true,
+                b"develop" => {
+                    out.develop.enabled = get("enabled") == Some("true");
+                    for (k, v) in &attrs {
+                        if let (Some(slot), Some(value)) = (develop_field(&mut out.develop, k), parse_f32(v)) {
+                            *slot = value;
+                        }
+                    }
+                }
+                b"keyframes" => out.keyframes.exif_compensation = get("exifCompensation") == Some("true"),
+                b"keyframe" => {
+                    *keyframe = Some(Keyframe {
+                        frame: get("frame").unwrap_or_default().to_string(),
+                        exposure: get("exposure").and_then(parse_f32).unwrap_or(0.0),
+                        temperature: get("temperature").and_then(parse_f32).unwrap_or(0.0),
+                        tint: get("tint").and_then(parse_f32).unwrap_or(0.0),
+                        curve: None,
+                    });
+                }
+                b"curve" => *curve = Some((get("channel").unwrap_or("rgb").to_string(), Vec::new())),
+                b"point" => {
+                    if let (Some((_, points)), Some(x), Some(y)) =
+                        (curve.as_mut(), get("x").and_then(parse_f32), get("y").and_then(parse_f32))
+                    {
+                        points.push([x, y]);
+                    }
+                }
+                _ => {}
+            }
+        };
+        let close = |name: &[u8],
+                         out: &mut Sidecar,
+                         keyframe: &mut Option<Keyframe>,
+                         curve: &mut Option<(String, Vec<[f32; 2]>)>| {
+            match name {
+                b"curve" => {
+                    if let Some((channel, points)) = curve.take() {
+                        let points = CurvePoints(points).sanitized();
+                        match keyframe.as_mut() {
+                            Some(kf) => kf.curve = Some(points),
+                            None => {
+                                if let Some(slot) = curve_slot(&mut out.develop, &channel) {
+                                    *slot = points;
+                                }
+                            }
+                        }
+                    }
+                }
+                b"keyframe" => {
+                    if let Some(kf) = keyframe.take().filter(|k| !k.frame.is_empty()) {
+                        out.keyframes.set(kf);
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) => open(&e, &mut out, &mut keyframe, &mut curve, &mut saw_root),
+                Ok(Event::Empty(e)) => {
+                    open(&e, &mut out, &mut keyframe, &mut curve, &mut saw_root);
+                    close(e.name().as_ref(), &mut out, &mut keyframe, &mut curve);
+                }
+                Ok(Event::End(e)) => close(e.name().as_ref(), &mut out, &mut keyframe, &mut curve),
+                Ok(Event::Eof) => break,
+                Ok(_) => {}
+                Err(e) => return Err(xml_err("Failed to parse sidecar XML", e)),
+            }
+        }
+        if !saw_root {
+            return Err(TlError::InvalidConfig(
+                "Not a tlstack sidecar: missing <tlstack> root element".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        Self::from_xml_str(&std::fs::read_to_string(path)?)
+    }
+
+    /// The sidecar of the sequence in `dir`, or `None` when the folder has none.
+    pub fn load_for_dir(dir: &Path) -> Result<Option<Self>> {
+        let path = sidecar_path_for_dir(dir);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        Self::load(&path).map(Some)
+    }
+
+    /// Write the sidecar to `path`. Refuses any path that is an image, a RAW file or an
+    /// `.xmp`, so a wrong argument can never overwrite source material. The file is written
+    /// under a temporary name and renamed, so a crash cannot leave half a sidecar behind.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "xml" || is_supported_image_path(path) {
+            return Err(TlError::InvalidConfig(format!(
+                "Refusing to write a sidecar to '{}': the file name must end in .xml",
+                path.display()
+            )));
+        }
+        let text = self.to_xml_string()?;
+        let tmp = path.with_extension("xml.tmp");
+        std::fs::write(&tmp, text)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Write the sidecar next to the frames in `dir`; returns the file written.
+    pub fn save_for_dir(&self, dir: &Path) -> Result<PathBuf> {
+        let path = sidecar_path_for_dir(dir);
+        self.save(&path)?;
+        Ok(path)
+    }
+}
+
+/// Portable develop values found in a Lightroom / Camera Raw `.xmp` sidecar.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct XmpSettings {
+    /// `crs:WhiteBalance` ("As Shot", "Custom", "Daylight", ...).
+    pub white_balance: Option<String>,
+    /// `crs:Temperature`, in Kelvin.
+    pub temperature_k: Option<f32>,
+    /// `crs:Tint` (`-150..=150`, positive is magenta).
+    pub tint: Option<f32>,
+    /// `crs:Exposure2012`, in stops.
+    pub exposure: Option<f32>,
+    pub curve_rgb: Option<CurvePoints>,
+    pub curve_red: Option<CurvePoints>,
+    pub curve_green: Option<CurvePoints>,
+    pub curve_blue: Option<CurvePoints>,
+}
+
+/// Colour temperature our neutral white balance is assumed to stand for when an `.xmp`
+/// gives an absolute Kelvin value.
+pub const XMP_REFERENCE_KELVIN: f32 = 5500.0;
+
+impl XmpSettings {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn is_as_shot(&self) -> bool {
+        self.white_balance
+            .as_deref()
+            .is_some_and(|w| w.trim().eq_ignore_ascii_case("as shot"))
+    }
+
+    /// Temperature slider value for the imported Kelvin figure.
+    ///
+    /// This is an approximation. Lightroom stores an absolute colour temperature, while
+    /// frames arrive here already rendered with the camera's as-shot white balance, which
+    /// the sidecar does not record. "As Shot" maps to 0 (no change). Anything else is
+    /// converted as a mired shift from [`XMP_REFERENCE_KELVIN`], which is right only when
+    /// the camera's own balance was close to daylight.
+    pub fn develop_temperature(&self) -> Option<f32> {
+        if self.is_as_shot() {
+            return Some(0.0);
+        }
+        let kelvin = self.temperature_k.filter(|k| *k > 500.0)?;
+        let mired_shift = 1.0e6 / XMP_REFERENCE_KELVIN - 1.0e6 / kelvin;
+        Some((mired_shift / 1.5).clamp(-100.0, 100.0))
+    }
+
+    /// Tint slider value (same caveat as [`Self::develop_temperature`]).
+    pub fn develop_tint(&self) -> Option<f32> {
+        if self.is_as_shot() {
+            return Some(0.0);
+        }
+        Some((self.tint? / 150.0 * 100.0).clamp(-100.0, 100.0))
+    }
+
+    /// Copy every value this sidecar provides into `develop`; other settings are kept.
+    pub fn apply_to(&self, develop: &mut DevelopConfig) {
+        if let Some(t) = self.develop_temperature() {
+            develop.temperature = t;
+        }
+        if let Some(t) = self.develop_tint() {
+            develop.tint = t;
+        }
+        if let Some(e) = self.exposure {
+            develop.exposure = e.clamp(-5.0, 5.0);
+        }
+        for (src, dst) in [
+            (&self.curve_rgb, &mut develop.curves.rgb),
+            (&self.curve_red, &mut develop.curves.red),
+            (&self.curve_green, &mut develop.curves.green),
+            (&self.curve_blue, &mut develop.curves.blue),
+        ] {
+            if let Some(curve) = src {
+                *dst = curve.clone();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum XmpField {
+    WhiteBalance,
+    Temperature,
+    Tint,
+    Exposure,
+    CurveRgb,
+    CurveRed,
+    CurveGreen,
+    CurveBlue,
+}
+
+fn xmp_field(qname: &[u8]) -> Option<XmpField> {
+    Some(match qname.strip_prefix(b"crs:")? {
+        b"WhiteBalance" => XmpField::WhiteBalance,
+        b"Temperature" => XmpField::Temperature,
+        b"Tint" => XmpField::Tint,
+        b"Exposure2012" => XmpField::Exposure,
+        b"ToneCurvePV2012" => XmpField::CurveRgb,
+        b"ToneCurvePV2012Red" => XmpField::CurveRed,
+        b"ToneCurvePV2012Green" => XmpField::CurveGreen,
+        b"ToneCurvePV2012Blue" => XmpField::CurveBlue,
+        _ => return None,
+    })
+}
+
+/// A `"x, y"` tone-curve entry on Lightroom's 0..255 scale.
+fn parse_curve_pair(text: &str) -> Option<[f32; 2]> {
+    let (x, y) = text.split_once(',')?;
+    Some([parse_f32(x)? / 255.0, parse_f32(y)? / 255.0])
+}
+
+/// Parse the text of an `.xmp` packet. Both serialisations are understood: values as
+/// attributes of `rdf:Description` and values as child elements; tone curves are an
+/// `rdf:Seq` of `"x, y"` entries.
+pub fn parse_xmp(text: &str) -> Result<XmpSettings> {
+    let mut reader = Reader::from_str(text);
+    let mut out = XmpSettings::default();
+    let mut field: Option<XmpField> = None;
+    let mut in_li = false;
+    let mut points: Vec<[f32; 2]> = Vec::new();
+
+    fn set_scalar(out: &mut XmpSettings, field: XmpField, value: &str) {
+        match field {
+            XmpField::WhiteBalance => out.white_balance = Some(value.trim().to_string()),
+            XmpField::Temperature => out.temperature_k = parse_f32(value),
+            XmpField::Tint => out.tint = parse_f32(value),
+            XmpField::Exposure => out.exposure = parse_f32(value),
+            _ => {}
+        }
+    }
+    fn set_curve(out: &mut XmpSettings, field: XmpField, points: Vec<[f32; 2]>) {
+        if points.len() < 2 {
+            return;
+        }
+        let curve = Some(CurvePoints(points).sanitized());
+        match field {
+            XmpField::CurveRgb => out.curve_rgb = curve,
+            XmpField::CurveRed => out.curve_red = curve,
+            XmpField::CurveGreen => out.curve_green = curve,
+            XmpField::CurveBlue => out.curve_blue = curve,
+            _ => {}
+        }
+    }
+    let read_attributes = |e: &BytesStart, out: &mut XmpSettings| {
+        for (key, value) in attributes(e) {
+            if let Some(f) = xmp_field(key.as_bytes()) {
+                set_scalar(out, f, &value);
+            }
+        }
+    };
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                read_attributes(&e, &mut out);
+                let name = e.name();
+                if let Some(f) = xmp_field(name.as_ref()) {
+                    field = Some(f);
+                    points.clear();
+                } else if name.as_ref() == b"rdf:li" {
+                    in_li = true;
+                }
+            }
+            Ok(Event::Empty(e)) => read_attributes(&e, &mut out),
+            Ok(Event::Text(t)) => {
+                let Some(f) = field else { continue };
+                let value = t
+                    .unescape()
+                    .map(|v| v.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(&t).into_owned());
+                if value.trim().is_empty() {
+                    continue;
+                }
+                let is_curve = matches!(
+                    f,
+                    XmpField::CurveRgb | XmpField::CurveRed | XmpField::CurveGreen | XmpField::CurveBlue
+                );
+                if is_curve {
+                    if in_li {
+                        points.extend(parse_curve_pair(&value));
+                    }
+                } else {
+                    set_scalar(&mut out, f, &value);
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = e.name();
+                if name.as_ref() == b"rdf:li" {
+                    in_li = false;
+                } else if let Some(f) = xmp_field(name.as_ref()) {
+                    set_curve(&mut out, f, std::mem::take(&mut points));
+                    field = None;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(e) => return Err(xml_err("Failed to parse XMP", e)),
+        }
+    }
+    Ok(out)
+}
+
+/// Read an `.xmp` sidecar (opened read-only).
+pub fn read_xmp(path: &Path) -> Result<XmpSettings> {
+    // Name the file: an import reads one sidecar per frame, and one bad file fails it.
+    let fail = |message: String| TlError::ImageDecode {
+        path: path.to_path_buf(),
+        message,
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| fail(format!("cannot read XMP sidecar: {e}")))?;
+    parse_xmp(&text).map_err(|e| fail(format!("invalid XMP sidecar: {e}")))
+}
+
+/// The `.xmp` belonging to `frame`, if there is one: `IMG_1.xmp` or `IMG_1.NEF.xmp`.
+pub fn xmp_sidecar_for(frame: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![frame.with_extension("xmp"), frame.with_extension("XMP")];
+    if let Some(name) = frame.file_name() {
+        let mut full = name.to_os_string();
+        full.push(".xmp");
+        candidates.push(frame.with_file_name(full));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Result of importing the `.xmp` sidecars of a sequence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XmpImport {
+    /// Number of frames that had a readable sidecar with at least one supported value.
+    pub files_read: usize,
+    /// `base` with the values of the first sidecar applied (and the master switch on).
+    pub develop: DevelopConfig,
+    /// Keyframes where exposure, white balance, tint or the master curve change along the
+    /// sequence; empty when every sidecar says the same.
+    pub keyframes: Vec<Keyframe>,
+}
+
+/// Import the `.xmp` sidecars next to `frames`.
+///
+/// When all sidecars agree, their values become the global develop settings. When they
+/// differ from frame to frame (a ramp prepared in another program), keyframes are created
+/// on the first and last frame and wherever a value leaves the straight line between its
+/// neighbours. Returns `Ok(None)` when no frame has a usable sidecar.
+pub fn import_xmp_sequence(frames: &[PathBuf], base: &DevelopConfig) -> Result<Option<XmpImport>> {
+    let mut found: Vec<(usize, DevelopConfig)> = Vec::new();
+    for (idx, frame) in frames.iter().enumerate() {
+        let Some(path) = xmp_sidecar_for(frame) else {
+            continue;
+        };
+        let settings = read_xmp(&path)?;
+        if settings.is_empty() {
+            continue;
+        }
+        let mut develop = base.clone();
+        settings.apply_to(&mut develop);
+        found.push((idx, develop));
+    }
+    let Some((_, first)) = found.first() else {
+        return Ok(None);
+    };
+    let mut develop = first.clone();
+    develop.enabled = true;
+
+    let keyed = |d: &DevelopConfig| (d.exposure, d.temperature, d.tint, d.curves.rgb.clone());
+    let all_same = found.windows(2).all(|w| keyed(&w[0].1) == keyed(&w[1].1));
+    let mut keyframes = Vec::new();
+    if !all_same {
+        for (pos, (idx, d)) in found.iter().enumerate() {
+            let is_end = pos == 0 || pos + 1 == found.len();
+            let keep = is_end || {
+                let ((prev_idx, prev), (next_idx, next)) = (&found[pos - 1], &found[pos + 1]);
+                // Frames without a sidecar leave gaps, so weight by the real frame distance.
+                let t = (idx - prev_idx) as f32 / (next_idx - prev_idx) as f32;
+                let on_line = |a: f32, b: f32, c: f32, tol: f32| (b - (a + (c - a) * t)).abs() <= tol;
+                !(on_line(prev.exposure, d.exposure, next.exposure, 0.005)
+                    && on_line(prev.temperature, d.temperature, next.temperature, 0.1)
+                    && on_line(prev.tint, d.tint, next.tint, 0.1)
+                    && d.curves.rgb == prev.curves.rgb
+                    && d.curves.rgb == next.curves.rgb)
+            };
+            if keep {
+                keyframes.push(Keyframe::capture(&frame_key(&frames[*idx]), d));
+            }
+        }
+    }
+    Ok(Some(XmpImport {
+        files_read: found.len(),
+        develop,
+        keyframes,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::develop::ToneCurves;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tlstack_test_sidecar_{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample() -> Sidecar {
+        Sidecar {
+            develop: DevelopConfig {
+                enabled: true,
+                temperature: 12.5,
+                tint: -4.0,
+                exposure: 0.35,
+                contrast: 18.0,
+                highlights: -40.0,
+                shadows: 25.0,
+                whites: 5.0,
+                blacks: -8.0,
+                texture: 10.0,
+                clarity: 15.0,
+                deblur: 30.0,
+                vibrance: 20.0,
+                saturation: -5.0,
+                curves: ToneCurves {
+                    rgb: CurvePoints(vec![[0.0, 0.0], [0.25, 0.2], [0.75, 0.82], [1.0, 1.0]]),
+                    red: CurvePoints::default(),
+                    green: CurvePoints(vec![[0.0, 0.02], [1.0, 0.98]]),
+                    blue: CurvePoints(vec![[0.0, 0.0], [0.5, 0.55], [1.0, 1.0]]),
+                },
+            },
+            keyframes: KeyframeConfig {
+                exif_compensation: true,
+                keyframes: vec![
+                    Keyframe {
+                        frame: "DSC_0001.NEF".into(),
+                        exposure: 0.0,
+                        temperature: 10.0,
+                        tint: 0.0,
+                        curve: None,
+                    },
+                    Keyframe {
+                        frame: "Akşam & \"gece\" <son>.NEF".into(),
+                        exposure: 1.3333334,
+                        temperature: -22.0,
+                        tint: 6.5,
+                        curve: Some(CurvePoints(vec![[0.0, 0.0], [0.4, 0.6], [1.0, 1.0]])),
+                    },
+                ],
+            },
+        }
+    }
+
+    #[test]
+    fn tlstack_xml_round_trips_every_setting() {
+        let side = sample();
+        let xml = side.to_xml_string().unwrap();
+        assert!(xml.starts_with("<?xml"));
+        assert!(xml.contains("<tlstack version=\"1\">"));
+        assert_eq!(Sidecar::from_xml_str(&xml).unwrap(), side);
+        // A second generation is byte-identical: nothing drifts on repeated saves.
+        assert_eq!(Sidecar::from_xml_str(&xml).unwrap().to_xml_string().unwrap(), xml);
+        // Defaults round-trip as well.
+        let empty = Sidecar::default();
+        assert_eq!(Sidecar::from_xml_str(&empty.to_xml_string().unwrap()).unwrap(), empty);
+    }
+
+    #[test]
+    fn tlstack_xml_tolerates_missing_and_unknown_content() {
+        let text = r#"<?xml version="1.0"?>
+<tlstack version="7" futureAttr="x">
+  <develop enabled="true" exposure="0.5" dehaze="30"/>
+  <futureElement><point x="0.5" y="0.5"/></futureElement>
+  <keyframes>
+    <keyframe frame="a.tif" exposure="oops"/>
+    <keyframe exposure="1"/>
+  </keyframes>
+</tlstack>"#;
+        let side = Sidecar::from_xml_str(text).unwrap();
+        assert!(side.develop.enabled);
+        assert_eq!(side.develop.exposure, 0.5);
+        assert_eq!(side.develop.contrast, 0.0);
+        assert!(side.develop.curves.is_identity());
+        assert!(!side.keyframes.exif_compensation);
+        // The keyframe without a frame name is dropped; a bad number falls back to 0.
+        assert_eq!(side.keyframes.keyframes.len(), 1);
+        assert_eq!(side.keyframes.keyframes[0].exposure, 0.0);
+
+        assert!(Sidecar::from_xml_str("<other/>").is_err());
+        assert!(Sidecar::from_xml_str("<tlstack><develop></tlstack>").is_err());
+        assert!(Sidecar::from_xml_str("not xml at all").is_err());
+    }
+
+    #[test]
+    fn save_and_load_next_to_the_frames_without_touching_them() {
+        let dir = temp_dir("save_load");
+        let frame = dir.join("DSC_0001.NEF");
+        std::fs::write(&frame, b"raw bytes that must never change").unwrap();
+        let before = (
+            std::fs::read(&frame).unwrap(),
+            std::fs::metadata(&frame).unwrap().modified().unwrap(),
+        );
+
+        assert_eq!(Sidecar::load_for_dir(&dir).unwrap(), None);
+        let side = sample();
+        let written = side.save_for_dir(&dir).unwrap();
+        assert_eq!(written, dir.join(SIDECAR_FILE_NAME));
+        assert_eq!(Sidecar::load_for_dir(&dir).unwrap(), Some(side.clone()));
+        // Overwriting an existing sidecar works and leaves no temporary file behind.
+        side.save_for_dir(&dir).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["DSC_0001.NEF".to_string(), SIDECAR_FILE_NAME.to_string()]);
+
+        // A sidecar can never be written over a frame or an .xmp.
+        for bad in ["DSC_0001.NEF", "DSC_0001.xmp", "frame.tif", "frame.jpg", "noext"] {
+            assert!(side.save(&dir.join(bad)).is_err(), "{bad} must be refused");
+        }
+        let after = (
+            std::fs::read(&frame).unwrap(),
+            std::fs::metadata(&frame).unwrap().modified().unwrap(),
+        );
+        assert_eq!(before, after);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Lightroom Classic style: scalar values as attributes, curves as rdf:Seq elements.
+    const XMP_ATTRIBUTES: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 7.0-c000 1.000000, 0000/00/00-00:00:00">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+   xmp:Rating="3"
+   crs:Version="15.4"
+   crs:ProcessVersion="11.0"
+   crs:WhiteBalance="Custom"
+   crs:Temperature="3850"
+   crs:Tint="+12"
+   crs:Exposure2012="+0.65"
+   crs:Contrast2012="+10"
+   crs:ToneCurveName2012="Custom"
+   crs:HasSettings="True">
+   <crs:ToneCurvePV2012>
+    <rdf:Seq>
+     <rdf:li>0, 0</rdf:li>
+     <rdf:li>64, 51</rdf:li>
+     <rdf:li>191, 204</rdf:li>
+     <rdf:li>255, 255</rdf:li>
+    </rdf:Seq>
+   </crs:ToneCurvePV2012>
+   <crs:ToneCurvePV2012Red>
+    <rdf:Seq>
+     <rdf:li>0, 0</rdf:li>
+     <rdf:li>255, 255</rdf:li>
+    </rdf:Seq>
+   </crs:ToneCurvePV2012Red>
+   <crs:ToneCurvePV2012Blue>
+    <rdf:Seq>
+     <rdf:li>0, 10</rdf:li>
+     <rdf:li>255, 245</rdf:li>
+    </rdf:Seq>
+   </crs:ToneCurvePV2012Blue>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+"#;
+
+    /// Same content with scalars written as child elements (the other legal RDF form).
+    const XMP_ELEMENTS: &str = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/">
+   <crs:WhiteBalance>Custom</crs:WhiteBalance>
+   <crs:Temperature>3850</crs:Temperature>
+   <crs:Tint>+12</crs:Tint>
+   <crs:Exposure2012>+0.65</crs:Exposure2012>
+   <crs:ToneCurvePV2012>
+    <rdf:Seq>
+     <rdf:li>0, 0</rdf:li>
+     <rdf:li>64, 51</rdf:li>
+     <rdf:li>191, 204</rdf:li>
+     <rdf:li>255, 255</rdf:li>
+    </rdf:Seq>
+   </crs:ToneCurvePV2012>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+
+    #[test]
+    fn xmp_white_balance_exposure_and_curves_are_read_in_both_forms() {
+        let a = parse_xmp(XMP_ATTRIBUTES).unwrap();
+        assert_eq!(a.white_balance.as_deref(), Some("Custom"));
+        assert_eq!(a.temperature_k, Some(3850.0));
+        assert_eq!(a.tint, Some(12.0));
+        assert_eq!(a.exposure, Some(0.65));
+        let rgb = a.curve_rgb.clone().unwrap();
+        assert_eq!(rgb.0.len(), 4);
+        assert!((rgb.0[1][0] - 64.0 / 255.0).abs() < 1e-6 && (rgb.0[1][1] - 51.0 / 255.0).abs() < 1e-6);
+        assert!(a.curve_red.as_ref().unwrap().is_identity());
+        assert!(a.curve_green.is_none());
+        assert!((a.curve_blue.as_ref().unwrap().0[0][1] - 10.0 / 255.0).abs() < 1e-6);
+
+        let b = parse_xmp(XMP_ELEMENTS).unwrap();
+        assert_eq!(
+            (b.white_balance, b.temperature_k, b.tint, b.exposure, b.curve_rgb),
+            (a.white_balance.clone(), a.temperature_k, a.tint, a.exposure, a.curve_rgb.clone())
+        );
+
+        // Onto develop settings: exposure and curves directly, white balance approximately.
+        let mut develop = DevelopConfig {
+            contrast: 33.0,
+            ..Default::default()
+        };
+        a.apply_to(&mut develop);
+        assert_eq!(develop.exposure, 0.65);
+        assert_eq!(develop.curves.rgb, rgb);
+        assert_eq!(develop.contrast, 33.0, "settings the sidecar does not carry are kept");
+        assert!(develop.temperature < -40.0, "3850 K is cooler than the 5500 K reference");
+        assert!((develop.tint - 8.0).abs() < 1e-4);
+
+        // "As Shot" means no white balance change, whatever Kelvin figure is stored.
+        let as_shot = parse_xmp(&XMP_ATTRIBUTES.replace("\"Custom\"", "\"As Shot\"")).unwrap();
+        assert_eq!((as_shot.develop_temperature(), as_shot.develop_tint()), (Some(0.0), Some(0.0)));
+        // A sidecar with nothing we understand, and one that is not XML.
+        assert!(parse_xmp("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"></x:xmpmeta>").unwrap().is_empty());
+        assert!(parse_xmp("<a><b></a>").is_err());
+    }
+
+    #[test]
+    fn xmp_sequence_import_is_read_only_and_builds_keyframes_for_a_ramp() {
+        let dir = temp_dir("xmp_import");
+        let exposures = [0.0f32, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0];
+        let mut frames = Vec::new();
+        for (i, ev) in exposures.iter().enumerate() {
+            let frame = dir.join(format!("DSC_{:04}.NEF", i + 1));
+            std::fs::write(&frame, b"raw").unwrap();
+            // Mix both naming conventions.
+            let xmp = if i % 2 == 0 {
+                frame.with_extension("xmp")
+            } else {
+                dir.join(format!("DSC_{:04}.NEF.xmp", i + 1))
+            };
+            std::fs::write(&xmp, XMP_ATTRIBUTES.replace("\"+0.65\"", &format!("\"{ev:+.2}\""))).unwrap();
+            frames.push(frame);
+        }
+        // One frame without a sidecar must not break the import.
+        let extra = dir.join("DSC_0099.NEF");
+        std::fs::write(&extra, b"raw").unwrap();
+        frames.push(extra);
+
+        let snapshot = |dir: &Path| -> Vec<(String, Vec<u8>, std::time::SystemTime)> {
+            let mut all: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| {
+                    let e = e.unwrap();
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        std::fs::read(e.path()).unwrap(),
+                        e.metadata().unwrap().modified().unwrap(),
+                    )
+                })
+                .collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all
+        };
+        let before = snapshot(&dir);
+
+        let import = import_xmp_sequence(&frames, &DevelopConfig::default()).unwrap().unwrap();
+        assert_eq!(import.files_read, 7);
+        assert!(import.develop.enabled);
+        assert_eq!(import.develop.exposure, 0.0);
+        assert!(!import.develop.curves.rgb.is_identity());
+        // Keyframes only where the ramp bends: start, the knee at frame 5, and the end.
+        let keyed: Vec<(&str, f32)> = import.keyframes.iter().map(|k| (k.frame.as_str(), k.exposure)).collect();
+        assert_eq!(keyed, vec![("DSC_0001.NEF", 0.0), ("DSC_0005.NEF", 1.0), ("DSC_0007.NEF", 1.0)]);
+
+        // Source frames and sidecars: same files, same bytes, same timestamps.
+        assert!(before == snapshot(&dir), "import must not create, change or touch any file");
+
+        // Identical sidecars give global settings and no keyframes; none at all gives None.
+        let same = import_xmp_sequence(&frames[4..7], &DevelopConfig::default()).unwrap().unwrap();
+        assert_eq!((same.files_read, same.keyframes.len(), same.develop.exposure), (3, 0, 1.0));
+        assert_eq!(import_xmp_sequence(&frames[7..], &DevelopConfig::default()).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xmp_import_with_gaps_weights_by_frame_distance_and_names_a_bad_file() {
+        let dir = temp_dir("xmp_sparse");
+        let frames: Vec<PathBuf> = (0..91)
+            .map(|i| {
+                let f = dir.join(format!("IMG_{i:04}.CR3"));
+                std::fs::write(&f, b"raw").unwrap();
+                f
+            })
+            .collect();
+        let write = |i: usize, ev: f32| {
+            let xmp = frames[i].with_extension("xmp");
+            std::fs::write(&xmp, XMP_ATTRIBUTES.replace("\"+0.65\"", &format!("\"{ev:+.2}\""))).unwrap();
+            xmp
+        };
+        // Sidecars on frames 0, 10 and 90 only. 0.5 is the midpoint of the values but far off
+        // the straight line through the frames (0.11 at frame 10): the knee must be kept.
+        write(0, 0.0);
+        write(10, 0.5);
+        write(90, 1.0);
+        let import = import_xmp_sequence(&frames, &DevelopConfig::default()).unwrap().unwrap();
+        let keyed: Vec<(&str, f32)> = import.keyframes.iter().map(|k| (k.frame.as_str(), k.exposure)).collect();
+        assert_eq!(keyed, vec![("IMG_0000.CR3", 0.0), ("IMG_0010.CR3", 0.5), ("IMG_0090.CR3", 1.0)]);
+
+        // On the line by frame distance (10/90 of the way): the middle sidecar is redundant.
+        write(10, 1.0 / 9.0);
+        let import = import_xmp_sequence(&frames, &DevelopConfig::default()).unwrap().unwrap();
+        assert_eq!(import.keyframes.len(), 2);
+
+        // A broken sidecar fails the import and the error says which file it was.
+        let bad = frames[10].with_extension("xmp");
+        std::fs::write(&bad, b"<x:xmpmeta><rdf:RDF></x:xmpmeta>").unwrap();
+        let err = import_xmp_sequence(&frames, &DevelopConfig::default()).unwrap_err().to_string();
+        assert!(err.contains("IMG_0010.xmp"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

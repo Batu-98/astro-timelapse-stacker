@@ -1,5 +1,7 @@
 use crate::align::AlignConfig;
 use crate::astro::AstroConfig;
+use crate::develop::DevelopConfig;
+use crate::keyframes::KeyframeConfig;
 use crate::flicker::FlickerConfig;
 use crate::compute::ComputeSettings;
 use crate::error::{Result, TlError};
@@ -19,6 +21,7 @@ pub struct LoadedPresetFile {
     pub preset: StackPreset,
     pub has_orientation: bool,
     pub has_watermark: bool,
+    pub has_develop: bool,
 }
 
 /// Flat representation of `StackMode` for safe TOML serialization without sub-tables.
@@ -73,6 +76,10 @@ pub struct StackPreset {
     pub passthrough: PassthroughConfig,
     pub flicker: FlickerConfig,
     pub astro: AstroConfig,
+    pub develop: DevelopConfig,
+    /// Spread metadata exposure steps into ramps (Holy Grail). Keyframes themselves belong
+    /// to one sequence and live in its `.tlstack.xml` sidecar, not in a preset.
+    pub exif_compensation: bool,
 }
 
 impl Default for StackPreset {
@@ -172,6 +179,8 @@ impl StackPreset {
             passthrough: cfg.passthrough,
             flicker: cfg.flicker,
             astro: cfg.astro,
+            develop: cfg.develop.clone(),
+            exif_compensation: cfg.keyframes.exif_compensation,
         }
     }
 
@@ -278,6 +287,11 @@ impl StackPreset {
             passthrough: self.passthrough,
             flicker: self.flicker,
             astro: self.astro,
+            develop: self.develop.clone(),
+            keyframes: KeyframeConfig {
+                exif_compensation: self.exif_compensation,
+                keyframes: Vec::new(),
+            },
         }
     }
 
@@ -315,11 +329,13 @@ impl StackPreset {
             .map_err(|e| TlError::InvalidConfig(format!("Failed to parse preset TOML: {e}")))?;
         let has_orientation = raw.get("orientation").is_some();
         let has_watermark = raw.get("watermark").is_some();
+        let has_develop = raw.get("develop").is_some() || raw.get("exif_compensation").is_some();
         let preset = Self::from_toml_str(&body)?;
         Ok(LoadedPresetFile {
             preset,
             has_orientation,
             has_watermark,
+            has_develop,
         })
     }
 
@@ -333,6 +349,11 @@ impl StackPreset {
         b.orientation = Orientation::IDENTITY;
         a.watermark = WatermarkConfig::default();
         b.watermark = WatermarkConfig::default();
+        // The develop look belongs to a sequence (it lives in the sidecar), like orientation.
+        a.develop = DevelopConfig::default();
+        b.develop = DevelopConfig::default();
+        a.exif_compensation = false;
+        b.exif_compensation = false;
         a == b
     }
 
