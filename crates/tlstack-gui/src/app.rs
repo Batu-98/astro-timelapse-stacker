@@ -227,6 +227,7 @@ impl TlStackApp {
                 }
             }
         }
+        crate::ui::icons::install_fonts(&cc.egui_ctx);
         crate::ui::theme::install(&cc.egui_ctx, app.theme);
         app
     }

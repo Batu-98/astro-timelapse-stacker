@@ -10,7 +10,7 @@ impl TlStackApp {
                         && !self.is_batch_running
                         && !self.is_previewing;
                     if ui
-                        .add_enabled(can_reset_session, egui::Button::new("New Session"))
+                        .add_enabled(can_reset_session, egui::Button::new(crate::ui::icons::label(crate::ui::icons::ph::FILE_PLUS, "New Session")))
                         .on_hover_text("Clear loaded frames, sky mask, and preview to start fresh")
                         .clicked()
                     {
@@ -18,7 +18,7 @@ impl TlStackApp {
                     }
                     ui.separator();
 
-                    if ui.button("Fit").on_hover_text("Fit image to viewport (F)").clicked() {
+                    if ui.button(crate::ui::icons::label(crate::ui::icons::ph::CORNERS_OUT, "Fit")).on_hover_text("Fit image to viewport (F)").clicked() {
                         self.zoom = 1.0;
                         self.pan = egui::Vec2::ZERO;
                     }
@@ -95,6 +95,8 @@ impl TlStackApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.theme_switch(ui);
+                        ui.separator();
                         let _ = ui.small_button("?").on_hover_text(
                             "Keyboard Shortcuts:\n\
                              ← / → : Previous / Next frame\n\

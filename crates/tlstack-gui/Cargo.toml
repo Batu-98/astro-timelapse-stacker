@@ -12,6 +12,7 @@ path = "src/main.rs"
 tlstack-core = { path = "../tlstack-core" }
 eframe.workspace = true
 rfd.workspace = true
+egui-phosphor.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

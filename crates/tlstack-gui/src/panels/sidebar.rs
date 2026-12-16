@@ -489,7 +489,7 @@ impl TlStackApp {
                                     if ui
                                         .add_enabled(
                                             !self.mask_undo_stack.is_empty(),
-                                            egui::Button::new("Undo").small(),
+                                            egui::Button::new(crate::ui::icons::label(crate::ui::icons::ph::ARROW_COUNTER_CLOCKWISE, "Undo")).small(),
                                         )
                                         .on_hover_text("Undo last sky mask change (Ctrl+Z)")
                                         .clicked()
