@@ -1,0 +1,920 @@
+use crate::prelude::*;
+
+impl TlStackApp {
+    pub(crate) fn current_fit_img_scale(&self, ctx: &egui::Context) -> Option<f32> {
+        let img = self.current_image.as_ref()?;
+        if self.last_viewport_size.x <= 1.0 || self.last_viewport_size.y <= 1.0 {
+            return None;
+        }
+        let ppp = ctx.pixels_per_point();
+        let sx = (self.last_viewport_size.x * ppp) / (img.width.max(1) as f32);
+        let sy = (self.last_viewport_size.y * ppp) / (img.height.max(1) as f32);
+        Some(sx.min(sy))
+    }
+
+    pub(crate) fn build_effective_config_for_output(&self, out_dir: Option<&std::path::Path>) -> StackConfig {
+        let mut cfg = self.to_stack_preset().to_stack_config(out_dir);
+        if self.meteor_align_to_ref && self.meteor_use_current_ref {
+            if let Some(ref mut mcfg) = cfg.meteor_export {
+                let active_ref = if self
+                    .frame_enabled
+                    .get(self.current_frame_idx)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    let idx = self.frame_enabled[..self.current_frame_idx]
+                        .iter()
+                        .filter(|&&e| e)
+                        .count();
+                    Some(idx)
+                } else {
+                    None
+                };
+                mcfg.coord_mode = MeteorCoordMode::AlignedToReference {
+                    ref_frame_index: active_ref,
+                };
+            }
+        }
+        cfg
+    }
+
+    pub(crate) fn build_effective_config(&self) -> StackConfig {
+        self.build_effective_config_for_output(self.output_dir.as_deref())
+    }
+
+    pub(crate) fn to_stack_preset(&self) -> StackPreset {
+        let mut preset = StackPreset::from_stack_config(self.selected_preset_name.clone(), &self.cfg);
+        preset.stack_mode = match self.mode_choice {
+            StackModeChoice::KappaSigma => PresetStackMode::KappaSigma,
+            StackModeChoice::Mean => PresetStackMode::Mean,
+            StackModeChoice::Median => PresetStackMode::Median,
+        };
+        preset.kappa = self.kappa;
+        preset.enable_hot_pixel = self.enable_hot_pixel;
+        preset.hot_pixel_sigma = self.hot_pixel_sigma;
+        preset.enable_video = self.enable_video;
+        preset.video_codec = self.video_codec;
+        preset.video_fps = self.video_fps;
+        preset.video_filename = self.video_filename.clone();
+        preset.enable_meteor_tiff = self.enable_meteor_tiff;
+        preset.meteor_sensitivity = self.meteor_sensitivity;
+        preset.meteor_align_to_ref = self.meteor_align_to_ref;
+        preset.meteor_filename = self.meteor_filename.clone();
+        preset
+    }
+
+    pub(crate) fn apply_stack_preset(&mut self, p: &StackPreset) {
+        self.selected_preset_name = if p.name.trim().is_empty() {
+            "Custom".to_string()
+        } else {
+            p.name.clone()
+        };
+        self.cfg = p.to_stack_config(self.output_dir.as_deref());
+        self.mode_choice = match p.stack_mode {
+            PresetStackMode::KappaSigma => StackModeChoice::KappaSigma,
+            PresetStackMode::Mean => StackModeChoice::Mean,
+            PresetStackMode::Median => StackModeChoice::Median,
+        };
+        self.kappa = p.kappa.clamp(1.5, 4.0);
+        self.enable_hot_pixel = p.enable_hot_pixel;
+        self.hot_pixel_sigma = p.hot_pixel_sigma.clamp(2.5, 12.0);
+        self.enable_video = p.enable_video;
+        self.video_codec = p.video_codec;
+        self.video_fps = p.video_fps.clamp(1, 120);
+        self.video_filename = p.video_filename.clone();
+        self.enable_meteor_tiff = p.enable_meteor_tiff;
+        self.meteor_sensitivity = p.meteor_sensitivity;
+        self.meteor_align_to_ref = p.meteor_align_to_ref;
+        self.meteor_filename = p.meteor_filename.clone();
+        self.mask_tex_dirty = true;
+    }
+
+    pub(crate) fn to_persisted_state(&self) -> PersistedGuiState {
+        PersistedGuiState {
+            preset: self.to_stack_preset(),
+            preview_exposure: self.preview_exposure,
+            show_stars_overlay: self.show_stars_overlay,
+            show_mask_overlay: self.show_mask_overlay,
+            show_frames_panel: self.show_frames_panel,
+            meteor_use_current_ref: self.meteor_use_current_ref,
+            brush_radius_norm: self.brush_radius_norm,
+            last_input_dir: self.input_dir.clone().or_else(|| self.last_input_dir.clone()),
+            last_output_dir: if self.output_dir_is_auto {
+                None
+            } else {
+                self.output_dir.clone()
+            },
+            last_dark_dir: self.dark_dir.clone(),
+            last_flat_dir: self.flat_dir.clone(),
+        }
+    }
+
+    pub(crate) fn new_session(&mut self) {
+        if self.is_batch_running || self.is_previewing {
+            self.status_line = "Wait for current job to finish or cancel it before starting a new session.".into();
+            return;
+        }
+        self.session_id = self.session_id.wrapping_add(1);
+        let (lock, _) = &*self.frame_loader_slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = None;
+        }
+        self.input_dir = None;
+        self.input_frames.clear();
+        self.frame_enabled.clear();
+        self.frame_sizes_bytes.clear();
+        self.frame_filter.clear();
+        self.output_dir = None;
+        self.output_dir_is_auto = true;
+        self.current_frame_idx = 0;
+        self.current_image = None;
+        self.stacked_preview = None;
+        self.preview_stars.clear();
+        self.preview_stats.clear();
+        self.view_mode = PreviewViewMode::Original;
+        self.split_pos = 0.5;
+        self.dragging_split = false;
+        self.orig_tex = None;
+        self.stacked_tex = None;
+        self.mask_tex = None;
+        self.textures_dirty = false;
+        self.mask_tex_dirty = false;
+        self.sky_mask = None;
+        self.mask_undo_stack.clear();
+        self.mask_stroke_active = false;
+        self.tool = CanvasTool::Pan;
+        self.horizon_drag_start = None;
+        self.horizon_drag_cur = None;
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
+        self.is_loading_frame = false;
+        self.progress = None;
+        self.queue_progress_frac = None;
+        self.last_run_banner = None;
+        self.status_line = "Started a new session. Drop a folder or click 'Open Input Folder'.".into();
+    }
+
+    pub(crate) fn reset_settings_to_defaults(&mut self) {
+        if self.is_batch_running {
+            return;
+        }
+        let default_preset = StackPreset::default();
+        self.apply_stack_preset(&default_preset);
+        self.meteor_use_current_ref = false;
+        self.preview_exposure = 0.0;
+        self.show_stars_overlay = false;
+        self.show_mask_overlay = true;
+        self.brush_radius_norm = 0.05;
+        self.textures_dirty = true;
+        self.status_line = "Reset stacking and preview settings to defaults.".into();
+    }
+
+    pub(crate) fn push_mask_undo(&mut self) {
+        if let Some(m) = &self.sky_mask {
+            const MAX_UNDO: usize = 15;
+            if self.mask_undo_stack.len() >= MAX_UNDO {
+                self.mask_undo_stack.remove(0);
+            }
+            self.mask_undo_stack.push(m.clone());
+        }
+    }
+
+    pub(crate) fn undo_mask(&mut self) {
+        if let Some(prev) = self.mask_undo_stack.pop() {
+            self.sky_mask = Some(prev);
+            self.mask_tex_dirty = true;
+            self.status_line = format!(
+                "Undid sky mask edit ({} undo step(s) left).",
+                self.mask_undo_stack.len()
+            );
+        }
+    }
+
+    pub(crate) fn enabled_frame_count(&self) -> usize {
+        self.frame_enabled.iter().filter(|&&e| e).count()
+    }
+
+    pub(crate) fn enabled_frames(&self) -> Vec<PathBuf> {
+        self.input_frames
+            .iter()
+            .zip(self.frame_enabled.iter())
+            .filter_map(|(p, &en)| if en { Some(p.clone()) } else { None })
+            .collect()
+    }
+
+    /// Returns the original indices (in `self.input_frames`) that belong to the preview window
+    /// around `self.current_frame_idx` among enabled frames.
+    pub(crate) fn preview_window_original_indices(&self) -> HashSet<usize> {
+        let mut set = HashSet::new();
+        let enabled_orig: Vec<usize> = self
+            .frame_enabled
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &en)| if en { Some(i) } else { None })
+            .collect();
+        if enabled_orig.is_empty() || self.cfg.window_size == 0 {
+            return set;
+        }
+        let center_pos = enabled_orig
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, &orig)| orig.abs_diff(self.current_frame_idx))
+            .map(|(pos, _)| pos)
+            .unwrap_or(0);
+        let n = self.cfg.window_size;
+        let half_l = n / 2;
+        let start = center_pos.saturating_sub(half_l);
+        let end = (start + n).min(enabled_orig.len());
+        let start = end.saturating_sub(n);
+        for &orig_idx in &enabled_orig[start..end] {
+            set.insert(orig_idx);
+        }
+        set
+    }
+
+    pub(crate) fn select_frame(&mut self, new_idx: usize) {
+        if new_idx >= self.input_frames.len() || new_idx == self.current_frame_idx {
+            return;
+        }
+        self.stacked_preview = None;
+        self.stacked_tex = None;
+        self.preview_stars.clear();
+        self.view_mode = PreviewViewMode::Original;
+        self.request_load_frame(new_idx);
+    }
+
+    pub(crate) fn step_frame(&mut self, delta: isize) {
+        if self.input_frames.is_empty() {
+            return;
+        }
+        let max_idx = (self.input_frames.len() - 1) as isize;
+        let next = (self.current_frame_idx as isize + delta).clamp(0, max_idx) as usize;
+        self.select_frame(next);
+    }
+
+    pub(crate) fn load_input_dir(&mut self, dir: PathBuf) {
+        match discover_frames_in_dir(&dir) {
+            Ok(frames) if !frames.is_empty() => {
+                self.session_id = self.session_id.wrapping_add(1);
+                self.status_line = format!("Loaded {} frames from {}", frames.len(), dir.display());
+                if self.output_dir.is_none() || self.output_dir_is_auto {
+                    self.output_dir = Some(dir.join("stacked_out"));
+                    self.output_dir_is_auto = true;
+                }
+                // Auto-load sky_mask.png if present in the input folder (e.g. from demo generator)
+                let auto_mask = dir.join("sky_mask.png");
+                if auto_mask.exists() {
+                    match SkyMask::load_png(&auto_mask) {
+                        Ok(m) => {
+                            self.sky_mask = Some(m);
+                            self.mask_tex_dirty = true;
+                        }
+                        Err(e) => {
+                            self.sky_mask = None;
+                            self.status_line =
+                                format!("Loaded {} frames, but failed loading sky_mask.png: {e}", frames.len());
+                        }
+                    }
+                } else {
+                    self.sky_mask = None;
+                    self.mask_tex = None;
+                }
+                self.mask_undo_stack.clear();
+                self.frame_sizes_bytes = frames
+                    .iter()
+                    .map(|p| std::fs::metadata(p).ok().map(|m| m.len()))
+                    .collect();
+                self.frame_enabled = vec![true; frames.len()];
+                self.frame_filter.clear();
+                self.input_dir = Some(dir.clone());
+                self.last_input_dir = Some(dir);
+                self.input_frames = frames;
+                self.current_frame_idx = self.input_frames.len() / 2;
+                self.stacked_preview = None;
+                self.stacked_tex = None;
+                self.view_mode = PreviewViewMode::Original;
+                self.preview_stars.clear();
+                self.progress = None;
+                self.queue_progress_frac = None;
+                self.last_run_banner = None;
+                self.zoom = 1.0;
+                self.pan = egui::Vec2::ZERO;
+                self.request_load_frame(self.current_frame_idx);
+            }
+            Ok(_) => {
+                self.status_line = format!(
+                    "No supported RAW/TIFF/PNG/JPEG images found in {}",
+                    dir.display()
+                );
+            }
+            Err(e) => {
+                self.status_line = format!("Error reading directory: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn request_load_frame(&mut self, idx: usize) {
+        if idx >= self.input_frames.len() {
+            return;
+        }
+        self.current_frame_idx = idx;
+        self.is_loading_frame = true;
+        let session_id = self.session_id;
+        let path = self.input_frames[idx].clone();
+        let input_color = self.cfg.input_color;
+        let (lock, cvar) = &*self.frame_loader_slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = Some((session_id, idx, path, input_color));
+            cvar.notify_one();
+        }
+    }
+
+    pub(crate) fn resolve_cached_masters(
+        &self,
+        input_color: InputColorSpace,
+    ) -> (
+        Option<Arc<MasterDark>>,
+        Option<Arc<MasterFlat>>,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+    ) {
+        let dark_cached = if self.dark_frames.is_empty() {
+            None
+        } else if self.cached_dark_key.as_ref()
+            == Some(&(self.dark_frames.clone(), input_color))
+        {
+            self.cached_master_dark.clone()
+        } else {
+            None
+        };
+        let flat_cached = if self.flat_frames.is_empty() {
+            None
+        } else if self.cached_flat_key.as_ref()
+            == Some(&(self.flat_frames.clone(), input_color))
+        {
+            self.cached_master_flat.clone()
+        } else {
+            None
+        };
+        (
+            dark_cached,
+            flat_cached,
+            self.dark_frames.clone(),
+            self.flat_frames.clone(),
+        )
+    }
+
+    pub(crate) fn build_missing_masters_and_notify(
+        dark_cached: Option<Arc<MasterDark>>,
+        flat_cached: Option<Arc<MasterFlat>>,
+        darks: &[PathBuf],
+        flats: &[PathBuf],
+        input_color: InputColorSpace,
+        tx: &mpsc::Sender<WorkerMsg>,
+    ) -> tlstack_core::Result<(Option<Arc<MasterDark>>, Option<Arc<MasterFlat>>)> {
+        let mut built_any = false;
+        let dark = match (dark_cached, darks.is_empty()) {
+            (Some(d), false) => Some(d),
+            (_, true) => None,
+            (None, false) => {
+                built_any = true;
+                Some(Arc::new(build_master_dark_from_paths(darks, input_color)?))
+            }
+        };
+        let flat = match (flat_cached, flats.is_empty()) {
+            (Some(f), false) => Some(f),
+            (_, true) => None,
+            (None, false) => {
+                built_any = true;
+                Some(Arc::new(build_master_flat_from_paths(flats, input_color)?))
+            }
+        };
+        if built_any {
+            let _ = tx.send(WorkerMsg::MastersBuilt {
+                dark_key: if dark.is_some() {
+                    Some((darks.to_vec(), input_color))
+                } else {
+                    None
+                },
+                dark: dark.clone(),
+                flat_key: if flat.is_some() {
+                    Some((flats.to_vec(), input_color))
+                } else {
+                    None
+                },
+                flat: flat.clone(),
+            });
+        }
+        Ok((dark, flat))
+    }
+
+    pub(crate) fn request_preview_stack(&mut self) {
+        if self.input_frames.is_empty() || self.is_previewing || self.is_batch_running {
+            return;
+        }
+        let enabled_pairs: Vec<(usize, PathBuf)> = self
+            .input_frames
+            .iter()
+            .zip(self.frame_enabled.iter())
+            .enumerate()
+            .filter_map(|(i, (p, &en))| if en { Some((i, p.clone())) } else { None })
+            .collect();
+        if enabled_pairs.is_empty() {
+            self.status_line = "No frames enabled. Enable frames in the Frames list first.".into();
+            return;
+        }
+        let center_in_enabled = enabled_pairs
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (orig_i, _))| orig_i.abs_diff(self.current_frame_idx))
+            .map(|(pos, _)| pos)
+            .unwrap_or(0);
+        let frames: Vec<PathBuf> = enabled_pairs.into_iter().map(|(_, p)| p).collect();
+
+        self.is_previewing = true;
+        self.status_line = format!(
+            "Stacking preview window (N={}) around frame {}...",
+            self.cfg.window_size,
+            self.current_frame_idx + 1
+        );
+        let session_id = self.session_id;
+        let mask = self.sky_mask.clone();
+        let cfg = self.build_effective_config();
+        let (dark_cached, flat_cached, darks, flats) = self.resolve_cached_masters(cfg.input_color);
+        let tx = self.tx.clone();
+
+        std::thread::spawn(move || {
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (master_dark, master_flat) = Self::build_missing_masters_and_notify(
+                    dark_cached,
+                    flat_cached,
+                    &darks,
+                    &flats,
+                    cfg.input_color,
+                    &tx,
+                )
+                .map_err(|e| e.to_string())?;
+                preview_single_window_with_masters(
+                    &frames,
+                    center_in_enabled,
+                    mask.as_ref(),
+                    master_dark.as_deref(),
+                    master_flat.as_deref(),
+                    &cfg,
+                )
+                .map_err(|e| e.to_string())
+            })) {
+                Ok(r) => r,
+                Err(p) => Err(format!(
+                    "Preview worker panicked: {}",
+                    panic_payload_to_string(p)
+                )),
+            };
+            let _ = tx.send(WorkerMsg::PreviewDone {
+                session_id,
+                result: res,
+            });
+        });
+    }
+
+    pub(crate) fn start_batch_stack(&mut self) {
+        if self.input_frames.is_empty() || self.is_batch_running {
+            return;
+        }
+        let frames = self.enabled_frames();
+        if frames.is_empty() {
+            self.status_line = "No frames enabled. Enable frames in the Frames list first.".into();
+            return;
+        }
+        let needs_out = self.cfg.write_sequence
+            || (self.enable_video && !PathBuf::from(&self.video_filename).is_absolute())
+            || (self.enable_meteor_tiff && !PathBuf::from(&self.meteor_filename).is_absolute());
+        let out_dir = match &self.output_dir {
+            Some(d) => d.clone(),
+            None if needs_out => {
+                self.status_line = "Please select an output folder first.".into();
+                return;
+            }
+            None => PathBuf::new(),
+        };
+        let cfg = self.build_effective_config_for_output(if out_dir.as_os_str().is_empty() {
+            None
+        } else {
+            Some(out_dir.as_path())
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        self.is_batch_running = true;
+        self.progress = None;
+        self.queue_progress_frac = None;
+        self.last_run_banner = None;
+        self.status_line = format!("Starting batch stacking ({} active frames)...", frames.len());
+
+        let mask = self.sky_mask.clone();
+        let (dark_cached, flat_cached, darks, flats) = self.resolve_cached_masters(cfg.input_color);
+        let tx = self.tx.clone();
+        let out_dir_done = out_dir.clone();
+
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (master_dark, master_flat) = Self::build_missing_masters_and_notify(
+                    dark_cached,
+                    flat_cached,
+                    &darks,
+                    &flats,
+                    cfg.input_color,
+                    &tx,
+                )
+                .map_err(|e| e.to_string())?;
+                process_sequence_with_masters(
+                    &frames,
+                    &out_dir,
+                    mask.as_ref(),
+                    master_dark.as_deref(),
+                    master_flat.as_deref(),
+                    &cfg,
+                    Some(cancel),
+                    move |p| {
+                        let _ = tx_prog.send(WorkerMsg::BatchProgress(p));
+                    },
+                )
+                .map_err(|e| e.to_string())
+            })) {
+                Ok(r) => r,
+                Err(p) => Err(format!(
+                    "Batch worker panicked: {}",
+                    panic_payload_to_string(p)
+                )),
+            };
+            let _ = tx.send(WorkerMsg::BatchDone {
+                output_dir: out_dir_done,
+                result: res,
+            });
+        });
+    }
+
+    pub(crate) fn add_current_to_queue(&mut self) {
+        let active_frames = self.enabled_frames();
+        if active_frames.is_empty() {
+            self.status_line = "Load and enable at least one frame before queueing.".into();
+            return;
+        }
+        let Some(input_dir) = self.input_dir.clone() else {
+            self.status_line = "No input folder selected.".into();
+            return;
+        };
+        let output_dir = self
+            .output_dir
+            .clone()
+            .unwrap_or_else(|| input_dir.join("stacked_out"));
+        let cfg = self.build_effective_config_for_output(Some(&output_dir));
+        if !cfg.write_sequence && cfg.video_export.is_none() && cfg.meteor_export.is_none() {
+            self.status_line =
+                "Enable image sequence, video export, or meteor TIFF export before queueing."
+                    .into();
+            return;
+        }
+        let label = input_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Sequence")
+            .to_string();
+        let frame_count = active_frames.len();
+        self.batch_queue.push(BatchJob {
+            label: label.clone(),
+            input_dir,
+            input_frames: active_frames,
+            output_dir,
+            dark_frames: self.dark_frames.clone(),
+            flat_frames: self.flat_frames.clone(),
+            sky_mask: self.sky_mask.clone(),
+            cfg,
+        });
+        self.status_line = format!(
+            "Added '{}' ({} frames) to batch queue ({} queued).",
+            label,
+            frame_count,
+            self.batch_queue.len()
+        );
+    }
+
+    pub(crate) fn add_folders_to_queue(&mut self, dirs: Vec<PathBuf>) {
+        let preset = self.to_stack_preset();
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        for dir in dirs {
+            match discover_frames_in_dir(&dir) {
+                Ok(frames) if !frames.is_empty() => {
+                    let output_dir = dir.join("stacked_out");
+                    let cfg = preset.to_stack_config(Some(&output_dir));
+                    if !cfg.write_sequence
+                        && cfg.video_export.is_none()
+                        && cfg.meteor_export.is_none()
+                    {
+                        self.status_line =
+                            "Enable image sequence, video export, or meteor TIFF export before queueing."
+                                .into();
+                        return;
+                    }
+                    let auto_mask = dir.join("sky_mask.png");
+                    let sky_mask = if auto_mask.exists() {
+                        match SkyMask::load_png(&auto_mask) {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                self.status_line = format!(
+                                    "Warning: failed loading {}: {e}",
+                                    auto_mask.display()
+                                );
+                                None
+                            }
+                        }
+                    } else {
+                        self.sky_mask.clone()
+                    };
+                    let label = dir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Sequence")
+                        .to_string();
+                    self.batch_queue.push(BatchJob {
+                        label,
+                        input_dir: dir,
+                        input_frames: frames,
+                        output_dir,
+                        dark_frames: self.dark_frames.clone(),
+                        flat_frames: self.flat_frames.clone(),
+                        sky_mask,
+                        cfg,
+                    });
+                    added += 1;
+                }
+                _ => {
+                    skipped += 1;
+                }
+            }
+        }
+        self.status_line = if skipped > 0 {
+            format!(
+                "Added {} folder(s) to queue (skipped {} empty/unreadable); total {}.",
+                added,
+                skipped,
+                self.batch_queue.len()
+            )
+        } else {
+            format!(
+                "Added {} folder(s) to queue; total {}.",
+                added,
+                self.batch_queue.len()
+            )
+        };
+    }
+
+    pub(crate) fn start_batch_queue(&mut self) {
+        if self.batch_queue.is_empty() || self.is_batch_running || self.is_previewing {
+            return;
+        }
+        let jobs = self.batch_queue.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        self.is_batch_running = true;
+        self.progress = None;
+        self.queue_progress_frac = Some(0.0);
+        self.last_run_banner = None;
+        self.status_line = format!("Starting batch queue ({} job(s))...", jobs.len());
+
+        let seed_dark = self
+            .cached_dark_key
+            .clone()
+            .zip(self.cached_master_dark.clone());
+        let seed_flat = self
+            .cached_flat_key
+            .clone()
+            .zip(self.cached_master_flat.clone());
+        let tx = self.tx.clone();
+
+        std::thread::spawn(move || {
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let t_all = Instant::now();
+                let mut dark_cache: HashMap<(Vec<PathBuf>, InputColorSpace), Arc<MasterDark>> =
+                    HashMap::new();
+                let mut flat_cache: HashMap<(Vec<PathBuf>, InputColorSpace), Arc<MasterFlat>> =
+                    HashMap::new();
+                if let Some((k, v)) = seed_dark {
+                    dark_cache.insert(k, v);
+                }
+                if let Some((k, v)) = seed_flat {
+                    flat_cache.insert(k, v);
+                }
+
+                let job_count = jobs.len();
+                let mut total_outputs = 0usize;
+                let mut total_meteor_layers = 0usize;
+                let mut total_failures = 0usize;
+                let mut peak_rss: Option<f64> = None;
+
+                for (job_idx, job) in jobs.iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled".to_string());
+                    }
+                    let dark_arc = if job.dark_frames.is_empty() {
+                        None
+                    } else {
+                        let key = (job.dark_frames.clone(), job.cfg.input_color);
+                        if let Some(d) = dark_cache.get(&key) {
+                            Some(Arc::clone(d))
+                        } else {
+                            let built = Arc::new(
+                                build_master_dark_from_paths(&job.dark_frames, job.cfg.input_color)
+                                    .map_err(|e| format!("{}: {e}", job.label))?,
+                            );
+                            let _ = tx.send(WorkerMsg::MastersBuilt {
+                                dark_key: Some(key.clone()),
+                                dark: Some(Arc::clone(&built)),
+                                flat_key: None,
+                                flat: None,
+                            });
+                            dark_cache.insert(key, Arc::clone(&built));
+                            Some(built)
+                        }
+                    };
+                    let flat_arc = if job.flat_frames.is_empty() {
+                        None
+                    } else {
+                        let key = (job.flat_frames.clone(), job.cfg.input_color);
+                        if let Some(f) = flat_cache.get(&key) {
+                            Some(Arc::clone(f))
+                        } else {
+                            let built = Arc::new(
+                                build_master_flat_from_paths(&job.flat_frames, job.cfg.input_color)
+                                    .map_err(|e| format!("{}: {e}", job.label))?,
+                            );
+                            let _ = tx.send(WorkerMsg::MastersBuilt {
+                                dark_key: None,
+                                dark: None,
+                                flat_key: Some(key.clone()),
+                                flat: Some(Arc::clone(&built)),
+                            });
+                            flat_cache.insert(key, Arc::clone(&built));
+                            Some(built)
+                        }
+                    };
+
+                    let tx_prog = tx.clone();
+                    let label = job.label.clone();
+                    let report = process_sequence_with_masters(
+                        &job.input_frames,
+                        &job.output_dir,
+                        job.sky_mask.as_ref(),
+                        dark_arc.as_deref(),
+                        flat_arc.as_deref(),
+                        &job.cfg,
+                        Some(cancel.clone()),
+                        move |p| {
+                            let _ = tx_prog.send(WorkerMsg::QueueProgress {
+                                job_idx,
+                                job_count,
+                                job_label: label.clone(),
+                                update: p,
+                            });
+                        },
+                    )
+                    .map_err(|e| format!("Job '{}' ({}): {e}", job.label, job.input_dir.display()))?;
+
+                    total_outputs += report.output_frames;
+                    if let Some(mr) = &report.meteor_report {
+                        total_meteor_layers += mr.layers_written;
+                    }
+                    total_failures += report.alignment_failures;
+                    if let Some(pk) = report.peak_rss_mb {
+                        peak_rss = Some(peak_rss.map_or(pk, |cur| cur.max(pk)));
+                    }
+                }
+
+                Ok(QueueSummary {
+                    jobs_completed: job_count,
+                    total_output_frames: total_outputs,
+                    total_meteor_layers,
+                    elapsed_secs: t_all.elapsed().as_secs_f64(),
+                    alignment_failures: total_failures,
+                    peak_rss_mb: peak_rss.or_else(|| process_memory_mb().map(|m| m.peak_rss_mb)),
+                })
+            })) {
+                Ok(r) => r,
+                Err(p) => Err(format!(
+                    "Batch queue worker panicked: {}",
+                    panic_payload_to_string(p)
+                )),
+            };
+            let _ = tx.send(WorkerMsg::QueueDone(res));
+        });
+    }
+
+    pub(crate) fn start_generate_demo(&mut self, dir: PathBuf) {
+        self.status_line = format!("Generating synthetic demo sequence in {}...", dir.display());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (|| -> Result<PathBuf, String> {
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let syn = generate_synthetic_sequence(&SyntheticSceneConfig {
+                        width: 960,
+                        height: 600,
+                        num_frames: 9,
+                        rotation_per_frame_rad: 0.015,
+                        radial_distortion_k1: -0.20,
+                        noise_sigma: 0.032,
+                        num_stars: 180,
+                        satellite_frame: Some(4),
+                        num_hot_pixels: 50,
+                    });
+                    for (i, img) in syn.frames.iter().enumerate() {
+                        let p = dir.join(format!("night_demo_{:03}.tif", i + 1));
+                        save_image(img, &p, OutputFormat::Tiff16, OutputGamma::Srgb, 0.0)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    syn.ground_truth_mask
+                        .save_png(&dir.join("sky_mask.png"))
+                        .map_err(|e| e.to_string())?;
+                    Ok(dir)
+                })()
+            })) {
+                Ok(r) => r,
+                Err(p) => Err(format!(
+                    "Demo generator panicked: {}",
+                    panic_payload_to_string(p)
+                )),
+            };
+            let _ = tx.send(WorkerMsg::DemoGenerated(res));
+        });
+    }
+
+    pub(crate) fn ensure_mask_initialized(&mut self) {
+        if self.sky_mask.is_none() {
+            if let Some(img) = &self.current_image {
+                let scale = ((img.width.max(img.height) as f32) / 960.0).max(1.0);
+                let mw = ((img.width as f32) / scale).round().max(64.0) as u32;
+                let mh = ((img.height as f32) / scale).round().max(64.0) as u32;
+                self.sky_mask = Some(SkyMask::full_sky(mw, mh));
+                self.mask_tex_dirty = true;
+            }
+        }
+    }
+
+    pub(crate) fn rebuild_textures_if_needed(&mut self, ctx: &egui::Context) {
+        const MAX_TEX: u32 = 1600;
+        if self.textures_dirty {
+            self.textures_dirty = false;
+            if let Some(img) = &self.current_image {
+                let (w, h, rgb) = img.to_srgb_u8_preview(MAX_TEX, self.preview_exposure);
+                let color_img = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
+                self.orig_tex = Some(ctx.load_texture(
+                    "orig_frame",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            if let Some(stk) = &self.stacked_preview {
+                let (w, h, rgb) = stk.to_srgb_u8_preview(MAX_TEX, self.preview_exposure);
+                let color_img = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
+                self.stacked_tex = Some(ctx.load_texture(
+                    "stacked_frame",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            } else {
+                self.stacked_tex = None;
+            }
+        }
+
+        if self.mask_tex_dirty {
+            self.mask_tex_dirty = false;
+            if let Some(mask) = &self.sky_mask {
+                let mut rgba = vec![0u8; (mask.width as usize) * (mask.height as usize) * 4];
+                for (i, &a) in mask.alpha.iter().enumerate() {
+                    let base = i * 4;
+                    if a > 0.02 {
+                        // Soft cyan highlight for Sky region
+                        rgba[base] = 56;
+                        rgba[base + 1] = 189;
+                        rgba[base + 2] = 248;
+                        rgba[base + 3] = (a.clamp(0.0, 1.0) * 85.0) as u8;
+                    }
+                }
+                let ci = egui::ColorImage::from_rgba_unmultiplied(
+                    [mask.width as usize, mask.height as usize],
+                    &rgba,
+                );
+                self.mask_tex = Some(ctx.load_texture(
+                    "sky_mask",
+                    ci,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
+
+}
