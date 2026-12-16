@@ -87,6 +87,85 @@ impl TlStackApp {
         self.meteor_align_to_ref = p.meteor_align_to_ref;
         self.meteor_filename = p.meteor_filename.clone();
         self.mask_tex_dirty = true;
+        self.baseline_preset = self.to_stack_preset();
+    }
+
+    /// File ▸ Open Input Folder… / Ctrl+O.
+    pub(crate) fn open_input_dialog(&mut self) {
+        if self.is_batch_running {
+            return;
+        }
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            self.load_input_dir(dir);
+        }
+    }
+
+    /// File ▸ Generate Demo Sequence: asks for a parent folder, writes `tlstack_demo` inside it.
+    pub(crate) fn generate_demo_dialog(&mut self) {
+        if self.is_batch_running {
+            return;
+        }
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            self.start_generate_demo(dir.join("tlstack_demo"));
+        }
+    }
+
+    /// File ▸ Load Preset…
+    pub(crate) fn load_preset_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().add_filter("TOML Preset", &["toml"]).pick_file() {
+            match StackPreset::load_from_file(&path) {
+                Ok(p) => {
+                    self.apply_stack_preset(&p);
+                    self.status_line = format!("Loaded preset '{}' from {}", self.selected_preset_name, path.display());
+                }
+                Err(e) => self.status_line = format!("Failed loading preset: {e}"),
+            }
+        }
+    }
+
+    /// File ▸ Save Preset As… / Ctrl+S.
+    pub(crate) fn save_preset_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("TOML Preset", &["toml"])
+            .set_file_name("tlstack_preset.toml")
+            .save_file()
+        {
+            match self.to_stack_preset().save_to_file(&path) {
+                Ok(()) => {
+                    self.baseline_preset = self.to_stack_preset();
+                    self.status_line = format!("Saved preset to {}", path.display());
+                }
+                Err(e) => self.status_line = format!("Failed saving preset: {e}"),
+            }
+        }
+    }
+
+    /// View ▸ Fit to Window / F.
+    pub(crate) fn fit_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan = egui::Vec2::ZERO;
+    }
+
+    /// View ▸ Actual Pixels / 1.
+    pub(crate) fn actual_pixels_view(&mut self, ctx: &egui::Context) {
+        self.zoom = match self.current_fit_img_scale(ctx) {
+            Some(fit) if fit > 1e-4 => (1.0 / fit).clamp(0.25, 24.0),
+            _ => 2.0,
+        };
+    }
+
+    /// File ▸ Open Output Folder.
+    pub(crate) fn open_output_folder(&mut self) {
+        if let Some(dir) = self.output_dir.clone() {
+            if let Err(e) = open_in_file_manager(&dir) {
+                self.status_line = e;
+            }
+        }
+    }
+
+    /// True when the current settings differ from the last applied preset.
+    pub(crate) fn preset_is_modified(&self) -> bool {
+        self.to_stack_preset() != self.baseline_preset
     }
 
     pub(crate) fn to_persisted_state(&self) -> PersistedGuiState {
@@ -918,4 +997,33 @@ impl TlStackApp {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_unmodified_after_apply() {
+        let mut app = TlStackApp::new_for_test();
+        let p = StackPreset::builtin_presets()[1].clone();
+        app.apply_stack_preset(&p);
+        assert!(!app.preset_is_modified());
+    }
+
+    #[test]
+    fn preset_modified_after_change() {
+        let mut app = TlStackApp::new_for_test();
+        app.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+        app.cfg.window_size += 1;
+        assert!(app.preset_is_modified());
+    }
+
+    #[test]
+    fn preset_unmodified_after_reset() {
+        let mut app = TlStackApp::new_for_test();
+        app.kappa = 3.3;
+        app.reset_settings_to_defaults();
+        assert!(!app.preset_is_modified());
+    }
 }

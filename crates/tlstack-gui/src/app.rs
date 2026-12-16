@@ -92,6 +92,12 @@ pub(crate) struct TlStackApp {
     pub(crate) cached_mem: Option<ProcessMemoryMb>,
     pub(crate) status_line: String,
     pub(crate) theme: crate::ui::theme::ThemeChoice,
+    /// Settings as last applied from a preset (or reset); `preset_is_modified` compares against it.
+    pub(crate) baseline_preset: StackPreset,
+    /// Keyboard-shortcut window visibility.
+    pub(crate) show_shortcuts: bool,
+    /// About window visibility.
+    pub(crate) show_about: bool,
 }
 
 impl Drop for TlStackApp {
@@ -105,19 +111,13 @@ impl Drop for TlStackApp {
 }
 
 impl TlStackApp {
-    pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
-
-        let (tx, rx) = mpsc::channel();
-        let frame_loader_slot = Arc::new((
-            Mutex::new(FrameLoadSlot {
-                pending: None,
-                shutdown: false,
-            }),
-            Condvar::new(),
-        ));
-        Self::spawn_frame_loader_worker(Arc::clone(&frame_loader_slot), tx.clone());
-
-        let mut app = Self {
+    /// Field defaults shared by `new` and the test constructor. Starts no threads.
+    fn with_defaults(
+        tx: mpsc::Sender<WorkerMsg>,
+        rx: mpsc::Receiver<WorkerMsg>,
+        frame_loader_slot: Arc<(Mutex<FrameLoadSlot>, Condvar)>,
+    ) -> Self {
+        Self {
             session_id: 1,
             input_dir: None,
             last_input_dir: None,
@@ -192,7 +192,31 @@ impl TlStackApp {
             cached_mem: process_memory_mb(),
             status_line: "Drop a folder of RAW/TIFF/PNG frames or click 'Open Input Folder' (or 'Generate Demo').".into(),
             theme: crate::ui::theme::ThemeChoice::System,
-        };
+            baseline_preset: StackPreset::default(),
+            show_shortcuts: false,
+            show_about: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test() -> Self {
+        let (tx, rx) = mpsc::channel();
+        let slot = Arc::new((Mutex::new(FrameLoadSlot { pending: None, shutdown: false }), Condvar::new()));
+        Self::with_defaults(tx, rx, slot)
+    }
+
+    pub(crate) fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let frame_loader_slot = Arc::new((
+            Mutex::new(FrameLoadSlot {
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        Self::spawn_frame_loader_worker(Arc::clone(&frame_loader_slot), tx.clone());
+
+        let mut app = Self::with_defaults(tx, rx, frame_loader_slot);
 
         if let Some(storage) = cc.storage {
             if let Some(saved) = eframe::get_value::<PersistedGuiState>(storage, eframe::APP_KEY) {
@@ -265,6 +289,7 @@ impl eframe::App for TlStackApp {
         self.rebuild_textures_if_needed(ctx);
         self.handle_keyboard_shortcuts(ctx);
 
+        self.show_top_bar(ctx);
         self.show_sidebar(ctx);
         self.show_frames_panel(ctx);
         self.show_bottom_bar(ctx);

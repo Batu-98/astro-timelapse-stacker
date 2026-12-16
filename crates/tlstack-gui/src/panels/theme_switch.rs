@@ -22,7 +22,11 @@ impl TlStackApp {
         }
         for r in [&sun, &moon] {
             r.context_menu(|ui| {
-                let label = if self.theme == ThemeChoice::System { "✔ Follow system" } else { "Follow system" };
+                let label = if self.theme == ThemeChoice::System {
+                    format!("{} Follow system", ph::CHECK)
+                } else {
+                    "Follow system".to_string()
+                };
                 if ui.button(label).clicked() {
                     pick = Some(ThemeChoice::System);
                     ui.close_menu();
