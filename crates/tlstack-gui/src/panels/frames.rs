@@ -1,4 +1,7 @@
 use crate::prelude::*;
+use crate::ui::icons::ph;
+use crate::ui::theme::palette;
+use crate::ui::widgets::*;
 
 impl TlStackApp {
     pub(crate) fn show_frames_panel(&mut self, ctx: &egui::Context) {
@@ -8,28 +11,33 @@ impl TlStackApp {
         let window_set = self.preview_window_original_indices();
         let enabled_cnt = self.enabled_frame_count();
         let total_cnt = self.input_frames.len();
+        // The preview window is centred on the enabled frame nearest the current one; that frame is the reference.
+        let ref_idx = (0..total_cnt)
+            .filter(|&i| self.frame_enabled.get(i).copied().unwrap_or(true))
+            .min_by_key(|&i| i.abs_diff(self.current_frame_idx));
 
         egui::SidePanel::right("frames_panel")
-            .default_width(245.0)
-            .min_width(195.0)
+            .default_width(200.0)
+            .min_width(180.0)
             .max_width(380.0)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.add_space(4.0);
+                let p = palette(ui.visuals());
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.strong(format!("Frames ({enabled_cnt}/{total_cnt})"));
+                    ui.label(egui::RichText::new(ph::FILM_STRIP).size(16.0).color(p.muted));
+                    ui.strong("Frames");
+                    ui.label(egui::RichText::new(format!("{enabled_cnt} / {total_cnt}")).small().color(p.faint));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Hide Frames panel")
-                            .clicked()
-                        {
+                        if icon_button(ui, ph::X, "Hide frames panel (L)", false).clicked() {
                             self.show_frames_panel = false;
                         }
                         if let Some(dir) = self.input_dir.clone() {
                             if ui
-                                .add_enabled(!self.is_batch_running, egui::Button::new("↻").small())
-                                .on_hover_text("Rescan input folder for new or removed frames")
+                                .add_enabled_ui(!self.is_batch_running, |ui| {
+                                    icon_button(ui, ph::ARROWS_CLOCKWISE, "Rescan input folder for new or removed frames", false)
+                                })
+                                .inner
                                 .clicked()
                             {
                                 self.load_input_dir(dir);
@@ -38,53 +46,33 @@ impl TlStackApp {
                     });
                 });
 
-                // Search / filter input
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.frame_filter)
-                            .hint_text("Filter filename...")
-                            .desired_width(ui.available_width() - 26.0),
-                    );
-                    if !self.frame_filter.is_empty() && ui.small_button("×").clicked() {
-                        self.frame_filter.clear();
-                    }
-                });
-
-                // Bulk enable/disable controls
                 ui.horizontal(|ui| {
                     let can_edit = !self.is_batch_running;
-                    if ui
-                        .add_enabled(can_edit, egui::Button::new("All").small())
-                        .on_hover_text("Enable all frames for stacking")
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.frame_filter)
+                            .hint_text(format!("{}  Filter", ph::MAGNIFYING_GLASS))
+                            .desired_width(ui.available_width() - 80.0),
+                    );
+                    ui.add_enabled_ui(can_edit, |ui| {
+                        let all_on = self.frame_enabled.iter().all(|&e| e);
+                        if icon_button(
+                            ui,
+                            ph::CHECKS,
+                            if all_on { "Exclude all frames" } else { "Include all frames" },
+                            false,
+                        )
                         .clicked()
-                    {
-                        self.frame_enabled.fill(true);
-                    }
-                    if ui
-                        .add_enabled(can_edit, egui::Button::new("None").small())
-                        .on_hover_text("Disable all frames")
-                        .clicked()
-                    {
-                        self.frame_enabled.fill(false);
-                    }
-                    if ui
-                        .add_enabled(can_edit, egui::Button::new("Invert").small())
-                        .on_hover_text("Invert enabled/disabled selection")
-                        .clicked()
-                    {
-                        for en in &mut self.frame_enabled {
-                            *en = !*en;
+                        {
+                            self.frame_enabled.fill(!all_on);
                         }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            egui::RichText::new("[W] = active window")
-                                .small()
-                                .color(egui::Color32::from_rgb(120, 210, 175)),
-                        );
+                        if icon_button(ui, ph::SWAP, "Invert included / excluded", false).clicked() {
+                            for en in &mut self.frame_enabled {
+                                *en = !*en;
+                            }
+                        }
                     });
                 });
-                ui.separator();
+                ui.add_space(2.0);
 
                 // Build filtered index list
                 let filter_lc = self.frame_filter.trim().to_lowercase();
@@ -102,7 +90,7 @@ impl TlStackApp {
                     .collect();
 
                 let mut clicked_frame: Option<usize> = None;
-                let row_h = 22.0;
+                let row_h = 26.0;
                 let footer_h = 26.0;
                 let scroll_h = (ui.available_height() - footer_h).max(80.0);
 
@@ -125,72 +113,70 @@ impl TlStackApp {
                                 .flatten()
                                 .map(format_bytes);
 
+                            let enabled = self.frame_enabled.get(idx).copied().unwrap_or(true);
+                            let is_ref = Some(idx) == ref_idx;
                             let bg = if is_current {
-                                egui::Color32::from_rgba_unmultiplied(37, 99, 235, 85)
+                                p.accent_weak
                             } else if in_window {
-                                egui::Color32::from_rgba_unmultiplied(34, 197, 94, 28)
+                                p.accent_weak.gamma_multiply(0.45)
                             } else {
                                 egui::Color32::TRANSPARENT
                             };
-
-                            egui::Frame::NONE
-                                .fill(bg)
-                                .corner_radius(3.0)
-                                .inner_margin(egui::Margin::symmetric(3, 1))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        if let Some(en) = self.frame_enabled.get_mut(idx) {
-                                            ui.add_enabled(
-                                                !self.is_batch_running,
-                                                egui::Checkbox::without_text(en),
-                                            )
-                                            .on_hover_text("Include or exclude this frame from stacking");
-                                        }
-                                        let enabled =
-                                            self.frame_enabled.get(idx).copied().unwrap_or(true);
-                                        let label_col = if !enabled {
-                                            egui::Color32::from_gray(105)
-                                        } else if is_current {
-                                            egui::Color32::WHITE
-                                        } else {
-                                            egui::Color32::from_gray(215)
-                                        };
-                                        let tag = if in_window { "W" } else { " " };
-                                        let row_text = egui::RichText::new(format!(
-                                            "{:>3} {} {}",
-                                            idx + 1,
-                                            tag,
-                                            name
-                                        ))
-                                        .small()
-                                        .monospace()
-                                        .color(label_col);
-                                        let label_resp = ui
-                                            .add(
-                                                egui::Label::new(row_text)
-                                                    .truncate()
-                                                    .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_text(match &size_str {
-                                                Some(sz) => format!(
-                                                    "#{} — {} ({}){}",
-                                                    idx + 1,
-                                                    name,
-                                                    sz,
-                                                    if in_window {
-                                                        "\nIn current preview window"
-                                                    } else {
-                                                        ""
+                            let stroke = if is_ref {
+                                egui::Stroke::new(1.0_f32, p.accent)
+                            } else {
+                                egui::Stroke::NONE
+                            };
+                            ui.scope(|ui| {
+                                if !enabled {
+                                    ui.multiply_opacity(0.45);
+                                }
+                                egui::Frame::new()
+                                    .fill(bg)
+                                    .stroke(stroke)
+                                    .corner_radius(egui::CornerRadius::same(5))
+                                    .inner_margin(egui::Margin::symmetric(4, 1))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            if let Some(en) = self.frame_enabled.get_mut(idx) {
+                                                ui.add_enabled(!self.is_batch_running, egui::Checkbox::without_text(en))
+                                                    .on_hover_text("Include or exclude this frame from stacking");
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!("{:>3}", idx + 1))
+                                                    .monospace()
+                                                    .small()
+                                                    .color(p.faint),
+                                            );
+                                            let name_col = if is_current { p.text } else { p.muted };
+                                            let hover = match &size_str {
+                                                Some(sz) => format!("#{} — {name} ({sz})", idx + 1),
+                                                None => format!("#{} — {name}", idx + 1),
+                                            };
+                                            if is_ref {
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    ui.label(egui::RichText::new("REF").small().strong().color(p.accent))
+                                                        .on_hover_text("Alignment reference of the preview window");
+                                                    if ui
+                                                        .add(egui::Label::new(egui::RichText::new(name).color(name_col)).truncate().sense(egui::Sense::click()))
+                                                        .on_hover_text(&hover)
+                                                        .clicked()
+                                                    {
+                                                        clicked_frame = Some(idx);
                                                     }
-                                                ),
-                                                None => format!("#{} — {}", idx + 1, name),
-                                            });
-                                        if label_resp.clicked() {
-                                            clicked_frame = Some(idx);
-                                        }
+                                                });
+                                            } else if ui
+                                                .add(egui::Label::new(egui::RichText::new(name).color(name_col)).truncate().sense(egui::Sense::click()))
+                                                .on_hover_text(&hover)
+                                                .clicked()
+                                            {
+                                                clicked_frame = Some(idx);
+                                            }
+                                        });
                                     });
-                                });
+                            });
                         }
                     });
 
@@ -205,7 +191,7 @@ impl TlStackApp {
                         self.cfg.window_size, enabled_cnt
                     ))
                     .small()
-                    .color(egui::Color32::from_rgb(250, 180, 90))
+                    .color(palette(ui.visuals()).warn)
                 } else {
                     match plan_windows(
                         enabled_cnt,
