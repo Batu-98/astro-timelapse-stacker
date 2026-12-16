@@ -3,6 +3,7 @@ name = "tlstack-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "tlstack-gui"
@@ -12,4 +13,8 @@ path = "src/main.rs"
 tlstack-core = { path = "../tlstack-core" }
 eframe.workspace = true
 rfd.workspace = true
+egui-phosphor.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

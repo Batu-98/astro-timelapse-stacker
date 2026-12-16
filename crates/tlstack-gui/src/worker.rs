@@ -1,0 +1,375 @@
+use crate::prelude::*;
+
+pub(crate) enum WorkerMsg {
+    FrameLoaded {
+        session_id: u64,
+        index: usize,
+        image: LinearImage,
+    },
+    MastersBuilt {
+        dark_key: Option<(Vec<PathBuf>, InputColorSpace)>,
+        dark: Option<Arc<MasterDark>>,
+        flat_key: Option<(Vec<PathBuf>, InputColorSpace)>,
+        flat: Option<Arc<MasterFlat>>,
+    },
+    PreviewDone {
+        session_id: u64,
+        result: Result<PreviewResult, String>,
+    },
+    BatchProgress(ProgressUpdate),
+    BatchDone {
+        output_dir: PathBuf,
+        result: Result<RunReport, String>,
+    },
+    QueueProgress {
+        job_idx: usize,
+        job_count: usize,
+        job_label: String,
+        update: ProgressUpdate,
+    },
+    QueueDone(Result<QueueSummary, String>),
+    DemoGenerated(Result<PathBuf, String>),
+    Error(String),
+}
+
+pub(crate) struct FrameLoadSlot {
+    pub(crate) pending: Option<(u64, usize, PathBuf, InputColorSpace)>,
+    pub(crate) shutdown: bool,
+}
+
+impl TlStackApp {
+    pub(crate) fn spawn_frame_loader_worker(
+        slot: Arc<(Mutex<FrameLoadSlot>, Condvar)>,
+        tx: mpsc::Sender<WorkerMsg>,
+    ) {
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*slot;
+            loop {
+                let req = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    while guard.pending.is_none() && !guard.shutdown {
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.shutdown {
+                        return;
+                    }
+                    guard.pending.take()
+                };
+                let Some((session_id, idx, path, input_color)) = req else {
+                    continue;
+                };
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode_frame(&path, input_color).map(|dec| match dec {
+                        DecodedFrame::Bayer(b) => tlstack_core::demosaic::demosaic_bayer(&b),
+                        DecodedFrame::LinearRgb(img) => img,
+                    })
+                }));
+                match outcome {
+                    Ok(Ok(image)) => {
+                        let _ = tx.send(WorkerMsg::FrameLoaded {
+                            session_id,
+                            index: idx,
+                            image,
+                        });
+                    }
+                    Ok(Err(e)) => {
+                        let _ = tx.send(WorkerMsg::Error(format!("Frame decode failed: {e}")));
+                    }
+                    Err(p) => {
+                        let _ = tx.send(WorkerMsg::Error(format!(
+                            "Frame decode panicked: {}",
+                            panic_payload_to_string(p)
+                        )));
+                    }
+                }
+            }
+        });
+    }
+
+    pub(crate) fn poll_messages(&mut self, ctx: &egui::Context) {
+        let mut got_any = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            got_any = true;
+            match msg {
+                WorkerMsg::FrameLoaded {
+                    session_id,
+                    index,
+                    image,
+                } => {
+                    if session_id == self.session_id && index == self.current_frame_idx {
+                        self.is_loading_frame = false;
+                        self.current_image = Some(image);
+                        self.ensure_mask_initialized();
+                        self.textures_dirty = true;
+                    }
+                }
+                WorkerMsg::MastersBuilt {
+                    dark_key,
+                    dark,
+                    flat_key,
+                    flat,
+                } => {
+                    if dark_key.is_some() {
+                        self.cached_dark_key = dark_key;
+                        self.cached_master_dark = dark;
+                    }
+                    if flat_key.is_some() {
+                        self.cached_flat_key = flat_key;
+                        self.cached_master_flat = flat;
+                    }
+                }
+                WorkerMsg::PreviewDone {
+                    session_id,
+                    result: Ok(res),
+                } => {
+                    self.is_previewing = false;
+                    if session_id != self.session_id {
+                        continue;
+                    }
+                    self.current_image = Some(res.reference_image);
+                    self.stacked_preview = Some(res.stacked_image);
+                    self.preview_stars = res.reference_stars;
+                    self.view_mode = PreviewViewMode::Split;
+                    self.textures_dirty = true;
+                    let kind = if res.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
+                    self.preview_stats = if res.alignment_failures > 0 {
+                        format!(
+                            "Preview ready in {:.2}s | {} matched stars | RMS {:.2}px | skipped {} unaligned",
+                            res.elapsed_secs, res.avg_inliers, res.avg_rms_px, res.alignment_failures
+                        )
+                    } else {
+                        format!(
+                            "Preview ready in {:.2}s | {} matched stars | RMS {:.2}px",
+                            res.elapsed_secs, res.avg_inliers, res.avg_rms_px
+                        )
+                    };
+                    self.notify(kind, self.preview_stats.clone());
+                }
+                WorkerMsg::PreviewDone {
+                    session_id,
+                    result: Err(e),
+                } => {
+                    self.is_previewing = false;
+                    if session_id == self.session_id {
+                        self.notify(ToastKind::Error, format!("Preview error: {e}"));
+                    }
+                }
+                WorkerMsg::BatchProgress(p) => {
+                    let eta_part = p
+                        .eta_secs
+                        .filter(|e| *e > 0.5)
+                        .map(|e| format!(" | ETA {}", format_eta(e)))
+                        .unwrap_or_default();
+                    let ram_part = p
+                        .rss_mb
+                        .map(|mb| format!(" | RAM {:.0}MB", mb))
+                        .unwrap_or_default();
+                    if let (Some(rss), Some(peak)) = (p.rss_mb, p.peak_rss_mb) {
+                        self.cached_mem = Some(ProcessMemoryMb {
+                            rss_mb: rss,
+                            peak_rss_mb: peak,
+                        });
+                    }
+                    let skip_part = if p.alignment_failures > 0 {
+                        format!(" | skipped={}", p.alignment_failures)
+                    } else {
+                        String::new()
+                    };
+                    self.status_line = format!(
+                        "{} — {} | {:.2} fps{}{} | stars={} rms={:.2}px{}",
+                        p.stage,
+                        p.current_frame_name,
+                        p.frames_per_sec,
+                        eta_part,
+                        ram_part,
+                        p.matched_stars,
+                        p.rms_error_px,
+                        skip_part
+                    );
+                    self.queue_progress_frac = None;
+                    self.progress = Some(p);
+                }
+                WorkerMsg::BatchDone {
+                    output_dir,
+                    result: Ok(report),
+                } => {
+                    self.is_batch_running = false;
+                    self.cancel_flag = None;
+                    self.progress = None;
+                    self.queue_progress_frac = None;
+                    let peak_part = report
+                        .peak_rss_mb
+                        .map(|mb| format!(" | peak {:.0} MB", mb))
+                        .unwrap_or_default();
+                    let meteor_part = match &report.meteor_report {
+                        Some(mr) if mr.layers_written > 0 => format!(
+                            " | Meteor TIFF: {} layers ({} Meteor, {} Plane?, {} Sat?)",
+                            mr.layers_written, mr.meteor_count, mr.plane_count, mr.satellite_count
+                        ),
+                        Some(mr) => format!(
+                            " | Meteor scan: 0 trails found ({} scanned)",
+                            mr.scanned_frames
+                        ),
+                        None => String::new(),
+                    };
+                    let summary = if report.output_frames == 0 && report.meteor_report.is_some() {
+                        format!(
+                            "Meteor scan done in {:.2}s{}!{}",
+                            report.elapsed_secs,
+                            peak_part,
+                            meteor_part
+                        )
+                    } else if report.alignment_failures > 0 {
+                        format!(
+                            "Done! {} stacked frames in {:.2}s ({:.2} fps{}) | avg stars={:.1}, avg RMS={:.2}px | skipped {} unaligned{}",
+                            report.output_frames,
+                            report.elapsed_secs,
+                            report.output_frames as f64 / report.elapsed_secs.max(1e-6),
+                            peak_part,
+                            report.avg_matched_stars,
+                            report.avg_rms_error_px,
+                            report.alignment_failures,
+                            meteor_part
+                        )
+                    } else {
+                        format!(
+                            "Done! {} stacked frames in {:.2}s ({:.2} fps{}) | avg stars={:.1}, avg RMS={:.2}px{}",
+                            report.output_frames,
+                            report.elapsed_secs,
+                            report.output_frames as f64 / report.elapsed_secs.max(1e-6),
+                            peak_part,
+                            report.avg_matched_stars,
+                            report.avg_rms_error_px,
+                            meteor_part
+                        )
+                    };
+                    let kind = if report.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
+                    let mut actions = Vec::new();
+                    if !output_dir.as_os_str().is_empty() {
+                        actions.push(ToastAction::OpenFolder(output_dir));
+                    }
+                    actions.push(ToastAction::NewSession);
+                    self.status_line.clear();
+                    self.notify_with(kind, summary, actions);
+                }
+                WorkerMsg::BatchDone {
+                    output_dir: _,
+                    result: Err(e),
+                } => {
+                    self.is_batch_running = false;
+                    self.cancel_flag = None;
+                    self.progress = None;
+                    self.queue_progress_frac = None;
+                    let msg = format!("Batch stopped: {e}");
+                    self.status_line.clear();
+                    self.notify(ToastKind::Error, msg);
+                }
+                WorkerMsg::QueueProgress {
+                    job_idx,
+                    job_count,
+                    job_label,
+                    update,
+                } => {
+                    let inner = if update.total_outputs > 0 {
+                        update.completed_outputs as f32 / update.total_outputs as f32
+                    } else {
+                        0.0
+                    };
+                    self.queue_progress_frac =
+                        Some(((job_idx as f32) + inner) / (job_count.max(1) as f32));
+                    let eta_part = update
+                        .eta_secs
+                        .filter(|e| *e > 0.5)
+                        .map(|e| format!(" | ETA {}", format_eta(e)))
+                        .unwrap_or_default();
+                    let ram_part = update
+                        .rss_mb
+                        .map(|mb| format!(" | RAM {:.0}MB", mb))
+                        .unwrap_or_default();
+                    if let (Some(rss), Some(peak)) = (update.rss_mb, update.peak_rss_mb) {
+                        self.cached_mem = Some(ProcessMemoryMb {
+                            rss_mb: rss,
+                            peak_rss_mb: peak,
+                        });
+                    }
+                    self.status_line = format!(
+                        "[Job {}/{}: {}] {} | {:.2} fps{}{} | stars={} rms={:.2}px",
+                        job_idx + 1,
+                        job_count,
+                        job_label,
+                        update.current_frame_name,
+                        update.frames_per_sec,
+                        eta_part,
+                        ram_part,
+                        update.matched_stars,
+                        update.rms_error_px
+                    );
+                    self.progress = Some(update);
+                }
+                WorkerMsg::QueueDone(Ok(sum)) => {
+                    self.is_batch_running = false;
+                    self.cancel_flag = None;
+                    self.progress = None;
+                    self.queue_progress_frac = None;
+                    let peak_part = sum
+                        .peak_rss_mb
+                        .map(|mb| format!(" | peak {:.0} MB", mb))
+                        .unwrap_or_default();
+                    let skip_part = if sum.alignment_failures > 0 {
+                        format!(" | skipped {} unaligned", sum.alignment_failures)
+                    } else {
+                        String::new()
+                    };
+                    let meteor_part = if sum.total_meteor_layers > 0 {
+                        format!(" | {} meteor layers", sum.total_meteor_layers)
+                    } else {
+                        String::new()
+                    };
+                    let summary = format!(
+                        "Queue done! {} job(s), {} frames in {:.2}s ({:.2} fps{}){}{}",
+                        sum.jobs_completed,
+                        sum.total_output_frames,
+                        sum.elapsed_secs,
+                        sum.total_output_frames as f64 / sum.elapsed_secs.max(1e-6),
+                        peak_part,
+                        skip_part,
+                        meteor_part
+                    );
+                    let kind = if sum.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
+                    self.status_line.clear();
+                    self.notify_with(kind, summary, vec![ToastAction::NewSession]);
+                }
+                WorkerMsg::QueueDone(Err(e)) => {
+                    self.is_batch_running = false;
+                    self.cancel_flag = None;
+                    self.progress = None;
+                    self.queue_progress_frac = None;
+                    let msg = format!("Queue stopped: {e}");
+                    self.status_line.clear();
+                    self.notify(ToastKind::Error, msg);
+                }
+                WorkerMsg::DemoGenerated(Ok(dir)) => {
+                    self.load_input_dir(dir);
+                }
+                WorkerMsg::DemoGenerated(Err(e)) => {
+                    self.notify(ToastKind::Error, format!("Demo generation failed: {e}"));
+                }
+                WorkerMsg::Error(e) => {
+                    self.is_loading_frame = false;
+                    self.notify(ToastKind::Error, e);
+                }
+            }
+        }
+
+        if got_any || self.is_loading_frame || self.is_previewing || self.is_batch_running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+    }
+
+}
