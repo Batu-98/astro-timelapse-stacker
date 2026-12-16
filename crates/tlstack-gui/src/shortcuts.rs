@@ -67,14 +67,10 @@ impl TlStackApp {
             self.step_frame(1);
         }
         if do_fit {
-            self.zoom = 1.0;
-            self.pan = egui::Vec2::ZERO;
+            self.fit_view();
         }
         if do_100 {
-            self.zoom = match self.current_fit_img_scale(ctx) {
-                Some(fit) if fit > 1e-4 => (1.0 / fit).clamp(0.25, 24.0),
-                _ => 2.0,
-            };
+            self.actual_pixels_view(ctx);
         }
         if do_space {
             if self.stacked_tex.is_some() {
@@ -91,12 +87,16 @@ impl TlStackApp {
         if do_toggle_mask {
             self.show_mask_overlay = !self.show_mask_overlay;
         }
-        if let Some(t) = set_tool {
-            if t == CanvasTool::Pan || self.cfg.stack.ground_mode != GroundMode::AllSky {
-                self.tool = t;
-            }
+        match set_tool {
+            // P only switches to Pan; it never opens the Mask card.
+            Some(CanvasTool::Pan) => self.tool = CanvasTool::Pan,
+            // B / E / H open the Mask card (and its floating toolbar), then pick the tool.
+            Some(t) => self.select_mask_tool(t),
+            None => {}
         }
-        if brush_delta.abs() > 0.0 {
+        if brush_delta.abs() > 0.0 && self.cfg.stack.ground_mode != GroundMode::AllSky {
+            let tool = if self.tool == CanvasTool::Pan { CanvasTool::PaintSky } else { self.tool };
+            self.select_mask_tool(tool);
             self.brush_radius_norm = (self.brush_radius_norm + brush_delta).clamp(0.01, 0.20);
         }
     }

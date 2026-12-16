@@ -1,5 +1,8 @@
 use crate::prelude::*;
 
+mod model;
+pub(crate) use model::{Section, Status};
+
 impl TlStackApp {
     pub(crate) fn show_sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("controls_panel")

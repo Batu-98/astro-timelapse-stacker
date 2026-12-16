@@ -1,0 +1,244 @@
+//! Sidebar section model: which card is open, per-card summary and status, and mask-tool routing.
+
+use crate::prelude::*;
+use crate::ui::icons::ph;
+
+/// One accordion card in the left panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Section {
+    Sequence,
+    Window,
+    Align,
+    Mask,
+    Output,
+    Queue,
+}
+
+impl Section {
+    pub(crate) const ALL: [Section; 6] = [
+        Section::Sequence,
+        Section::Window,
+        Section::Align,
+        Section::Mask,
+        Section::Output,
+        Section::Queue,
+    ];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Section::Sequence => "Sequence & Calibration",
+            Section::Window => "Sliding Window",
+            Section::Align => "Star Alignment & Stacking",
+            Section::Mask => "Freeze Ground & Sky Mask",
+            Section::Output => "Output & Video",
+            Section::Queue => "Batch Queue",
+        }
+    }
+
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Section::Sequence => ph::FOLDER_OPEN,
+            Section::Window => ph::STACK,
+            Section::Align => ph::STAR,
+            Section::Mask => ph::MOUNTAINS,
+            Section::Output => ph::EXPORT,
+            Section::Queue => ph::QUEUE,
+        }
+    }
+}
+
+/// Status dot on a closed card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Status {
+    Ok,
+    Warn(&'static str),
+    Neutral,
+}
+
+impl TlStackApp {
+    /// One-line summary shown on a closed card.
+    pub(crate) fn section_summary(&self, s: Section) -> String {
+        match s {
+            Section::Sequence => {
+                if self.input_dir.is_none() {
+                    return "No folder".into();
+                }
+                let darks = match self.dark_frames.len() {
+                    0 => "no darks".to_string(),
+                    n => format!("{n} darks"),
+                };
+                format!("{} frames · {darks}", self.enabled_frame_count())
+            }
+            Section::Window => {
+                let blocks = self.cfg.window_size > 1 && self.cfg.stride == self.cfg.window_size;
+                format!("N={} · {}", self.cfg.window_size, if blocks { "Blocks" } else { "Sliding" })
+            }
+            Section::Align => match self.mode_choice {
+                StackModeChoice::KappaSigma => format!("Kappa-Sigma {:.1}", self.kappa),
+                StackModeChoice::Mean => "Mean".into(),
+                StackModeChoice::Median => "Median".into(),
+            },
+            Section::Mask => match self.cfg.stack.ground_mode {
+                GroundMode::WindowStack => "Freeze + Stack".into(),
+                GroundMode::ReferenceOnly => "Ref only".into(),
+                GroundMode::AllSky => "All sky".into(),
+            },
+            Section::Output => {
+                let mut parts: Vec<&str> = Vec::new();
+                if self.cfg.write_sequence {
+                    parts.push(match self.cfg.output_format {
+                        OutputFormat::Tiff16 => "TIFF 16",
+                        OutputFormat::Png16 => "PNG 16",
+                        OutputFormat::Jpeg8 => "JPEG",
+                    });
+                }
+                if self.enable_video {
+                    parts.push(match self.video_codec {
+                        VideoCodec::H264Mp4 => "H.264",
+                        VideoCodec::Hevc10Mp4 => "HEVC",
+                        VideoCodec::ProRes422Hq => "ProRes",
+                    });
+                }
+                if self.enable_meteor_tiff {
+                    parts.push("Meteors");
+                }
+                if parts.is_empty() {
+                    "Nothing enabled".into()
+                } else {
+                    parts.join(" · ")
+                }
+            }
+            Section::Queue => match self.batch_queue.len() {
+                0 => "Empty".into(),
+                1 => "1 folder".into(),
+                n => format!("{n} folders"),
+            },
+        }
+    }
+
+    /// Status dot for a card (amber when something needs attention).
+    pub(crate) fn section_status(&self, s: Section) -> Status {
+        match s {
+            Section::Sequence => {
+                if self.input_dir.is_none() {
+                    Status::Warn("No input folder")
+                } else if self.output_dir.is_none() {
+                    Status::Warn("No output folder")
+                } else {
+                    Status::Ok
+                }
+            }
+            Section::Mask => {
+                if self.cfg.stack.ground_mode != GroundMode::AllSky && self.mask_untouched {
+                    Status::Warn("Sky mask not painted — whole frame treated as sky")
+                } else {
+                    Status::Ok
+                }
+            }
+            Section::Output => {
+                if !self.cfg.write_sequence && !self.enable_video && !self.enable_meteor_tiff {
+                    Status::Warn("No output enabled")
+                } else {
+                    Status::Ok
+                }
+            }
+            Section::Queue => Status::Neutral,
+            Section::Window | Section::Align => Status::Ok,
+        }
+    }
+
+    /// Opens `s` (closing any other card). Leaving the Mask card returns the canvas tool to Pan.
+    pub(crate) fn set_open_section(&mut self, s: Option<Section>) {
+        if self.open_section == Some(Section::Mask) && s != Some(Section::Mask) {
+            self.tool = CanvasTool::Pan;
+        }
+        self.open_section = s;
+    }
+
+    /// B / E / H / `[` `]` and the mask toolbar: open the Mask card, then pick `tool`.
+    /// No-op in All Sky mode (there is nothing to paint).
+    pub(crate) fn select_mask_tool(&mut self, tool: CanvasTool) {
+        if self.cfg.stack.ground_mode == GroundMode::AllSky {
+            return;
+        }
+        self.set_open_section(Some(Section::Mask));
+        self.tool = tool;
+    }
+
+    /// Records that the sky mask now differs from the untouched all-sky default.
+    pub(crate) fn mark_mask_edited(&mut self) {
+        self.mask_untouched = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b_opens_mask_card_and_selects_brush() {
+        let mut a = TlStackApp::new_for_test();
+        a.set_open_section(Some(Section::Window));
+        a.select_mask_tool(CanvasTool::PaintSky);
+        assert_eq!(a.open_section, Some(Section::Mask));
+        assert!(a.tool == CanvasTool::PaintSky);
+    }
+
+    #[test]
+    fn leaving_mask_card_returns_to_pan() {
+        let mut a = TlStackApp::new_for_test();
+        a.select_mask_tool(CanvasTool::EraseGround);
+        a.set_open_section(Some(Section::Output));
+        assert!(a.tool == CanvasTool::Pan);
+        a.select_mask_tool(CanvasTool::EraseGround);
+        a.set_open_section(None);
+        assert!(a.tool == CanvasTool::Pan);
+    }
+
+    #[test]
+    fn mask_tools_inactive_in_all_sky() {
+        let mut a = TlStackApp::new_for_test();
+        a.cfg.stack.ground_mode = GroundMode::AllSky;
+        a.set_open_section(Some(Section::Window));
+        a.select_mask_tool(CanvasTool::PaintSky);
+        assert_eq!(a.open_section, Some(Section::Window));
+        assert!(a.tool == CanvasTool::Pan);
+    }
+
+    #[test]
+    fn summaries_match_spec() {
+        let a = TlStackApp::new_for_test();
+        assert_eq!(a.section_summary(Section::Sequence), "No folder");
+        assert_eq!(a.section_summary(Section::Queue), "Empty");
+        assert_eq!(a.section_summary(Section::Window), format!("N={} · Sliding", a.cfg.window_size));
+    }
+
+    #[test]
+    fn sequence_warns_without_input() {
+        let a = TlStackApp::new_for_test();
+        assert!(matches!(a.section_status(Section::Sequence), Status::Warn(_)));
+    }
+
+    #[test]
+    fn mask_warns_when_untouched_in_freeze_mode() {
+        let a = TlStackApp::new_for_test(); // default mode Freeze+Stack, mask_untouched = true
+        assert!(matches!(a.section_status(Section::Mask), Status::Warn(_)));
+    }
+
+    #[test]
+    fn mask_ok_after_edit() {
+        let mut a = TlStackApp::new_for_test();
+        a.mark_mask_edited();
+        assert!(matches!(a.section_status(Section::Mask), Status::Ok));
+    }
+
+    #[test]
+    fn undo_restores_untouched_flag() {
+        let mut a = TlStackApp::new_for_test();
+        a.sky_mask = Some(SkyMask::full_sky(8, 8));
+        a.push_mask_undo();
+        assert!(!a.mask_untouched);
+        a.undo_mask();
+        assert!(a.mask_untouched);
+    }
+}

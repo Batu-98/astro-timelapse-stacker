@@ -186,6 +186,7 @@ impl TlStackApp {
             last_dark_dir: self.dark_dir.clone(),
             last_flat_dir: self.flat_dir.clone(),
             theme: self.theme,
+            open_section: self.open_section,
         }
     }
 
@@ -221,6 +222,8 @@ impl TlStackApp {
         self.mask_tex_dirty = false;
         self.sky_mask = None;
         self.mask_undo_stack.clear();
+        self.mask_untouched_undo.clear();
+        self.mask_untouched = true;
         self.mask_stroke_active = false;
         self.tool = CanvasTool::Pan;
         self.horizon_drag_start = None;
@@ -254,14 +257,21 @@ impl TlStackApp {
             const MAX_UNDO: usize = 15;
             if self.mask_undo_stack.len() >= MAX_UNDO {
                 self.mask_undo_stack.remove(0);
+                self.mask_untouched_undo.remove(0);
             }
             self.mask_undo_stack.push(m.clone());
+            self.mask_untouched_undo.push(self.mask_untouched);
         }
+        // Every mask edit pushes an undo snapshot first, so this is the single "edited" hook.
+        self.mark_mask_edited();
     }
 
     pub(crate) fn undo_mask(&mut self) {
         if let Some(prev) = self.mask_undo_stack.pop() {
             self.sky_mask = Some(prev);
+            if let Some(untouched) = self.mask_untouched_undo.pop() {
+                self.mask_untouched = untouched;
+            }
             self.mask_tex_dirty = true;
             self.status_line = format!(
                 "Undid sky mask edit ({} undo step(s) left).",
@@ -348,9 +358,11 @@ impl TlStackApp {
                         Ok(m) => {
                             self.sky_mask = Some(m);
                             self.mask_tex_dirty = true;
+                            self.mask_untouched = false;
                         }
                         Err(e) => {
                             self.sky_mask = None;
+                            self.mask_untouched = true;
                             self.status_line =
                                 format!("Loaded {} frames, but failed loading sky_mask.png: {e}", frames.len());
                         }
@@ -358,8 +370,10 @@ impl TlStackApp {
                 } else {
                     self.sky_mask = None;
                     self.mask_tex = None;
+                    self.mask_untouched = true;
                 }
                 self.mask_undo_stack.clear();
+                self.mask_untouched_undo.clear();
                 self.frame_sizes_bytes = frames
                     .iter()
                     .map(|p| std::fs::metadata(p).ok().map(|m| m.len()))

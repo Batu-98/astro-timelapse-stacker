@@ -2,7 +2,7 @@
 
 mod actions;
 mod app;
-mod panels;
+pub(crate) mod panels;
 mod prelude;
 mod shortcuts;
 mod state;

@@ -15,6 +15,7 @@ pub(crate) struct PersistedGuiState {
     pub(crate) last_dark_dir: Option<PathBuf>,
     pub(crate) last_flat_dir: Option<PathBuf>,
     pub(crate) theme: crate::ui::theme::ThemeChoice,
+    pub(crate) open_section: Option<crate::panels::sidebar::Section>,
 }
 
 impl Default for PersistedGuiState {
@@ -32,6 +33,7 @@ impl Default for PersistedGuiState {
             last_dark_dir: None,
             last_flat_dir: None,
             theme: crate::ui::theme::ThemeChoice::System,
+            open_section: Some(crate::panels::sidebar::Section::Sequence),
         }
     }
 }

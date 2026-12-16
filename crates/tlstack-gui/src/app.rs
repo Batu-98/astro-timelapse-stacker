@@ -98,6 +98,12 @@ pub(crate) struct TlStackApp {
     pub(crate) show_shortcuts: bool,
     /// About window visibility.
     pub(crate) show_about: bool,
+    /// Open accordion card in the left panel (`None` = all collapsed).
+    pub(crate) open_section: Option<crate::panels::sidebar::Section>,
+    /// True while the sky mask is still the untouched all-sky default (cached; never scan the mask per frame).
+    pub(crate) mask_untouched: bool,
+    /// `mask_untouched` values saved alongside `mask_undo_stack` entries.
+    pub(crate) mask_untouched_undo: Vec<bool>,
 }
 
 impl Drop for TlStackApp {
@@ -195,6 +201,9 @@ impl TlStackApp {
             baseline_preset: StackPreset::default(),
             show_shortcuts: false,
             show_about: false,
+            open_section: Some(crate::panels::sidebar::Section::Sequence),
+            mask_untouched: true,
+            mask_untouched_undo: Vec::new(),
         }
     }
 
@@ -222,6 +231,7 @@ impl TlStackApp {
             if let Some(saved) = eframe::get_value::<PersistedGuiState>(storage, eframe::APP_KEY) {
                 app.apply_stack_preset(&saved.preset);
                 app.theme = saved.theme;
+                app.open_section = saved.open_section;
                 app.preview_exposure = saved.preview_exposure.clamp(-2.0, 4.0);
                 app.show_stars_overlay = saved.show_stars_overlay;
                 app.show_mask_overlay = saved.show_mask_overlay;
