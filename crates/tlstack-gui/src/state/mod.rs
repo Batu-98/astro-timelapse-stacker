@@ -1,5 +1,8 @@
 use crate::prelude::*;
 
+mod recent;
+pub(crate) use recent::*;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct PersistedGuiState {
@@ -16,6 +19,7 @@ pub(crate) struct PersistedGuiState {
     pub(crate) last_flat_dir: Option<PathBuf>,
     pub(crate) theme: crate::ui::theme::ThemeChoice,
     pub(crate) open_section: Option<crate::panels::sidebar::Section>,
+    pub(crate) recent: RecentList,
 }
 
 impl Default for PersistedGuiState {
@@ -34,6 +38,7 @@ impl Default for PersistedGuiState {
             last_flat_dir: None,
             theme: crate::ui::theme::ThemeChoice::System,
             open_section: Some(crate::panels::sidebar::Section::Sequence),
+            recent: RecentList::default(),
         }
     }
 }

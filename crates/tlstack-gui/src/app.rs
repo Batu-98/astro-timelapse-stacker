@@ -104,6 +104,7 @@ pub(crate) struct TlStackApp {
     pub(crate) open_section: Option<crate::panels::sidebar::Section>,
     /// True while the sky mask is still the untouched all-sky default (cached; never scan the mask per frame).
     pub(crate) mask_untouched: bool,
+    pub(crate) recent: RecentList,
     /// `mask_untouched` values saved alongside `mask_undo_stack` entries.
     pub(crate) mask_untouched_undo: Vec<bool>,
 }
@@ -206,6 +207,7 @@ impl TlStackApp {
             show_about: false,
             open_section: Some(crate::panels::sidebar::Section::Sequence),
             mask_untouched: true,
+            recent: RecentList::default(),
             mask_untouched_undo: Vec::new(),
         }
     }
@@ -235,6 +237,13 @@ impl TlStackApp {
                 app.apply_stack_preset(&saved.preset);
                 app.theme = saved.theme;
                 app.open_section = saved.open_section;
+                app.recent = saved.recent.clone();
+                if app.recent.entries().is_empty() {
+                    // First launch after upgrade: seed from the single remembered folder (count/time unknown).
+                    if let Some(d) = saved.last_input_dir.clone() {
+                        app.recent.touch(d, 0, 0);
+                    }
+                }
                 app.preview_exposure = saved.preview_exposure.clamp(-2.0, 4.0);
                 app.show_stars_overlay = saved.show_stars_overlay;
                 app.show_mask_overlay = saved.show_mask_overlay;

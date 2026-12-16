@@ -1,97 +1,122 @@
 use crate::prelude::*;
+use crate::ui::icons::{label, ph};
+use crate::ui::theme::palette;
+use crate::ui::widgets::*;
 
 impl TlStackApp {
     pub(crate) fn show_empty_state_card(&mut self, ui: &mut egui::Ui) {
-        let mut open_folder_clicked = false;
+        let p = palette(ui.visuals());
+        let recent: Vec<RecentFolder> = self.recent.entries().iter().take(5).cloned().collect();
+        let now = unix_now();
+        let mut open_clicked = false;
         let mut demo_clicked = false;
-        let mut reopen_dir: Option<PathBuf> = None;
+        let mut open_recent: Option<PathBuf> = None;
 
-        ui.centered_and_justified(|ui| {
-            egui::Frame::NONE
-                .fill(egui::Color32::from_rgb(18, 22, 32))
-                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(45, 55, 78)))
-                .corner_radius(10.0)
-                .inner_margin(egui::Margin::same(24))
-                .show(ui, |ui| {
-                    ui.set_max_width(460.0);
-                    ui.vertical_centered(|ui| {
-                        ui.heading(
-                            egui::RichText::new("Timelapse Stacker")
-                                .size(22.0)
-                                .color(egui::Color32::WHITE),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Drag & drop a folder of RAW / TIFF / PNG night-sky frames anywhere",
-                            )
-                            .color(egui::Color32::from_gray(175)),
-                        );
-                        ui.add_space(16.0);
+        let area = ui.available_rect_before_wrap();
+        let w = 520.0_f32.min(area.width() - 32.0);
+        let h = 268.0 + if recent.is_empty() { 0.0 } else { 34.0 + recent.len() as f32 * 34.0 };
+        let card = egui::Rect::from_center_size(area.center(), egui::vec2(w, h.min(area.height() - 24.0)));
 
-                        ui.horizontal_centered(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("  Open Input Folder...  ")
-                                            .strong()
-                                            .color(egui::Color32::WHITE),
-                                    )
-                                    .fill(egui::Color32::from_rgb(37, 99, 235))
-                                    .min_size(egui::vec2(160.0, 32.0)),
-                                )
-                                .clicked()
-                            {
-                                open_folder_clicked = true;
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new("  Generate Demo  ")
-                                        .min_size(egui::vec2(130.0, 32.0)),
-                                )
-                                .on_hover_text("Create a 9-frame synthetic starfield + horizon demo")
-                                .clicked()
-                            {
-                                demo_clicked = true;
-                            }
-                        });
+        // Dashed drop-zone outline.
+        let dash = egui::Stroke::new(2.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 0x30));
+        let c = card.shrink(1.0);
+        for seg in [
+            [c.left_top(), c.right_top()],
+            [c.right_top(), c.right_bottom()],
+            [c.right_bottom(), c.left_bottom()],
+            [c.left_bottom(), c.left_top()],
+        ] {
+            ui.painter().extend(egui::Shape::dashed_line(&seg, dash, 8.0, 6.0));
+        }
 
-                        if let Some(prev) = self.last_input_dir.clone().filter(|d| d.is_dir()) {
-                            ui.add_space(10.0);
-                            let label = format!("Reopen Last: {}", short_path_display(&prev));
-                            if ui
-                                .button(label)
-                                .on_hover_text(prev.display().to_string())
-                                .clicked()
-                            {
-                                reopen_dir = Some(prev);
-                            }
+        let text = egui::Color32::from_gray(230);
+        let muted = egui::Color32::from_gray(150);
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(card.shrink(28.0)), |ui| {
+            ui.vertical_centered(|ui| {
+                let (tile, _) = ui.allocate_exact_size(egui::vec2(54.0, 54.0), egui::Sense::hover());
+                ui.painter().rect_filled(tile, egui::CornerRadius::same(14), p.accent.gamma_multiply(0.22));
+                ui.painter().text(
+                    tile.center(),
+                    egui::Align2::CENTER_CENTER,
+                    ph::FOLDER_OPEN,
+                    egui::FontId::proportional(28.0),
+                    p.accent,
+                );
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("Drop a folder of night-sky frames").size(19.0).strong().color(text));
+                ui.label(egui::RichText::new("RAW (CR2, CR3, ARW, NEF, DNG…), TIFF, PNG or JPEG").color(muted));
+                ui.add_space(16.0);
+                let bw = 290.0;
+                ui.allocate_ui(egui::vec2(bw, 34.0), |ui| {
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, ph::FOLDER_OPEN, "Open Folder…", true).on_hover_text("Ctrl+O").clicked() {
+                            open_clicked = true;
                         }
-
-                        ui.add_space(14.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Shortcuts: ←/→ Frames · Space Preview/Compare · F Fit · 1 100% · P/B/E/H Tools · Ctrl+Z Undo Mask",
-                            )
-                            .small()
-                            .weak(),
-                        );
+                        if ui
+                            .add(egui::Button::new(label(ph::SPARKLE, "Try Demo")).min_size(egui::vec2(0.0, 32.0)))
+                            .on_hover_text("Generate a 9-frame synthetic starfield + horizon sequence")
+                            .clicked()
+                        {
+                            demo_clicked = true;
+                        }
                     });
                 });
+
+                if !recent.is_empty() {
+                    ui.add_space(18.0);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.label(egui::RichText::new("RECENT").small().strong().color(muted));
+                        for f in &recent {
+                            let missing = is_missing(f);
+                            let name = f
+                                .path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| f.path.display().to_string());
+                            let detail = if missing { "not found".to_string() } else { recent_detail(f, now) };
+                            let (row, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(row, egui::CornerRadius::same(6), egui::Color32::from_white_alpha(10));
+                            }
+                            let alpha = if missing { 0.45 } else { 1.0 };
+                            let y = row.center().y;
+                            ui.painter().text(
+                                egui::pos2(row.left() + 10.0, y),
+                                egui::Align2::LEFT_CENTER,
+                                ph::FOLDER,
+                                egui::FontId::proportional(15.0),
+                                muted.gamma_multiply(alpha),
+                            );
+                            ui.painter().text(
+                                egui::pos2(row.left() + 34.0, y),
+                                egui::Align2::LEFT_CENTER,
+                                &name,
+                                egui::FontId::proportional(13.5),
+                                text.gamma_multiply(alpha),
+                            );
+                            ui.painter().text(
+                                egui::pos2(row.right() - 10.0, y),
+                                egui::Align2::RIGHT_CENTER,
+                                &detail,
+                                egui::FontId::proportional(12.0),
+                                if missing { p.warn } else { muted },
+                            );
+                            if resp.on_hover_text(f.path.display().to_string()).clicked() {
+                                open_recent = Some(f.path.clone());
+                            }
+                        }
+                    });
+                }
+            });
         });
 
-        if open_folder_clicked {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                self.load_input_dir(dir);
-            }
+        if open_clicked {
+            self.open_input_dialog();
         } else if demo_clicked {
-            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                self.start_generate_demo(dir.join("tlstack_demo"));
-            }
-        } else if let Some(prev) = reopen_dir {
-            self.load_input_dir(prev);
+            self.generate_demo_dialog();
+        } else if let Some(path) = open_recent {
+            self.open_recent(path);
         }
     }
 

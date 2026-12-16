@@ -82,16 +82,7 @@ impl TlStackApp {
             self.open_input_dialog();
         }
         ui.menu_button(label(ph::CLOCK_COUNTER_CLOCKWISE, "Open Recent"), |ui| {
-            match self.last_input_dir.clone().filter(|d| d.is_dir()) {
-                Some(dir) => {
-                    if menu_item(ui, ph::FOLDER, &short_path_display(&dir), "", idle) {
-                        self.load_input_dir(dir);
-                    }
-                }
-                None => {
-                    ui.label(RichText::new("No recent folders").weak());
-                }
-            }
+            ui.add_enabled_ui(idle, |ui| self.recent_menu_items(ui));
         });
         if menu_item(ui, ph::SPARKLE, "Generate Demo Sequence…", "", idle) {
             self.generate_demo_dialog();

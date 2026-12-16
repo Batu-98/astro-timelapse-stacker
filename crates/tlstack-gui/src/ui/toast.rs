@@ -25,6 +25,7 @@ pub(crate) enum ToastKind {
 pub(crate) enum ToastAction {
     OpenFolder(PathBuf),
     NewSession,
+    RemoveRecent(PathBuf),
 }
 
 impl ToastAction {
@@ -32,6 +33,7 @@ impl ToastAction {
         match self {
             ToastAction::OpenFolder(_) => "Open folder",
             ToastAction::NewSession => "New session",
+            ToastAction::RemoveRecent(_) => "Remove from recent",
         }
     }
 }

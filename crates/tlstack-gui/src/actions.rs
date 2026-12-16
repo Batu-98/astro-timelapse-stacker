@@ -189,6 +189,7 @@ impl TlStackApp {
                 }
             }
             Some(ToastAction::NewSession) => self.new_session(),
+            Some(ToastAction::RemoveRecent(path)) => self.recent.remove(&path),
             None => {}
         }
     }
@@ -215,6 +216,7 @@ impl TlStackApp {
             last_dark_dir: self.dark_dir.clone(),
             last_flat_dir: self.flat_dir.clone(),
             theme: self.theme,
+            recent: self.recent.clone(),
             open_section: self.open_section,
         }
     }
@@ -374,6 +376,7 @@ impl TlStackApp {
         match discover_frames_in_dir(&dir) {
             Ok(frames) if !frames.is_empty() => {
                 self.session_id = self.session_id.wrapping_add(1);
+                self.recent.touch(dir.clone(), frames.len(), unix_now());
                 self.notify(ToastKind::Success, format!("Loaded {} frames from {}", frames.len(), dir.display()));
                 if self.output_dir.is_none() || self.output_dir_is_auto {
                     self.output_dir = Some(dir.join("stacked_out"));
