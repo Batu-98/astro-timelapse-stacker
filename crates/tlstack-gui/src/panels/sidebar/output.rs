@@ -31,6 +31,7 @@ impl TlStackApp {
         toggle_row(ui, "Export video with FFmpeg", &mut self.enable_video)
             .on_hover_text("Streams frames straight into ffmpeg (must be on PATH)");
         if self.enable_video {
+            let prev_codec = self.video_codec;
             segmented(
                 ui,
                 &mut self.video_codec,
@@ -40,11 +41,132 @@ impl TlStackApp {
                     (VideoCodec::ProRes422Hq, "ProRes"),
                 ],
             );
+            if self.video_codec != prev_codec {
+                let want_ext = self.video_codec.extension();
+                let trimmed = self.video_filename.trim();
+                let stem = trimmed
+                    .strip_suffix(".mp4")
+                    .or_else(|| trimmed.strip_suffix(".MP4"))
+                    .or_else(|| trimmed.strip_suffix(".mov"))
+                    .or_else(|| trimmed.strip_suffix(".MOV"))
+                    .unwrap_or(trimmed);
+                if !stem.is_empty() {
+                    self.video_filename = format!("{stem}.{want_ext}");
+                }
+            }
+
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum ResChoice {
+                Original,
+                Uhd4k,
+                Qhd1440p,
+                Fhd1080p,
+                Custom,
+            }
+            let mut res_choice = match self.video_resolution {
+                VideoResolution::Original => ResChoice::Original,
+                VideoResolution::Uhd4k => ResChoice::Uhd4k,
+                VideoResolution::Qhd1440p => ResChoice::Qhd1440p,
+                VideoResolution::Fhd1080p => ResChoice::Fhd1080p,
+                VideoResolution::Custom { .. } => ResChoice::Custom,
+            };
+            ui.label(egui::RichText::new("Resolution").weak());
+            segmented(
+                ui,
+                &mut res_choice,
+                &[
+                    (ResChoice::Original, "Original"),
+                    (ResChoice::Uhd4k, "4K"),
+                    (ResChoice::Qhd1440p, "1440p"),
+                    (ResChoice::Fhd1080p, "1080p"),
+                    (ResChoice::Custom, "Custom"),
+                ],
+            );
+            self.video_resolution = match res_choice {
+                ResChoice::Original => VideoResolution::Original,
+                ResChoice::Uhd4k => VideoResolution::Uhd4k,
+                ResChoice::Qhd1440p => VideoResolution::Qhd1440p,
+                ResChoice::Fhd1080p => VideoResolution::Fhd1080p,
+                ResChoice::Custom => VideoResolution::Custom {
+                    width: self.video_custom_w,
+                    height: self.video_custom_h,
+                },
+            };
+            if res_choice == ResChoice::Custom {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Size").weak());
+                    ui.add(
+                        egui::DragValue::new(&mut self.video_custom_w)
+                            .range(64..=16384)
+                            .speed(16.0)
+                            .suffix(" px"),
+                    );
+                    ui.label("×");
+                    ui.add(
+                        egui::DragValue::new(&mut self.video_custom_h)
+                            .range(64..=16384)
+                            .speed(16.0)
+                            .suffix(" px"),
+                    );
+                });
+                self.video_resolution = VideoResolution::Custom {
+                    width: self.video_custom_w,
+                    height: self.video_custom_h,
+                };
+            } else {
+                ui.label(egui::RichText::new("Aspect ratio").weak());
+                segmented(
+                    ui,
+                    &mut self.video_aspect,
+                    &[
+                        (VideoAspect::Original, "Original"),
+                        (VideoAspect::Widescreen16x9, "16:9"),
+                        (VideoAspect::Vertical9x16, "9:16"),
+                        (VideoAspect::Portrait4x5, "4:5"),
+                    ],
+                );
+            }
+            if res_choice == ResChoice::Custom || self.video_aspect != VideoAspect::Original {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Framing").weak());
+                    segmented(
+                        ui,
+                        &mut self.video_fit_mode,
+                        &[
+                            (VideoFitMode::Crop, "Crop (Fill)"),
+                            (VideoFitMode::Fit, "Fit (Bars)"),
+                        ],
+                    );
+                });
+            }
+
+            ui.label(egui::RichText::new("Quality").weak());
+            segmented(
+                ui,
+                &mut self.video_quality,
+                &[
+                    (VideoQuality::Balanced, "Balanced"),
+                    (VideoQuality::High, "High"),
+                    (VideoQuality::Archival, "Archival"),
+                ],
+            );
+
             slider_row(ui, "Frame rate", &mut self.video_fps, 1..=120, " fps", None);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("File").weak());
                 ui.add(egui::TextEdit::singleline(&mut self.video_filename).desired_width(f32::INFINITY));
             });
+
+            let qual_tag = self.video_quality.summary_for(self.video_codec);
+            let dim_summary = if let Some(img) = &self.current_image {
+                let (ow, oh) = self.cfg.orientation.output_dimensions(img.width, img.height);
+                let (vw, vh) =
+                    resolve_video_dimensions(ow, oh, self.video_resolution, self.video_aspect);
+                format!("{vw} × {vh} · {qual_tag} · {} fps", self.video_fps)
+            } else {
+                format!("{qual_tag} · {} fps", self.video_fps)
+            };
+            ui.label(egui::RichText::new(format!("Output: {dim_summary}")).small().weak());
         }
 
         sub_header(ui, "Watermark");

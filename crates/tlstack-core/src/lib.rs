@@ -61,8 +61,9 @@ pub use exif::{
 pub use flicker::{deflicker_gains, measure_frame_luma, smooth_luma_series, FlickerConfig};
 pub use image_buf::{BayerImage, CfaPattern, DecodedFrame, LinearImage, SkyMask};
 pub use io::{
-    decode_frame, discover_frames_in_dir, save_image, save_image_with_watermark,
-    FfmpegVideoWriter, InputColorSpace, OutputFormat, OutputGamma, VideoCodec,
+    build_video_filter_graph, decode_frame, discover_frames_in_dir, resolve_video_dimensions,
+    save_image, save_image_with_watermark, FfmpegVideoWriter, InputColorSpace, OutputFormat,
+    OutputGamma, VideoAspect, VideoCodec, VideoFitMode, VideoQuality, VideoResolution,
 };
 pub use layered_tiff::{
     write_layered_tiff, write_layered_tiff_sparse, LayeredTiffLayer, SparseLayeredTiffLayer,

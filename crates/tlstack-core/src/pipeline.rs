@@ -19,7 +19,7 @@ use crate::gpu::{
 use crate::image_buf::{DecodedFrame, LinearImage, SkyMask};
 use crate::io::{
     decode_frame, save_image_with_watermark, FfmpegVideoWriter, InputColorSpace, OutputFormat,
-    OutputGamma, VideoCodec,
+    OutputGamma, VideoAspect, VideoCodec, VideoFitMode, VideoQuality, VideoResolution,
 };
 use crate::meteor::{
     build_clean_neighbor_bg, MeteorExportConfig, MeteorReport, MeteorTracker,
@@ -112,6 +112,14 @@ pub struct VideoExportConfig {
     pub output_path: PathBuf,
     pub fps: u32,
     pub codec: VideoCodec,
+    #[serde(default)]
+    pub resolution: VideoResolution,
+    #[serde(default)]
+    pub aspect: VideoAspect,
+    #[serde(default)]
+    pub fit_mode: VideoFitMode,
+    #[serde(default)]
+    pub quality: VideoQuality,
 }
 
 /// Complete configuration for a Timelapse Stacker job.
@@ -679,12 +687,16 @@ pub fn process_sequence_with_masters(
                         let (vid_w, vid_h) = cfg
                             .orientation
                             .output_dimensions(image.width, image.height);
-                        video_writer = Some(FfmpegVideoWriter::spawn(
+                        video_writer = Some(FfmpegVideoWriter::spawn_with_options(
                             &vcfg.output_path,
                             vid_w,
                             vid_h,
                             vcfg.fps,
                             vcfg.codec,
+                            vcfg.resolution,
+                            vcfg.aspect,
+                            vcfg.fit_mode,
+                            vcfg.quality,
                             cfg.output_gamma,
                             cfg.exposure_stops,
                         )?);

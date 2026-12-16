@@ -908,12 +908,263 @@ pub fn save_image_with_watermark(
 /// Optional direct FFmpeg pipe video codec selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoCodec {
-    /// H.264 10-bit/8-bit MP4 (CRF 16, widely playable)
+    /// H.264 MP4 (widely playable)
     H264Mp4,
     /// H.265 / HEVC 10-bit MP4 (high quality, compact)
     Hevc10Mp4,
-    /// Apple ProRes 422 HQ `.mov` (10-bit editing master for DaVinci / Premiere)
+    /// Apple ProRes 422 `.mov` (10-bit editing master for DaVinci / Premiere)
     ProRes422Hq,
+}
+
+impl VideoCodec {
+    /// Recommended container extension for this codec (`mp4` or `mov`).
+    pub fn extension(self) -> &'static str {
+        match self {
+            VideoCodec::H264Mp4 | VideoCodec::Hevc10Mp4 => "mp4",
+            VideoCodec::ProRes422Hq => "mov",
+        }
+    }
+}
+
+/// Target output resolution preset for FFmpeg video export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoResolution {
+    /// Keep native source frame dimensions (rounded to even pixels).
+    #[default]
+    Original,
+    /// 4K UHD (3840px long edge, or 3840x2160 / 2160x3840 with aspect preset).
+    Uhd4k,
+    /// 1440p QHD (2560px long edge, or 2560x1440 / 1440x2560 with aspect preset).
+    Qhd1440p,
+    /// 1080p Full HD (1920px long edge, or 1920x1080 / 1080x1920 with aspect preset).
+    Fhd1080p,
+    /// Explicit pixel dimensions (clamped to `64..=16384`, rounded to even pixels).
+    Custom { width: u32, height: u32 },
+}
+
+impl VideoResolution {
+    /// Parse a CLI-friendly resolution string (`original`, `4k`, `1440p`, `1080p`, or `WxH`).
+    pub fn parse_str(s: &str) -> Option<Self> {
+        let lower = s.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "original" | "native" | "source" => Some(Self::Original),
+            "4k" | "uhd" | "2160p" => Some(Self::Uhd4k),
+            "1440p" | "2k" | "qhd" => Some(Self::Qhd1440p),
+            "1080p" | "fhd" | "hd" => Some(Self::Fhd1080p),
+            _ => {
+                let (w_str, h_str) = lower.split_once('x')?;
+                let w: u32 = w_str.trim().parse().ok()?;
+                let h: u32 = h_str.trim().parse().ok()?;
+                if w >= 64 && h >= 64 && w <= 16384 && h <= 16384 {
+                    Some(Self::Custom { width: w, height: h })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Target output aspect ratio for FFmpeg video export.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoAspect {
+    /// Preserve the source frame's aspect ratio.
+    #[default]
+    Original,
+    /// Standard 16:9 widescreen (YouTube, TV, cinema monitors).
+    Widescreen16x9,
+    /// Vertical 9:16 (Reels, Shorts, TikTok).
+    Vertical9x16,
+    /// Portrait 4:5 (Instagram feed).
+    Portrait4x5,
+}
+
+impl VideoAspect {
+    /// Parse a CLI-friendly aspect ratio string (`original`, `16:9`, `9:16`, `4:5`).
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "original" | "native" | "source" => Some(Self::Original),
+            "16:9" | "16x9" | "widescreen" => Some(Self::Widescreen16x9),
+            "9:16" | "9x16" | "vertical" => Some(Self::Vertical9x16),
+            "4:5" | "4x5" | "portrait" => Some(Self::Portrait4x5),
+            _ => None,
+        }
+    }
+}
+
+/// How frames are adapted when the target video aspect ratio differs from the source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoFitMode {
+    /// Center-crop to fill the frame with no black bars (recommended for timelapses).
+    #[default]
+    Crop,
+    /// Fit the entire frame inside the target dimensions with black letterbox/pillarbox bars.
+    Fit,
+}
+
+/// Quality tier controlling FFmpeg CRF / ProRes profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VideoQuality {
+    /// Smaller files, fast sharing (H.264 CRF 20, HEVC CRF 21, ProRes 422 LT).
+    Balanced,
+    /// Default high quality (H.264 CRF 16, HEVC CRF 17, ProRes 422 HQ).
+    #[default]
+    High,
+    /// Near-lossless archival master (H.264 CRF 12, HEVC CRF 13, ProRes 422 HQ).
+    Archival,
+}
+
+impl VideoQuality {
+    pub fn h264_crf(self) -> &'static str {
+        match self {
+            VideoQuality::Balanced => "20",
+            VideoQuality::High => "16",
+            VideoQuality::Archival => "12",
+        }
+    }
+
+    pub fn hevc_crf(self) -> &'static str {
+        match self {
+            VideoQuality::Balanced => "21",
+            VideoQuality::High => "17",
+            VideoQuality::Archival => "13",
+        }
+    }
+
+    pub fn prores_profile(self) -> &'static str {
+        match self {
+            VideoQuality::Balanced => "1", // ProRes 422 LT
+            VideoQuality::High | VideoQuality::Archival => "3", // ProRes 422 HQ
+        }
+    }
+
+    pub fn summary_for(self, codec: VideoCodec) -> &'static str {
+        match codec {
+            VideoCodec::H264Mp4 => match self {
+                VideoQuality::Balanced => "CRF 20",
+                VideoQuality::High => "CRF 16",
+                VideoQuality::Archival => "CRF 12",
+            },
+            VideoCodec::Hevc10Mp4 => match self {
+                VideoQuality::Balanced => "CRF 21",
+                VideoQuality::High => "CRF 17",
+                VideoQuality::Archival => "CRF 13",
+            },
+            VideoCodec::ProRes422Hq => match self {
+                VideoQuality::Balanced => "422 LT",
+                VideoQuality::High | VideoQuality::Archival => "422 HQ",
+            },
+        }
+    }
+}
+
+#[inline]
+fn round_even(v: u32) -> u32 {
+    v.max(2) & !1
+}
+
+/// Compute the final even-pixel output dimensions `(width, height)` for a video export.
+pub fn resolve_video_dimensions(
+    src_w: u32,
+    src_h: u32,
+    resolution: VideoResolution,
+    aspect: VideoAspect,
+) -> (u32, u32) {
+    let sw = src_w.max(2);
+    let sh = src_h.max(2);
+    match resolution {
+        VideoResolution::Custom { width, height } => (
+            round_even(width.clamp(64, 16384)),
+            round_even(height.clamp(64, 16384)),
+        ),
+        VideoResolution::Original => match aspect {
+            VideoAspect::Original => (round_even(sw), round_even(sh)),
+            VideoAspect::Widescreen16x9 => largest_box_with_aspect(sw, sh, 16, 9),
+            VideoAspect::Vertical9x16 => largest_box_with_aspect(sw, sh, 9, 16),
+            VideoAspect::Portrait4x5 => largest_box_with_aspect(sw, sh, 4, 5),
+        },
+        VideoResolution::Uhd4k => preset_dims_for_aspect(sw, sh, 3840, 2160, 2700, aspect),
+        VideoResolution::Qhd1440p => preset_dims_for_aspect(sw, sh, 2560, 1440, 1800, aspect),
+        VideoResolution::Fhd1080p => preset_dims_for_aspect(sw, sh, 1920, 1080, 1350, aspect),
+    }
+}
+
+fn largest_box_with_aspect(src_w: u32, src_h: u32, ar_w: u32, ar_h: u32) -> (u32, u32) {
+    let (sw, sh) = (src_w as f64, src_h as f64);
+    let target = (ar_w as f64) / (ar_h as f64);
+    let (w, h) = if sw / sh > target {
+        ((sh * target).round() as u32, src_h)
+    } else {
+        (src_w, (sw / target).round() as u32)
+    };
+    (round_even(w), round_even(h))
+}
+
+fn preset_dims_for_aspect(
+    src_w: u32,
+    src_h: u32,
+    long_16_9: u32,
+    short_16_9: u32,
+    height_4_5: u32,
+    aspect: VideoAspect,
+) -> (u32, u32) {
+    match aspect {
+        VideoAspect::Original => {
+            if src_w >= src_h {
+                let h = ((long_16_9 as f64) * (src_h as f64) / (src_w as f64)).round() as u32;
+                (round_even(long_16_9), round_even(h))
+            } else {
+                let w = ((long_16_9 as f64) * (src_w as f64) / (src_h as f64)).round() as u32;
+                (round_even(w), round_even(long_16_9))
+            }
+        }
+        VideoAspect::Widescreen16x9 => (round_even(long_16_9), round_even(short_16_9)),
+        VideoAspect::Vertical9x16 => (round_even(short_16_9), round_even(long_16_9)),
+        VideoAspect::Portrait4x5 => (round_even(short_16_9), round_even(height_4_5)),
+    }
+}
+
+/// Build the FFmpeg `-vf` filter graph for scaling, aspect-ratio cropping/padding, and BT.709 tagging.
+pub fn build_video_filter_graph(
+    src_w: u32,
+    src_h: u32,
+    resolution: VideoResolution,
+    aspect: VideoAspect,
+    fit_mode: VideoFitMode,
+    gamma: OutputGamma,
+) -> String {
+    let color_trc = match gamma {
+        OutputGamma::Srgb => "iec61966-2-1",
+        OutputGamma::Rec709 => "bt709",
+        OutputGamma::Linear => "linear",
+    };
+    let setparams = format!(
+        "setparams=colorspace=bt709:color_primaries=bt709:color_trc={color_trc}:range=tv"
+    );
+    let (dst_w, dst_h) = resolve_video_dimensions(src_w, src_h, resolution, aspect);
+
+    if resolution == VideoResolution::Original && aspect == VideoAspect::Original {
+        return format!(
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,{setparams}"
+        );
+    }
+
+    let same_aspect = aspect == VideoAspect::Original
+        && !matches!(resolution, VideoResolution::Custom { .. });
+    if same_aspect {
+        return format!(
+            "scale={dst_w}:{dst_h}:flags=lanczos:out_color_matrix=bt709:out_range=tv,{setparams}"
+        );
+    }
+
+    match fit_mode {
+        VideoFitMode::Crop => format!(
+            "scale={dst_w}:{dst_h}:flags=lanczos:force_original_aspect_ratio=increase:out_color_matrix=bt709:out_range=tv,crop={dst_w}:{dst_h},{setparams}"
+        ),
+        VideoFitMode::Fit => format!(
+            "scale={dst_w}:{dst_h}:flags=lanczos:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,pad={dst_w}:{dst_h}:(ow-iw)/2:(oh-ih)/2:black,{setparams}"
+        ),
+    }
 }
 
 /// Streams stacked frames directly into `ffmpeg` stdin without writing temporary files.
@@ -935,6 +1186,35 @@ impl FfmpegVideoWriter {
         height: u32,
         fps: u32,
         codec: VideoCodec,
+        gamma: OutputGamma,
+        exposure_stops: f32,
+    ) -> Result<Self> {
+        Self::spawn_with_options(
+            output_path,
+            width,
+            height,
+            fps,
+            codec,
+            VideoResolution::Original,
+            VideoAspect::Original,
+            VideoFitMode::Crop,
+            VideoQuality::High,
+            gamma,
+            exposure_stops,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_options(
+        output_path: &Path,
+        width: u32,
+        height: u32,
+        fps: u32,
+        codec: VideoCodec,
+        resolution: VideoResolution,
+        aspect: VideoAspect,
+        fit_mode: VideoFitMode,
+        quality: VideoQuality,
         gamma: OutputGamma,
         exposure_stops: f32,
     ) -> Result<Self> {
@@ -962,15 +1242,12 @@ impl FfmpegVideoWriter {
             "-",
         ]);
 
-        // Ensure even dimensions and BT.709 color conversion matrix + frame metadata for YUV codecs
         let color_trc = match gamma {
             OutputGamma::Srgb => "iec61966-2-1",
             OutputGamma::Rec709 => "bt709",
             OutputGamma::Linear => "linear",
         };
-        let vf = format!(
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2:out_color_matrix=bt709:out_range=tv,setparams=colorspace=bt709:color_primaries=bt709:color_trc={color_trc}:range=tv"
-        );
+        let vf = build_video_filter_graph(width, height, resolution, aspect, fit_mode, gamma);
         match codec {
             VideoCodec::H264Mp4 => {
                 cmd.args([
@@ -981,7 +1258,7 @@ impl FfmpegVideoWriter {
                     "-preset",
                     "medium",
                     "-crf",
-                    "16",
+                    quality.h264_crf(),
                     "-pix_fmt",
                     "yuv420p",
                     "-colorspace",
@@ -1005,7 +1282,7 @@ impl FfmpegVideoWriter {
                     "-preset",
                     "medium",
                     "-crf",
-                    "17",
+                    quality.hevc_crf(),
                     "-pix_fmt",
                     "yuv420p10le",
                     "-colorspace",
@@ -1027,7 +1304,7 @@ impl FfmpegVideoWriter {
                     "-c:v",
                     "prores_ks",
                     "-profile:v",
-                    "3",
+                    quality.prores_profile(),
                     "-pix_fmt",
                     "yuv422p10le",
                     "-colorspace",
@@ -1216,5 +1493,76 @@ mod tests {
         );
         assert_eq!(parse_cfa_pattern("RGGBRGGB"), None);
         assert_eq!(parse_cfa_pattern(""), None);
+    }
+
+    #[test]
+    fn test_resolve_video_dimensions_and_filter_graph() {
+        // 24 MP Nikon 3:2 (6016x4016)
+        assert_eq!(
+            resolve_video_dimensions(6016, 4016, VideoResolution::Original, VideoAspect::Original),
+            (6016, 4016)
+        );
+        // Odd source rounded to even
+        assert_eq!(
+            resolve_video_dimensions(6015, 4015, VideoResolution::Original, VideoAspect::Original),
+            (6014, 4014)
+        );
+        // 4K keeping 3:2 aspect (3840 * 4016 / 6016 = 2563.4 -> even 2562)
+        assert_eq!(
+            resolve_video_dimensions(6016, 4016, VideoResolution::Uhd4k, VideoAspect::Original),
+            (3840, 2562)
+        );
+        // 4K 16:9, 9:16, 4:5
+        assert_eq!(
+            resolve_video_dimensions(6016, 4016, VideoResolution::Uhd4k, VideoAspect::Widescreen16x9),
+            (3840, 2160)
+        );
+        assert_eq!(
+            resolve_video_dimensions(6016, 4016, VideoResolution::Fhd1080p, VideoAspect::Vertical9x16),
+            (1080, 1920)
+        );
+        assert_eq!(
+            resolve_video_dimensions(6016, 4016, VideoResolution::Fhd1080p, VideoAspect::Portrait4x5),
+            (1080, 1350)
+        );
+        // Original + 16:9 crops height inside 6016x4016
+        assert_eq!(
+            resolve_video_dimensions(6016, 4016, VideoResolution::Original, VideoAspect::Widescreen16x9),
+            (6016, 3384)
+        );
+        // Custom clamps & rounds to even
+        assert_eq!(
+            resolve_video_dimensions(6016, 4016, VideoResolution::Custom { width: 1281, height: 721 }, VideoAspect::Original),
+            (1280, 720)
+        );
+
+        // Filter graphs
+        let vf_orig = build_video_filter_graph(
+            6016, 4016, VideoResolution::Original, VideoAspect::Original, VideoFitMode::Crop, OutputGamma::Srgb,
+        );
+        assert!(vf_orig.contains("scale=trunc(iw/2)*2:trunc(ih/2)*2"));
+        assert!(!vf_orig.contains("crop="));
+
+        let vf_4k_crop = build_video_filter_graph(
+            6016, 4016, VideoResolution::Uhd4k, VideoAspect::Widescreen16x9, VideoFitMode::Crop, OutputGamma::Rec709,
+        );
+        assert!(vf_4k_crop.contains("scale=3840:2160:flags=lanczos:force_original_aspect_ratio=increase"));
+        assert!(vf_4k_crop.contains("crop=3840:2160"));
+        assert!(vf_4k_crop.contains("color_trc=bt709"));
+
+        let vf_9x16_fit = build_video_filter_graph(
+            6016, 4016, VideoResolution::Fhd1080p, VideoAspect::Vertical9x16, VideoFitMode::Fit, OutputGamma::Srgb,
+        );
+        assert!(vf_9x16_fit.contains("scale=1080:1920:flags=lanczos:force_original_aspect_ratio=decrease"));
+        assert!(vf_9x16_fit.contains("pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black"));
+
+        // CLI string parsers
+        assert_eq!(VideoResolution::parse_str("4k"), Some(VideoResolution::Uhd4k));
+        assert_eq!(VideoResolution::parse_str("1080p"), Some(VideoResolution::Fhd1080p));
+        assert_eq!(VideoResolution::parse_str("1920x1200"), Some(VideoResolution::Custom { width: 1920, height: 1200 }));
+        assert_eq!(VideoResolution::parse_str("bad"), None);
+        assert_eq!(VideoAspect::parse_str("16:9"), Some(VideoAspect::Widescreen16x9));
+        assert_eq!(VideoAspect::parse_str("9:16"), Some(VideoAspect::Vertical9x16));
+        assert_eq!(VideoAspect::parse_str("4:5"), Some(VideoAspect::Portrait4x5));
     }
 }

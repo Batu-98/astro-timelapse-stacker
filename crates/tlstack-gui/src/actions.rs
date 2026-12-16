@@ -69,6 +69,10 @@ impl TlStackApp {
         preset.video_codec = self.video_codec;
         preset.video_fps = self.video_fps;
         preset.video_filename = self.video_filename.clone();
+        preset.video_resolution = self.video_resolution;
+        preset.video_aspect = self.video_aspect;
+        preset.video_fit_mode = self.video_fit_mode;
+        preset.video_quality = self.video_quality;
         preset.enable_meteor_tiff = self.enable_meteor_tiff;
         preset.meteor_sensitivity = self.meteor_sensitivity;
         preset.meteor_align_to_ref = self.meteor_align_to_ref;
@@ -107,6 +111,14 @@ impl TlStackApp {
         self.video_codec = p.video_codec;
         self.video_fps = p.video_fps.clamp(1, 120);
         self.video_filename = p.video_filename.clone();
+        self.video_resolution = p.video_resolution;
+        self.video_aspect = p.video_aspect;
+        self.video_fit_mode = p.video_fit_mode;
+        self.video_quality = p.video_quality;
+        if let VideoResolution::Custom { width, height } = p.video_resolution {
+            self.video_custom_w = width.clamp(64, 16384);
+            self.video_custom_h = height.clamp(64, 16384);
+        }
         self.enable_meteor_tiff = p.enable_meteor_tiff;
         self.meteor_sensitivity = p.meteor_sensitivity;
         self.meteor_align_to_ref = p.meteor_align_to_ref;

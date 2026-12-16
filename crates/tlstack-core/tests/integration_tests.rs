@@ -883,6 +883,10 @@ fn test_ffmpeg_video_export_creates_dir_bt709_and_error_detail() {
         output_path: video_path.clone(),
         fps: 24,
         codec: VideoCodec::H264Mp4,
+        resolution: tlstack_core::VideoResolution::Fhd1080p,
+        aspect: tlstack_core::VideoAspect::Widescreen16x9,
+        fit_mode: tlstack_core::VideoFitMode::Crop,
+        quality: tlstack_core::VideoQuality::Balanced,
     });
 
     let report = process_sequence(&paths, &tmp.join("unused"), None, &[], &[], &cfg, None, |_| {})

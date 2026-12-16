@@ -5,7 +5,10 @@ use crate::keyframes::KeyframeConfig;
 use crate::flicker::FlickerConfig;
 use crate::compute::ComputeSettings;
 use crate::error::{Result, TlError};
-use crate::io::{InputColorSpace, OutputFormat, OutputGamma, VideoCodec};
+use crate::io::{
+    InputColorSpace, OutputFormat, OutputGamma, VideoAspect, VideoCodec, VideoFitMode,
+    VideoQuality, VideoResolution,
+};
 use crate::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
 use crate::pipeline::{EdgeHandling, PassthroughConfig, StackConfig, VideoExportConfig};
 use crate::stack::{GroundMode, StackMode, StackParams};
@@ -67,6 +70,9 @@ pub struct StackPreset {
     pub video_codec: VideoCodec,
     pub video_fps: u32,
     pub video_filename: String,
+    pub video_aspect: VideoAspect,
+    pub video_fit_mode: VideoFitMode,
+    pub video_quality: VideoQuality,
     pub enable_meteor_tiff: bool,
     pub meteor_sensitivity: MeteorSensitivity,
     pub meteor_align_to_ref: bool,
@@ -80,6 +86,9 @@ pub struct StackPreset {
     /// Spread metadata exposure steps into ramps (Holy Grail). Keyframes themselves belong
     /// to one sequence and live in its `.tlstack.xml` sidecar, not in a preset.
     pub exif_compensation: bool,
+    /// Video resolution preset (placed after scalar fields so `Custom { width, height }`
+    /// serializes cleanly as a TOML table).
+    pub video_resolution: VideoResolution,
 }
 
 impl Default for StackPreset {
@@ -101,7 +110,16 @@ impl StackPreset {
             Some(s) if s > 0.0 => (true, s),
             _ => (false, 5.0),
         };
-        let (enable_video, video_codec, video_fps, video_filename) = match &cfg.video_export {
+        let (
+            enable_video,
+            video_codec,
+            video_fps,
+            video_filename,
+            video_resolution,
+            video_aspect,
+            video_fit_mode,
+            video_quality,
+        ) = match &cfg.video_export {
             Some(v) => {
                 let fname = v
                     .output_path
@@ -110,13 +128,26 @@ impl StackPreset {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("timelapse_stacked.mp4")
                     .to_string();
-                (true, v.codec, v.fps.max(1), fname)
+                (
+                    true,
+                    v.codec,
+                    v.fps.max(1),
+                    fname,
+                    v.resolution,
+                    v.aspect,
+                    v.fit_mode,
+                    v.quality,
+                )
             }
             None => (
                 false,
                 VideoCodec::H264Mp4,
                 24,
                 "timelapse_stacked.mp4".to_string(),
+                VideoResolution::Original,
+                VideoAspect::Original,
+                VideoFitMode::Crop,
+                VideoQuality::High,
             ),
         };
         let (enable_meteor_tiff, meteor_sensitivity, meteor_align_to_ref, meteor_filename) =
@@ -170,6 +201,9 @@ impl StackPreset {
             video_codec,
             video_fps,
             video_filename,
+            video_aspect,
+            video_fit_mode,
+            video_quality,
             enable_meteor_tiff,
             meteor_sensitivity,
             meteor_align_to_ref,
@@ -181,6 +215,7 @@ impl StackPreset {
             astro: cfg.astro,
             develop: cfg.develop.clone(),
             exif_compensation: cfg.keyframes.exif_compensation,
+            video_resolution,
         }
     }
 
@@ -210,6 +245,10 @@ impl StackPreset {
                 output_path,
                 fps: self.video_fps.max(1),
                 codec: self.video_codec,
+                resolution: self.video_resolution,
+                aspect: self.video_aspect,
+                fit_mode: self.video_fit_mode,
+                quality: self.video_quality,
             })
         } else {
             None
@@ -446,5 +485,21 @@ mod tests {
             m.coord_mode,
             MeteorCoordMode::AlignedToReference { ref_frame_index: None }
         ));
+
+        // Verify custom video resolution, aspect, fit, and quality round-trip cleanly in TOML.
+        let custom_vid = StackPreset {
+            enable_video: true,
+            video_resolution: VideoResolution::Custom {
+                width: 1920,
+                height: 1200,
+            },
+            video_aspect: VideoAspect::Vertical9x16,
+            video_fit_mode: VideoFitMode::Fit,
+            video_quality: VideoQuality::Archival,
+            ..Default::default()
+        };
+        let toml_s = custom_vid.to_toml_string().expect("serialize custom video preset");
+        let parsed_custom = StackPreset::from_toml_str(&toml_s).expect("parse custom video preset");
+        assert_eq!(custom_vid, parsed_custom);
     }
 }

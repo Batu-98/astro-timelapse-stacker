@@ -9,7 +9,8 @@ use tlstack_core::{
     resolve_optics, save_image, ComputeMode, DevelopConfig, EdgeHandling, FrameMeta, Sidecar,
     GroundMode, InputColorSpace, OpticsOverride, PassthroughMode, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity,
     Orientation, OutputFormat, OutputGamma, PerformanceProfile, PresetStackMode, SkyMask,
-    StackPreset, VideoCodec, VideoExportConfig, WatermarkAnchor,
+    StackPreset, VideoAspect, VideoCodec, VideoExportConfig, VideoFitMode, VideoQuality,
+    VideoResolution, WatermarkAnchor,
 };
 
 /// Develop stage options of `stack`. Any `--dev-*` value switches the stage on.
@@ -233,6 +234,22 @@ enum Commands {
         #[arg(long, value_enum)]
         codec: Option<CodecArg>,
 
+        /// Target video resolution: original, 4k, 1440p, 1080p, or WxH (e.g. 3840x2160)
+        #[arg(long)]
+        video_resolution: Option<String>,
+
+        /// Target video aspect ratio: original, 16:9, 9:16, or 4:5
+        #[arg(long)]
+        video_aspect: Option<String>,
+
+        /// How frames fit when video aspect differs from source: crop or fit (default: crop)
+        #[arg(long, value_enum)]
+        video_fit: Option<VideoFitArg>,
+
+        /// Video encoding quality tier: balanced, high, or archival (default: high)
+        #[arg(long, value_enum)]
+        video_quality: Option<VideoQualityArg>,
+
         /// Skip writing individual image sequence files (useful with --video or --meteor-tiff)
         #[arg(long)]
         no_sequence: bool,
@@ -436,6 +453,19 @@ enum CodecArg {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum VideoFitArg {
+    Crop,
+    Fit,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum VideoQualityArg {
+    Balanced,
+    High,
+    Archival,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum MeteorSensitivityArg {
     Low,
     Medium,
@@ -602,6 +632,10 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             video,
             fps,
             codec,
+            video_resolution,
+            video_aspect,
+            video_fit,
+            video_quality,
             no_sequence,
             meteor_tiff,
             meteor_sensitivity,
@@ -740,6 +774,34 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                     CodecArg::Prores => VideoCodec::ProRes422Hq,
                 };
             }
+            if let Some(ref res_str) = video_resolution {
+                active_preset.video_resolution =
+                    VideoResolution::parse_str(res_str).ok_or_else(|| {
+                        tlstack_core::TlError::InvalidConfig(format!(
+                            "Invalid --video-resolution '{res_str}' (use original, 4k, 1440p, 1080p, or WxH)"
+                        ))
+                    })?;
+            }
+            if let Some(ref asp_str) = video_aspect {
+                active_preset.video_aspect = VideoAspect::parse_str(asp_str).ok_or_else(|| {
+                    tlstack_core::TlError::InvalidConfig(format!(
+                        "Invalid --video-aspect '{asp_str}' (use original, 16:9, 9:16, or 4:5)"
+                    ))
+                })?;
+            }
+            if let Some(vf) = video_fit {
+                active_preset.video_fit_mode = match vf {
+                    VideoFitArg::Crop => VideoFitMode::Crop,
+                    VideoFitArg::Fit => VideoFitMode::Fit,
+                };
+            }
+            if let Some(vq) = video_quality {
+                active_preset.video_quality = match vq {
+                    VideoQualityArg::Balanced => VideoQuality::Balanced,
+                    VideoQualityArg::High => VideoQuality::High,
+                    VideoQualityArg::Archival => VideoQuality::Archival,
+                };
+            }
             if let Some(ref vpath) = video {
                 active_preset.enable_video = true;
                 if let Some(fname) = vpath.file_name().and_then(|s| s.to_str()) {
@@ -866,6 +928,10 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                     output_path: vpath,
                     fps: active_preset.video_fps.max(1),
                     codec: active_preset.video_codec,
+                    resolution: active_preset.video_resolution,
+                    aspect: active_preset.video_aspect,
+                    fit_mode: active_preset.video_fit_mode,
+                    quality: active_preset.video_quality,
                 });
             }
             if let Some(mpath) = meteor_tiff {

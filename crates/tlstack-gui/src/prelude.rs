@@ -13,9 +13,9 @@ pub(crate) use tlstack_core::{
     apply_astro, build_master_dark_from_paths, build_master_flat_from_paths, composite_watermark_u8_rgb,
     decode_frame, delete_watermark_preset, discover_frames_in_dir, downsample_proxy,
     hash_stage_key, list_watermark_presets, plan_windows, preview_single_window_with_masters,
-    process_memory_mb, process_sequence_with_masters, save_image, save_watermark_preset,
-    apply_develop, apply_develop_and_masks_with_compute, frame_key, gpu_device_info,
-    import_xmp_sequence, read_frame_meta, resolve_optics,
+    process_memory_mb, process_sequence_with_masters, resolve_video_dimensions, save_image,
+    save_watermark_preset, apply_develop, apply_develop_and_masks_with_compute, frame_key,
+    gpu_device_info, import_xmp_sequence, read_frame_meta, resolve_optics,
     watermark_presets_dir, AstroConfig, AstroState, CurvePoints, DetailBase, DetailNeeds,
     BrushMask, DevelopConfig, GpuDeviceInfo, Keyframe, LocalAdjust, MaskLayer, MaskPlanes,
     MaskShape, MaskStack, RadialMask, Sidecar, SIDECAR_FILE_NAME,
@@ -25,7 +25,8 @@ pub(crate) use tlstack_core::{
     InputColorSpace, LinearImage, LoadedPresetFile, LoadedWatermark, MasterDark, MasterFlat,
     MeteorCoordMode, MeteorSensitivity, Orientation, OutputFormat, OutputGamma, PerformanceProfile,
     PresetStackMode, PreviewResult, ProcessMemoryMb, ProgressUpdate, RunReport, SkyMask,
-    StackConfig, StackPreset, StageCache, StageId, Star, VideoCodec, WatermarkAnchor,
+    StackConfig, StackPreset, StageCache, StageId, Star, VideoAspect, VideoCodec, VideoFitMode,
+    VideoQuality, VideoResolution, WatermarkAnchor,
     WatermarkConfig, WatermarkPreset,
 };
 
