@@ -270,5 +270,7 @@ impl eframe::App for TlStackApp {
         self.show_bottom_bar(ctx);
         self.show_viewport_toolbar(ctx);
         self.show_canvas(ctx);
+        #[cfg(debug_assertions)]
+        crate::ui::gallery::show(ctx);
     }
 }
