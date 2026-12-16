@@ -12,6 +12,7 @@ pub mod image_buf;
 pub mod keyframes;
 pub mod io;
 pub mod layered_tiff;
+pub mod masks;
 pub mod meteor;
 pub mod pipeline;
 pub mod preset;
@@ -39,6 +40,9 @@ pub use develop::{
     apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,
 };
 pub use error::{Result, TlError};
+pub use masks::{
+    apply_masks, BrushMask, LocalAdjust, MaskLayer, MaskPlanes, MaskShape, MaskStack, RadialMask,
+};
 pub use keyframes::{
     count_exif_steps, exif_step_gains, frame_key, read_sequence_meta, sequence_exif_gains,
     Keyframe, KeyframeConfig, ResolvedKeyframes,
