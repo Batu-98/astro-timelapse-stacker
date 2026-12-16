@@ -811,6 +811,7 @@ pub fn save_image_with_watermark(
                         image.height,
                         wm,
                         wm_cfg,
+                        gamma,
                     );
                 }
                 encoder
@@ -844,7 +845,14 @@ pub fn save_image_with_watermark(
                         let lut = build_output_lut_u16(gamma, gain);
                         image.data.par_iter().map(|&v| lut[v as usize]).collect()
                     };
-                composite_watermark_u16_rgb(&mut encoded, image.width, image.height, wm, wm_cfg);
+                composite_watermark_u16_rgb(
+                    &mut encoded,
+                    image.width,
+                    image.height,
+                    wm,
+                    wm_cfg,
+                    gamma,
+                );
                 bytes
                     .par_chunks_exact_mut(2)
                     .zip(encoded.par_iter())
@@ -872,7 +880,14 @@ pub fn save_image_with_watermark(
             let lut = build_output_lut_u8(gamma, gain);
             let mut bytes: Vec<u8> = image.data.par_iter().map(|&v| lut[v as usize]).collect();
             if let Some((wm, wm_cfg)) = active_wm {
-                composite_watermark_u8_rgb(&mut bytes, image.width, image.height, wm, wm_cfg);
+                composite_watermark_u8_rgb(
+                    &mut bytes,
+                    image.width,
+                    image.height,
+                    wm,
+                    wm_cfg,
+                    gamma,
+                );
             }
             let img_buf: image::RgbImage =
                 image::ImageBuffer::from_raw(image.width, image.height, bytes).ok_or_else(|| {
@@ -908,6 +923,7 @@ pub struct FfmpegVideoWriter {
     stderr_handle: Option<JoinHandle<String>>,
     width: u32,
     height: u32,
+    gamma: OutputGamma,
     lut_u16: Box<[u16; 65536]>,
     frame_buf: Vec<u8>,
 }
@@ -1052,6 +1068,7 @@ impl FfmpegVideoWriter {
             stderr_handle,
             width,
             height,
+            gamma,
             lut_u16,
             frame_buf,
         })
@@ -1094,7 +1111,14 @@ impl FfmpegVideoWriter {
         let row_bytes = row_samples * 2;
         if let Some((wm, wm_cfg)) = watermark.filter(|(_, c)| c.is_active()) {
             let mut encoded: Vec<u16> = image.data.par_iter().map(|&v| lut[v as usize]).collect();
-            composite_watermark_u16_rgb(&mut encoded, self.width, self.height, wm, wm_cfg);
+            composite_watermark_u16_rgb(
+                &mut encoded,
+                self.width,
+                self.height,
+                wm,
+                wm_cfg,
+                self.gamma,
+            );
             self.frame_buf
                 .par_chunks_exact_mut(row_bytes)
                 .zip(encoded.par_chunks_exact(row_samples))

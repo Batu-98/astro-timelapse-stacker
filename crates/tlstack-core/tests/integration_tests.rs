@@ -1910,10 +1910,10 @@ fn test_meteor_stride_catchup_and_unaligned_frames_stay_bounded() {
 }
 
 #[test]
-fn test_faz1_orientation_watermark_non_destructive_and_proxy_cache() {
+fn test_faz1_orientation_watermark_non_destructive_and_meteor_only_guard() {
     use tlstack_core::{
-        decode_frame, downsample_proxy, hash_stage_key, ComputeSettings, Orientation,
-        PerformanceProfile, ScaledRadius, StageCache, StageId, WatermarkAnchor, WatermarkConfig,
+        decode_frame, ComputeSettings, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity,
+        Orientation, PerformanceProfile, WatermarkAnchor, WatermarkConfig,
     };
 
     let tmp = std::env::temp_dir().join("tlstack_test_faz1_e2e");
@@ -1928,7 +1928,6 @@ fn test_faz1_orientation_watermark_non_destructive_and_proxy_cache() {
     let mut orig_snapshots = Vec::new();
     for i in 0..3 {
         let mut img = LinearImage::new_zeroed(160, 100);
-        // Distinct non-zero pattern in top-left corner so rotation is unmistakable
         for y in 0..20 {
             for x in 0..30 {
                 let idx = ((y * img.width + x) * 3) as usize;
@@ -2000,30 +1999,192 @@ fn test_faz1_orientation_watermark_non_destructive_and_proxy_cache() {
         panic!("expected LinearRgb");
     };
     assert_eq!((out_img.width, out_img.height), (100, 160));
-    // Bottom-right corner (99, 159) was black background + 50% white watermark => ~32768
     let br_idx = ((159 * out_img.width + 99) * 3) as usize;
     assert!(
         out_img.data[br_idx] > 28000 && out_img.data[br_idx] < 38000,
         "expected ~50% watermark in bottom-right corner, got {}",
         out_img.data[br_idx]
     );
-    // Bottom-left corner (0, 159) has no watermark and no top-left patch => 0
     let bl_idx = (159 * out_img.width * 3) as usize;
     assert_eq!(out_img.data[bl_idx], 0);
 
-    // 4. Verify Proxy StageCache hits on orientation/watermark changes and ScaledRadius parity
-    let mut cache = StageCache::new(64);
-    let base_img = LinearImage::new_zeroed(2400, 1600);
-    let proxy = std::sync::Arc::new(downsample_proxy(&base_img, 1200));
-    assert_eq!((proxy.width, proxy.height), (1200, 800));
-    let k_base = hash_stage_key(&("seq", 0usize, 1200u32));
-    assert!(cache.insert(StageId::DecodedProxy, k_base, proxy));
-    // Changing orientation hits the upstream DecodedProxy cache without re-downsampling
-    assert!(cache.get(StageId::DecodedProxy, k_base).is_some());
-    assert_eq!(cache.stats().hits, 1);
+    // 4. Meteor-only mode must NOT fail when watermark points to a missing/broken file
+    let mut meteor_cfg = StackConfig::default();
+    meteor_cfg.window_size = 2;
+    meteor_cfg.write_sequence = false;
+    meteor_cfg.video_export = None;
+    meteor_cfg.input_color = InputColorSpace::Linear;
+    meteor_cfg.watermark.enabled = true;
+    meteor_cfg.watermark.image_path = Some(tmp.join("does_not_exist.png"));
+    meteor_cfg.meteor_export = Some(MeteorExportConfig {
+        output_path: out_dir.join("meteor_only_check.tif"),
+        sensitivity: MeteorSensitivity::Medium,
+        coord_mode: MeteorCoordMode::Original,
+    });
+    let meteor_rep = process_sequence(
+        &frame_paths,
+        &out_dir,
+        None,
+        &[],
+        &[],
+        &meteor_cfg,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(meteor_rep.output_frames, 0);
+    assert!(meteor_rep.meteor_report.is_some());
 
-    let r = ScaledRadius::from_px_at_ref(12.0, 1600.0);
-    assert!((r.px_for(6000, 4000) / r.px_for(1200, 800) - 5.0).abs() < 1e-5);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_scaled_radius_feather_band_ratio_proxy_vs_full_res() {
+    use tlstack_core::{prepare_mask, StackPreset};
+
+    // Sharp horizon step mask at y = 50%
+    let base_mask = SkyMask::from_horizon_line(1200, 800, 400.0, 400.0, 0.0);
+    let mut cfg = StackConfig::default();
+    cfg.stack.ground_mode = GroundMode::WindowStack;
+    cfg.mask_feather_px = 16.0;
+
+    let proxy_mask = prepare_mask(Some(&base_mask), 1200, 800, &cfg).unwrap();
+    let full_mask = prepare_mask(Some(&base_mask), 6000, 4000, &cfg).unwrap();
+
+    // Measure vertical transition band width (alpha in (0.05, 0.95)) at center column
+    let measure_band = |m: &SkyMask| -> usize {
+        let cx = (m.width / 2) as usize;
+        let mut count = 0usize;
+        for y in 0..m.height as usize {
+            let a = m.alpha[y * m.width as usize + cx];
+            if a > 0.05 && a < 0.95 {
+                count += 1;
+            }
+        }
+        count
+    };
+    let proxy_band = measure_band(&proxy_mask);
+    let full_band = measure_band(&full_mask);
+    assert!(proxy_band >= 6, "expected visible proxy feather band, got {proxy_band}");
+    let expected_full = proxy_band * 5;
+    assert!(
+        full_band.abs_diff(expected_full) <= 5,
+        "6000x4000 feather band ({full_band} px) should be ~5x 1200x800 band ({proxy_band} px -> {expected_full} px)"
+    );
+
+    // Legacy TOML preset round-trips mask_feather_px identically
+    let legacy = StackPreset::from_toml_str("name = \"Old\"\nmask_feather_px = 14.5\n").unwrap();
+    assert!((legacy.mask_feather_px - 14.5).abs() < 1e-5);
+    let reparsed = StackPreset::from_toml_str(&legacy.to_toml_string().unwrap()).unwrap();
+    assert!((reparsed.mask_feather_px - 14.5).abs() < 1e-5);
+}
+
+#[test]
+fn test_linear_tiff16_watermark_linearizes_mid_gray_and_proxy_matches_full_res() {
+    use tlstack_core::{
+        composite_watermark_u16_rgb, decode_frame, save_image_with_watermark, LoadedWatermark,
+        WatermarkAnchor, WatermarkConfig,
+    };
+
+    let tmp = std::env::temp_dir().join("tlstack_test_wm_linear_parity");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. Issue #5 acceptance: 100% opaque mid-gray (sRGB 128) watermark on Linear Tiff16
+    let gray_wm = LoadedWatermark::from_rgba8(16, 16, [128, 128, 128, 255].repeat(256));
+    let wm_cfg = WatermarkConfig {
+        enabled: true,
+        image_path: Some(tmp.join("gray.png")),
+        scale_pct: 50.0,
+        anchor: WatermarkAnchor::Center,
+        offset_x_pct: 0.0,
+        offset_y_pct: 0.0,
+        opacity: 1.0,
+    };
+    let black = LinearImage::new_zeroed(40, 40);
+    let lin_tif = tmp.join("linear_wm.tif");
+    save_image_with_watermark(
+        &black,
+        &lin_tif,
+        OutputFormat::Tiff16,
+        OutputGamma::Linear,
+        0.0,
+        Some((&gray_wm, &wm_cfg)),
+    )
+    .unwrap();
+    let DecodedFrame::LinearRgb(dec) = decode_frame(&lin_tif, InputColorSpace::Linear).unwrap()
+    else {
+        panic!("expected LinearRgb");
+    };
+    let center_idx = ((20 * dec.width + 20) * 3) as usize;
+    let expected = 0.2158 * 65535.0;
+    let tol = 0.01 * 65535.0;
+    assert!(
+        (dec.data[center_idx] as f32 - expected).abs() <= tol,
+        "Linear Tiff16 mid-gray watermark should be ~{expected:.0} (±{tol:.0}), got {}",
+        dec.data[center_idx]
+    );
+
+    // 2. Issue #7 acceptance: 1200x800 proxy vs 6000x4000 full-res watermark pixel parity
+    // Build a 400x200 logo with anti-aliased bright circle & transparent background
+    let mut logo_rgba = vec![0u8; 400 * 200 * 4];
+    for y in 0..200 {
+        for x in 0..400 {
+            let dx = x as f32 - 200.0;
+            let dy = y as f32 - 100.0;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let alpha = ((80.0 - dist) / 8.0).clamp(0.0, 1.0);
+            let idx = (y * 400 + x) * 4;
+            logo_rgba[idx] = 240;
+            logo_rgba[idx + 1] = 200;
+            logo_rgba[idx + 2] = 120;
+            logo_rgba[idx + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+    let logo = LoadedWatermark::from_rgba8(400, 200, logo_rgba);
+    let parity_cfg = WatermarkConfig {
+        enabled: true,
+        image_path: Some(tmp.join("logo.png")),
+        scale_pct: 15.0,
+        anchor: WatermarkAnchor::BottomRight,
+        offset_x_pct: 2.5,
+        offset_y_pct: 2.5,
+        opacity: 0.85,
+    };
+
+    let mut proxy_buf = vec![6000u16; 1200 * 800 * 3];
+    let mut full_buf = vec![6000u16; 6000 * 4000 * 3];
+    composite_watermark_u16_rgb(&mut proxy_buf, 1200, 800, &logo, &parity_cfg, OutputGamma::Srgb);
+    composite_watermark_u16_rgb(&mut full_buf, 6000, 4000, &logo, &parity_cfg, OutputGamma::Srgb);
+
+    // Downsample 6000x4000 -> 1200x800 (exact 5x5 block average) over the watermark ROI and compare
+    let mut sq_err = 0.0f64;
+    let mut samples = 0usize;
+    for py in 650..800 {
+        for px in 950..1200 {
+            let mut sum = [0.0f64; 3];
+            for sy in (py * 5)..(py * 5 + 5) {
+                let row = sy * 6000 * 3;
+                for sx in (px * 5)..(px * 5 + 5) {
+                    let i = row + sx * 3;
+                    sum[0] += full_buf[i] as f64;
+                    sum[1] += full_buf[i + 1] as f64;
+                    sum[2] += full_buf[i + 2] as f64;
+                }
+            }
+            let pi = (py * 1200 + px) * 3;
+            for c in 0..3 {
+                let diff = (proxy_buf[pi + c] as f64 - sum[c] / 25.0) / 65535.0;
+                sq_err += diff * diff;
+                samples += 1;
+            }
+        }
+    }
+    let rmse = (sq_err / samples as f64).sqrt();
+    assert!(
+        rmse < 0.005,
+        "1200px proxy and 6000px full-res watermark renders should closely match (RMSE={rmse:.5})"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

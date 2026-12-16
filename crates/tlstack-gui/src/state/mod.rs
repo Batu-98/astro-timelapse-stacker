@@ -26,6 +26,10 @@ pub(crate) struct PersistedGuiState {
     pub(crate) compute: ComputeSettings,
     /// Automatic debounced proxy preview updates when controls change.
     pub(crate) auto_preview: bool,
+    /// Session-local non-destructive orientation preserved across restarts, preset changes, and Reset.
+    pub(crate) orientation: Orientation,
+    /// Session-local watermark settings preserved across restarts, preset changes, and Reset.
+    pub(crate) watermark: WatermarkConfig,
 }
 
 impl Default for PersistedGuiState {
@@ -48,6 +52,8 @@ impl Default for PersistedGuiState {
             baseline_preset: None,
             compute: ComputeSettings::default(),
             auto_preview: true,
+            orientation: Orientation::IDENTITY,
+            watermark: WatermarkConfig::default(),
         }
     }
 }

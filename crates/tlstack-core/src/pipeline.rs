@@ -1,4 +1,5 @@
 use crate::align::{align_stars, AlignConfig, StarTransform};
+use crate::cache::ScaledRadius;
 use crate::calibration::{
     build_master_dark_from_paths, build_master_flat_from_paths, calibrate_bayer, calibrate_rgb,
     MasterDark, MasterFlat,
@@ -414,8 +415,9 @@ pub fn process_sequence_with_masters(
         std::fs::create_dir_all(output_dir)?;
     }
 
-    // Load optional watermark once for the entire sequence
-    let loaded_watermark: Option<LoadedWatermark> = if cfg.watermark.is_active() {
+    // Load optional watermark once for the entire sequence (skipped in meteor-only mode)
+    let loaded_watermark: Option<LoadedWatermark> = if !is_meteor_only && cfg.watermark.is_active()
+    {
         let wm_path = cfg.watermark.image_path.as_ref().expect("checked by is_active");
         Some(LoadedWatermark::load_from_path(wm_path)?)
     } else {
@@ -1151,7 +1153,10 @@ fn preview_single_window_in_current_pool(
     })
 }
 
-fn prepare_mask(
+/// Resize and proportionally feather a `SkyMask` for target image dimensions `(width, height)`.
+/// `cfg.mask_feather_px` is interpreted at `ScaledRadius::DEFAULT_REF_DIM` (1600 px short edge)
+/// so Proxy previews and Full-Resolution exports produce identical visual feather widths.
+pub fn prepare_mask(
     sky_mask: Option<&SkyMask>,
     width: u32,
     height: u32,
@@ -1162,8 +1167,11 @@ fn prepare_mask(
     }
     sky_mask.map(|m| {
         let resized = m.resized(width, height);
-        if cfg.mask_feather_px > 0.5 {
-            resized.feathered(cfg.mask_feather_px)
+        let feather_px =
+            ScaledRadius::from_px_at_ref(cfg.mask_feather_px, ScaledRadius::DEFAULT_REF_DIM)
+                .px_for(width, height);
+        if feather_px > 0.5 {
+            resized.feathered(feather_px)
         } else {
             resized
         }

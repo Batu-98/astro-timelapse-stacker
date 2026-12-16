@@ -76,8 +76,8 @@ impl TlStackApp {
                     if icon_button(
                         ui,
                         ph::ARROWS_CLOCKWISE,
-                        "Refresh preview now (rebuilds proxy with all active settings)",
-                        has_pending,
+                        "Refresh preview at full resolution (applies all active settings without caching full-res)",
+                        has_pending || self.preview_full_res,
                     )
                     .clicked()
                     {

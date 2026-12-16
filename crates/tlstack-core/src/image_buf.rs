@@ -348,8 +348,7 @@ impl SkyMask {
 
     /// Return a feathered (Gaussian-like 3-pass separable box blur) copy of the mask.
     pub fn feathered(&self, radius_px: f32) -> Self {
-        let r = radius_px.round() as i32;
-        if r <= 0 {
+        if radius_px <= 0.5 {
             return self.clone();
         }
         let w = self.width as usize;
@@ -357,9 +356,22 @@ impl SkyMask {
         let mut src = self.alpha.clone();
         let mut tmp = vec![0.0f32; w * h];
 
-        // 3 passes of box blur approximate a Gaussian closely with O(1) per pixel.
-        let box_r = ((r as f32) / 1.732).round().max(1.0) as isize;
-        for _ in 0..3 {
+        // 3-pass box blur with Kovesi's mixed-width schedule so effective Gaussian sigma
+        // scales linearly with `radius_px` across both Proxy and Full-Res images.
+        let sigma = (radius_px / 1.732_050_8).max(0.5);
+        let w_ideal = (4.0 * sigma * sigma + 1.0).sqrt();
+        let mut wl = w_ideal.floor() as isize;
+        if wl % 2 == 0 {
+            wl -= 1;
+        }
+        wl = wl.max(1);
+        let m_num = 3.0 * ((wl * wl + 4 * wl + 3) as f32) - 12.0 * sigma * sigma;
+        let m = (m_num / (4 * wl + 4) as f32).round().clamp(0.0, 3.0) as usize;
+        let r_lo = (wl - 1) / 2;
+        let r_hi = r_lo + 1;
+
+        for pass in 0..3 {
+            let box_r = if pass < m { r_lo } else { r_hi }.max(1);
             // Horizontal pass
             for y in 0..h {
                 let row = y * w;

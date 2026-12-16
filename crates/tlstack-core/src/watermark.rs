@@ -1,9 +1,14 @@
 //! Watermark overlay composited in output gamma/sRGB space (straight-alpha),
-//! plus user-config-directory preset management (`%APPDATA%\AstroTimelapseStacker\watermarks\`).
+//! with premultiplied-alpha area-averaged downscaling (cached per target size)
+//! and user-config-directory preset management (`%APPDATA%\AstroTimelapseStacker\watermarks\`).
 
 use crate::error::{Result, TlError};
+use crate::image_buf::srgb_to_linear;
+use crate::io::OutputGamma;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// 9-point placement anchor for a watermark overlay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -102,16 +107,44 @@ impl WatermarkConfig {
     }
 }
 
-/// Decoded 8-bit straight-alpha RGBA watermark image (in sRGB/output gamma space).
-#[derive(Clone, Debug)]
+/// Cached pre-filtered watermark at a specific `(target_w, target_h)`, stored as
+/// straight-alpha sRGB floats `[r, g, b, a]` in `[0.0, 1.0]` computed via premultiplied-alpha
+/// area-averaged downscaling / bilinear upscaling.
+type ResizedCache = Mutex<HashMap<(u32, u32), Arc<Vec<[f32; 4]>>>>;
+
+/// Decoded 8-bit straight-alpha RGBA watermark image (in sRGB space) with a per-target-size
+/// pre-filtered cache so repeated frames and Proxy/Export renders are fast and alias-free.
+#[derive(Debug)]
 pub struct LoadedWatermark {
     pub width: u32,
     pub height: u32,
     /// Packed `[R, G, B, A]` straight-alpha sRGB bytes.
     pub rgba: Vec<u8>,
+    resized_cache: ResizedCache,
+}
+
+impl Clone for LoadedWatermark {
+    fn clone(&self) -> Self {
+        Self {
+            width: self.width,
+            height: self.height,
+            rgba: self.rgba.clone(),
+            resized_cache: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 impl LoadedWatermark {
+    /// Construct from raw RGBA8 bytes (primarily for tests or in-memory watermarks).
+    pub fn from_rgba8(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+            resized_cache: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Load a `.png`, `.jpg`, `.jpeg`, or `.webp` watermark image from disk.
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let dyn_img = image::open(path).map_err(|e| TlError::ImageDecode {
@@ -126,36 +159,143 @@ impl LoadedWatermark {
                 message: "Watermark image has zero dimensions".into(),
             });
         }
-        Ok(Self {
-            width,
-            height,
-            rgba: rgba_img.into_raw(),
-        })
+        Ok(Self::from_rgba8(width, height, rgba_img.into_raw()))
     }
 
-    /// Bilinear sample of straight-alpha RGBA at normalized watermark coordinates `u, v in [0, 1]`.
-    #[inline]
-    fn sample_bilinear(&self, u: f32, v: f32) -> [f32; 4] {
-        let fx = (u * (self.width as f32 - 1.0)).clamp(0.0, (self.width - 1) as f32);
-        let fy = (v * (self.height as f32 - 1.0)).clamp(0.0, (self.height - 1) as f32);
-        let x0 = fx.floor() as u32;
-        let y0 = fy.floor() as u32;
-        let x1 = (x0 + 1).min(self.width - 1);
-        let y1 = (y0 + 1).min(self.height - 1);
-        let wx = fx - x0 as f32;
-        let wy = fy - y0 as f32;
+    /// Return a cached straight-alpha sRGB `[r, g, b, a]` buffer pre-filtered to `(tw, th)`
+    /// using premultiplied-alpha area averaging when downscaling and premultiplied bilinear
+    /// interpolation when upscaling.
+    fn get_or_build_resized(&self, tw: u32, th: u32) -> Arc<Vec<[f32; 4]>> {
+        if let Ok(guard) = self.resized_cache.lock() {
+            if let Some(hit) = guard.get(&(tw, th)) {
+                return Arc::clone(hit);
+            }
+        }
+        let built = Arc::new(self.build_resized(tw, th));
+        if let Ok(mut guard) = self.resized_cache.lock() {
+            if guard.len() >= 8 {
+                guard.clear();
+            }
+            guard.insert((tw, th), Arc::clone(&built));
+        }
+        built
+    }
 
-        let w = self.width as usize;
-        let p00 = (y0 as usize * w + x0 as usize) * 4;
-        let p10 = (y0 as usize * w + x1 as usize) * 4;
-        let p01 = (y1 as usize * w + x0 as usize) * 4;
-        let p11 = (y1 as usize * w + x1 as usize) * 4;
+    fn build_resized(&self, tw: u32, th: u32) -> Vec<[f32; 4]> {
+        let tw_u = tw.max(1) as usize;
+        let th_u = th.max(1) as usize;
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        let mut out = vec![[0.0f32; 4]; tw_u * th_u];
 
-        let mut out = [0.0f32; 4];
-        for c in 0..4 {
-            let top = self.rgba[p00 + c] as f32 * (1.0 - wx) + self.rgba[p10 + c] as f32 * wx;
-            let bot = self.rgba[p01 + c] as f32 * (1.0 - wx) + self.rgba[p11 + c] as f32 * wx;
-            out[c] = (top * (1.0 - wy) + bot * wy) * (1.0 / 255.0);
+        let downscale = tw < self.width || th < self.height;
+        if downscale {
+            // Exact box/area-averaged downsampling in premultiplied-alpha space so edges stay
+            // clean (no dark fringes) and match consistently between Proxy and Full-Res Export.
+            let sx_ratio = self.width as f64 / tw_u as f64;
+            let sy_ratio = self.height as f64 / th_u as f64;
+            for dy in 0..th_u {
+                let y0_f = dy as f64 * sy_ratio;
+                let y1_f = ((dy + 1) as f64 * sy_ratio).min(sh as f64);
+                let y0 = (y0_f.floor() as usize).min(sh - 1);
+                let y1 = (y1_f.ceil() as usize).clamp(y0 + 1, sh);
+                for dx in 0..tw_u {
+                    let x0_f = dx as f64 * sx_ratio;
+                    let x1_f = ((dx + 1) as f64 * sx_ratio).min(sw as f64);
+                    let x0 = (x0_f.floor() as usize).min(sw - 1);
+                    let x1 = (x1_f.ceil() as usize).clamp(x0 + 1, sw);
+
+                    let mut pr = 0.0f64;
+                    let mut pg = 0.0f64;
+                    let mut pb = 0.0f64;
+                    let mut pa = 0.0f64;
+                    let mut w_sum = 0.0f64;
+                    for sy in y0..y1 {
+                        let wy = ((sy as f64 + 1.0).min(y1_f) - (sy as f64).max(y0_f)).max(0.0);
+                        if wy <= 0.0 {
+                            continue;
+                        }
+                        let row_base = sy * sw * 4;
+                        for sx in x0..x1 {
+                            let wx =
+                                ((sx as f64 + 1.0).min(x1_f) - (sx as f64).max(x0_f)).max(0.0);
+                            let w = wx * wy;
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let p = row_base + sx * 4;
+                            let a = self.rgba[p + 3] as f64 * (1.0 / 255.0);
+                            let r = self.rgba[p] as f64 * (1.0 / 255.0);
+                            let g = self.rgba[p + 1] as f64 * (1.0 / 255.0);
+                            let b = self.rgba[p + 2] as f64 * (1.0 / 255.0);
+                            pr += r * a * w;
+                            pg += g * a * w;
+                            pb += b * a * w;
+                            pa += a * w;
+                            w_sum += w;
+                        }
+                    }
+                    if w_sum > 0.0 {
+                        let a = (pa / w_sum) as f32;
+                        if a > 1e-6 {
+                            let inv_pa = 1.0 / pa;
+                            out[dy * tw_u + dx] = [
+                                (pr * inv_pa).clamp(0.0, 1.0) as f32,
+                                (pg * inv_pa).clamp(0.0, 1.0) as f32,
+                                (pb * inv_pa).clamp(0.0, 1.0) as f32,
+                                a.clamp(0.0, 1.0),
+                            ];
+                        }
+                    }
+                }
+            }
+        } else {
+            // Premultiplied-alpha bilinear interpolation when upscaling or at 1:1.
+            let inv_tw = 1.0 / tw_u as f32;
+            let inv_th = 1.0 / th_u as f32;
+            for dy in 0..th_u {
+                let v = (dy as f32 + 0.5) * inv_th;
+                let fy = (v * self.height as f32 - 0.5).clamp(0.0, (self.height - 1) as f32);
+                let y0 = fy.floor() as usize;
+                let y1 = (y0 + 1).min(sh - 1);
+                let wy = fy - y0 as f32;
+                for dx in 0..tw_u {
+                    let u = (dx as f32 + 0.5) * inv_tw;
+                    let fx = (u * self.width as f32 - 0.5).clamp(0.0, (self.width - 1) as f32);
+                    let x0 = fx.floor() as usize;
+                    let x1 = (x0 + 1).min(sw - 1);
+                    let wx = fx - x0 as f32;
+
+                    let sample_pm = |sx: usize, sy: usize| -> [f32; 4] {
+                        let p = (sy * sw + sx) * 4;
+                        let a = self.rgba[p + 3] as f32 * (1.0 / 255.0);
+                        let r = self.rgba[p] as f32 * (1.0 / 255.0);
+                        let g = self.rgba[p + 1] as f32 * (1.0 / 255.0);
+                        let b = self.rgba[p + 2] as f32 * (1.0 / 255.0);
+                        [r * a, g * a, b * a, a]
+                    };
+                    let p00 = sample_pm(x0, y0);
+                    let p10 = sample_pm(x1, y0);
+                    let p01 = sample_pm(x0, y1);
+                    let p11 = sample_pm(x1, y1);
+
+                    let mut pm = [0.0f32; 4];
+                    for c in 0..4 {
+                        let top = p00[c] * (1.0 - wx) + p10[c] * wx;
+                        let bot = p01[c] * (1.0 - wx) + p11[c] * wx;
+                        pm[c] = top * (1.0 - wy) + bot * wy;
+                    }
+                    let a = pm[3].clamp(0.0, 1.0);
+                    if a > 1e-6 {
+                        out[dy * tw_u + dx] = [
+                            (pm[0] / a).clamp(0.0, 1.0),
+                            (pm[1] / a).clamp(0.0, 1.0),
+                            (pm[2] / a).clamp(0.0, 1.0),
+                            a,
+                        ];
+                    }
+                }
+            }
         }
         out
     }
@@ -211,13 +351,25 @@ pub fn compute_placement(
     Some((x, y, target_w, target_h))
 }
 
-/// Composite a watermark onto a **gamma/sRGB-encoded** 16-bit RGB buffer using straight-alpha blending.
+/// Convert a watermark sRGB channel value to the target output transfer curve.
+/// For `OutputGamma::Rec709`, using sRGB values directly is accepted as visually equivalent
+/// for logo overlays; for `OutputGamma::Linear`, RGB is linearized while alpha stays untouched.
+#[inline]
+fn wm_channel_for_gamma(srgb_val: f32, gamma: OutputGamma) -> f32 {
+    match gamma {
+        OutputGamma::Linear => srgb_to_linear(srgb_val),
+        OutputGamma::Srgb | OutputGamma::Rec709 => srgb_val,
+    }
+}
+
+/// Composite a watermark onto a 16-bit RGB buffer encoded with `gamma` using straight-alpha blending.
 pub fn composite_watermark_u16_rgb(
-    rgb_gamma: &mut [u16],
+    rgb_out: &mut [u16],
     canvas_w: u32,
     canvas_h: u32,
     wm: &LoadedWatermark,
     cfg: &WatermarkConfig,
+    gamma: OutputGamma,
 ) {
     let Some((x0, y0, tw, th)) = compute_placement(canvas_w, canvas_h, wm.width, wm.height, cfg)
     else {
@@ -234,16 +386,17 @@ pub fn composite_watermark_u16_rgb(
         return;
     }
 
-    let inv_tw = 1.0 / (tw.max(1) as f32);
-    let inv_th = 1.0 / (th.max(1) as f32);
+    let resized = wm.get_or_build_resized(tw, th);
+    let tw_u = tw as usize;
     let stride = canvas_w as usize * 3;
 
     for cy in y_start..y_end {
-        let v = ((cy - y0) as f32 + 0.5) * inv_th;
+        let wy = (cy - y0) as usize;
+        let wm_row = wy * tw_u;
         let row_base = cy as usize * stride;
         for cx in x_start..x_end {
-            let u = ((cx - x0) as f32 + 0.5) * inv_tw;
-            let s = wm.sample_bilinear(u, v);
+            let wx = (cx - x0) as usize;
+            let s = resized[wm_row + wx];
             let a = (s[3] * opacity).clamp(0.0, 1.0);
             if a <= 1e-5 {
                 continue;
@@ -251,22 +404,24 @@ pub fn composite_watermark_u16_rgb(
             let inv_a = 1.0 - a;
             let idx = row_base + cx as usize * 3;
             for c in 0..3 {
-                let bg = rgb_gamma[idx + c] as f32 * (1.0 / 65535.0);
-                let blended = (bg * inv_a + s[c] * a).clamp(0.0, 1.0);
-                rgb_gamma[idx + c] = (blended * 65535.0 + 0.5) as u16;
+                let bg = rgb_out[idx + c] as f32 * (1.0 / 65535.0);
+                let fg = wm_channel_for_gamma(s[c], gamma);
+                let blended = (bg * inv_a + fg * a).clamp(0.0, 1.0);
+                rgb_out[idx + c] = (blended * 65535.0 + 0.5) as u16;
             }
         }
     }
 }
 
-/// Composite a watermark onto a **gamma/sRGB-encoded** 8-bit RGB buffer (JPEG8 / GUI preview)
+/// Composite a watermark onto an 8-bit RGB buffer encoded with `gamma` (JPEG8 / GUI sRGB preview)
 /// using straight-alpha blending.
 pub fn composite_watermark_u8_rgb(
-    rgb_gamma: &mut [u8],
+    rgb_out: &mut [u8],
     canvas_w: u32,
     canvas_h: u32,
     wm: &LoadedWatermark,
     cfg: &WatermarkConfig,
+    gamma: OutputGamma,
 ) {
     let Some((x0, y0, tw, th)) = compute_placement(canvas_w, canvas_h, wm.width, wm.height, cfg)
     else {
@@ -283,16 +438,17 @@ pub fn composite_watermark_u8_rgb(
         return;
     }
 
-    let inv_tw = 1.0 / (tw.max(1) as f32);
-    let inv_th = 1.0 / (th.max(1) as f32);
+    let resized = wm.get_or_build_resized(tw, th);
+    let tw_u = tw as usize;
     let stride = canvas_w as usize * 3;
 
     for cy in y_start..y_end {
-        let v = ((cy - y0) as f32 + 0.5) * inv_th;
+        let wy = (cy - y0) as usize;
+        let wm_row = wy * tw_u;
         let row_base = cy as usize * stride;
         for cx in x_start..x_end {
-            let u = ((cx - x0) as f32 + 0.5) * inv_tw;
-            let s = wm.sample_bilinear(u, v);
+            let wx = (cx - x0) as usize;
+            let s = resized[wm_row + wx];
             let a = (s[3] * opacity).clamp(0.0, 1.0);
             if a <= 1e-5 {
                 continue;
@@ -300,9 +456,10 @@ pub fn composite_watermark_u8_rgb(
             let inv_a = 1.0 - a;
             let idx = row_base + cx as usize * 3;
             for c in 0..3 {
-                let bg = rgb_gamma[idx + c] as f32 * (1.0 / 255.0);
-                let blended = (bg * inv_a + s[c] * a).clamp(0.0, 1.0);
-                rgb_gamma[idx + c] = (blended * 255.0 + 0.5) as u8;
+                let bg = rgb_out[idx + c] as f32 * (1.0 / 255.0);
+                let fg = wm_channel_for_gamma(s[c], gamma);
+                let blended = (bg * inv_a + fg * a).clamp(0.0, 1.0);
+                rgb_out[idx + c] = (blended * 255.0 + 0.5) as u8;
             }
         }
     }
@@ -420,9 +577,31 @@ pub fn list_watermark_presets_in(dir: &Path) -> Vec<WatermarkPreset> {
 
 pub fn delete_watermark_preset_in(dir: &Path, name: &str) -> Result<()> {
     let stem = sanitize_preset_stem(name);
-    let path = dir.join(format!("{stem}.toml"));
-    if path.exists() {
-        std::fs::remove_file(path)?;
+    let direct = dir.join(format!("{stem}.toml"));
+    if direct.exists() {
+        std::fs::remove_file(direct)?;
+        return Ok(());
+    }
+    // Fallback: scan directory for any `.toml` whose `preset.name` matches (case-insensitive),
+    // matching `load_watermark_preset_in` when filename != preset name.
+    let target = name.trim();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+            {
+                if let Ok(text) = std::fs::read_to_string(&p) {
+                    if let Ok(preset) = toml::from_str::<WatermarkPreset>(&text) {
+                        if preset.name.eq_ignore_ascii_case(target) {
+                            std::fs::remove_file(p)?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -464,19 +643,13 @@ mod tests {
         assert_eq!(ph, 30);
         assert_eq!(ew, 600);
         assert_eq!(eh, 150);
-        // Normalized positions match identically
         assert!((px as f32 / 1200.0 - ex as f32 / 6000.0).abs() < 1e-4);
         assert!((py as f32 / 800.0 - ey as f32 / 4000.0).abs() < 1e-4);
     }
 
     #[test]
-    fn straight_alpha_composite_u16_and_u8_match() {
-        let wm = LoadedWatermark {
-            width: 4,
-            height: 4,
-            // Pure white at 50% alpha
-            rgba: [255, 255, 255, 128].repeat(16),
-        };
+    fn straight_alpha_composite_u16_and_u8_match_in_srgb() {
+        let wm = LoadedWatermark::from_rgba8(4, 4, [255, 255, 255, 128].repeat(16));
         let cfg = WatermarkConfig {
             enabled: true,
             image_path: Some(PathBuf::from("w.png")),
@@ -488,20 +661,43 @@ mod tests {
         };
         let mut buf16 = vec![0u16; 20 * 20 * 3];
         let mut buf8 = vec![0u8; 20 * 20 * 3];
-        composite_watermark_u16_rgb(&mut buf16, 20, 20, &wm, &cfg);
-        composite_watermark_u8_rgb(&mut buf8, 20, 20, &wm, &cfg);
+        composite_watermark_u16_rgb(&mut buf16, 20, 20, &wm, &cfg, OutputGamma::Srgb);
+        composite_watermark_u8_rgb(&mut buf8, 20, 20, &wm, &cfg, OutputGamma::Srgb);
 
-        // Center pixel should be ~50% brightness in both 16-bit and 8-bit
         let idx = (10 * 20 + 10) * 3;
         assert!((buf16[idx] as f32 / 65535.0 - 128.0 / 255.0).abs() < 0.01);
         assert!((buf8[idx] as f32 / 255.0 - 128.0 / 255.0).abs() < 0.01);
-        // Corner pixel stays untouched black
         assert_eq!(buf16[0], 0);
         assert_eq!(buf8[0], 0);
     }
 
     #[test]
-    fn watermark_preset_roundtrip_in_temp_dir() {
+    fn linear_gamma_converts_srgb_watermark_to_linear_rgb() {
+        // 100% opaque mid-gray sRGB 128 -> linear ~0.21586 * 65535 (~14146)
+        let wm = LoadedWatermark::from_rgba8(4, 4, [128, 128, 128, 255].repeat(16));
+        let cfg = WatermarkConfig {
+            enabled: true,
+            image_path: Some(PathBuf::from("gray.png")),
+            scale_pct: 50.0,
+            anchor: WatermarkAnchor::Center,
+            offset_x_pct: 0.0,
+            offset_y_pct: 0.0,
+            opacity: 1.0,
+        };
+        let mut buf16 = vec![0u16; 20 * 20 * 3];
+        composite_watermark_u16_rgb(&mut buf16, 20, 20, &wm, &cfg, OutputGamma::Linear);
+        let idx = (10 * 20 + 10) * 3;
+        let expected = 0.2158 * 65535.0;
+        let tol = 0.01 * 65535.0;
+        assert!(
+            (buf16[idx] as f32 - expected).abs() <= tol,
+            "Linear mid-gray watermark should be ~{expected:.0} (±{tol:.0}), got {}",
+            buf16[idx]
+        );
+    }
+
+    #[test]
+    fn watermark_preset_roundtrip_and_delete_by_mismatched_filename() {
         let tmp = std::env::temp_dir().join("tlstack_wm_preset_test");
         let _ = std::fs::remove_dir_all(&tmp);
         let p = WatermarkPreset {
@@ -524,6 +720,15 @@ mod tests {
         assert_eq!(loaded, p);
         delete_watermark_preset_in(&tmp, "My Astro Logo").unwrap();
         assert!(list_watermark_presets_in(&tmp).is_empty());
+
+        // Filename differs from preset.name: both load and delete must find it by scanning
+        let renamed_path = tmp.join("arbitrary_file_name.toml");
+        std::fs::write(&renamed_path, toml::to_string_pretty(&p).unwrap()).unwrap();
+        assert_eq!(load_watermark_preset_in(&tmp, "My Astro Logo").unwrap(), p);
+        delete_watermark_preset_in(&tmp, "My Astro Logo").unwrap();
+        assert!(!renamed_path.exists());
+        assert!(list_watermark_presets_in(&tmp).is_empty());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

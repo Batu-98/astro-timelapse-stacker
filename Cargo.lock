@@ -3352,7 +3352,7 @@ dependencies = [
 
 [[package]]
 name = "tlstack-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "indicatif",
@@ -3361,7 +3361,7 @@ dependencies = [
 
 [[package]]
 name = "tlstack-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "image",
@@ -3378,7 +3378,7 @@ dependencies = [
 
 [[package]]
 name = "tlstack-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui-phosphor",
