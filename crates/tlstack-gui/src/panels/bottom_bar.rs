@@ -108,7 +108,7 @@ impl TlStackApp {
                                 _ => 0..0,
                             };
                             let excluded: Vec<bool> = self.frame_enabled.iter().map(|e| !e).collect();
-                            let keyframes = self.cfg.keyframes.resolve(&self.input_frames).indices();
+                            let keyframes = self.keyframe_frame_indices();
                             if let Some(i) =
                                 crate::ui::scrubber::scrubber(ui, self.current_frame_idx, n, range, &excluded, &keyframes)
                             {

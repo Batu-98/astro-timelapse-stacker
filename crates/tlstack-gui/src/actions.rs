@@ -1288,15 +1288,53 @@ impl TlStackApp {
         if self.cfg.keyframes.keyframes.is_empty() {
             return;
         }
-        let resolved = self.cfg.keyframes.resolve(&self.input_frames);
+        let (resolved, enabled) = self.keyframes_as_exported();
         if resolved.is_empty() {
             return;
         }
-        let next = resolved.develop_for(&self.cfg.develop, self.current_frame_idx);
+        // An excluded frame is not exported; show what its nearest exported neighbour gets.
+        let Some(pos) = enabled
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, orig)| orig.abs_diff(self.current_frame_idx))
+            .map(|(pos, _)| pos)
+        else {
+            return;
+        };
+        let next = resolved.develop_for(&self.cfg.develop, pos);
         if next != self.cfg.develop {
             self.cfg.develop = next;
             self.textures_dirty = true;
         }
+    }
+
+    /// Keyframes resolved exactly as a run resolves them: against the enabled frames only,
+    /// so excluding frames between two keyframes changes preview and export alike. Returns
+    /// the resolved keyframes and the original index of every enabled frame.
+    fn keyframes_as_exported(&self) -> (tlstack_core::ResolvedKeyframes, Vec<usize>) {
+        let enabled: Vec<usize> = (0..self.input_frames.len())
+            .filter(|i| self.frame_enabled.get(*i).copied().unwrap_or(true))
+            .collect();
+        let frames: Vec<PathBuf> = enabled.iter().map(|i| self.input_frames[*i].clone()).collect();
+        (self.cfg.keyframes.resolve(&frames), enabled)
+    }
+
+    /// Original frame indices that carry a keyframe the export will use (scrubber markers).
+    pub(crate) fn keyframe_frame_indices(&self) -> Vec<usize> {
+        if self.cfg.keyframes.keyframes.is_empty() {
+            return Vec::new();
+        }
+        let (resolved, enabled) = self.keyframes_as_exported();
+        resolved.indices().into_iter().filter_map(|i| enabled.get(i).copied()).collect()
+    }
+
+    /// `Reset all`: neutral adjustments and curves. Keyframes are kept and not touched, so
+    /// the values they control are re-read from them.
+    pub(crate) fn reset_develop(&mut self) {
+        self.cfg.develop.reset();
+        self.sync_develop_to_frame();
+        self.preview_full_res = false;
+        self.textures_dirty = true;
     }
 
     /// Pin the keyframed values of the current settings on the current frame.
@@ -1369,7 +1407,17 @@ impl TlStackApp {
                     self.sidecar_baseline = self.current_sidecar();
                 }
             }
-            Err(e) => self.notify(ToastKind::Warning, format!("Could not read {SIDECAR_FILE_NAME}: {e}")),
+            Err(e) => {
+                if new_folder {
+                    // Never carry another sequence's keyframes over an unreadable sidecar.
+                    self.cfg.keyframes.keyframes.clear();
+                    self.sidecar_baseline = self.current_sidecar();
+                }
+                self.notify(
+                    ToastKind::Warning,
+                    format!("Could not read {SIDECAR_FILE_NAME}: {e}. Saving the sidecar will replace it."),
+                );
+            }
         }
         self.develop_bases = [None, None];
         self.textures_dirty = true;
@@ -1971,7 +2019,7 @@ mod tests {
         app.load_input_dir(other.clone());
         assert!(app.cfg.keyframes.keyframes.is_empty());
         assert_eq!(app.cfg.develop.contrast, 10.0);
-        assert!(!crate::prelude::sidecar_path_for_dir(&other).exists());
+        assert!(!sidecar_path_for_dir(&other).exists());
 
         // Queueing the first folder picks up its own sidecar.
         app.add_folders_to_queue(vec![dir.clone()]);
@@ -1984,6 +2032,44 @@ mod tests {
         restored.restore_persisted(saved);
         assert_eq!(restored.cfg.develop, app.cfg.develop);
         assert!(restored.cfg.keyframes.exif_compensation);
+    }
+
+    #[test]
+    fn keyframes_follow_the_exported_frames_and_survive_reset_and_bad_sidecars() {
+        let dir = temp_frames_dir("kf_excluded", &["a1.png", "a2.png", "a3.png", "a4.png", "a5.png"]);
+        let mut app = TlStackApp::new_for_test();
+        app.load_input_dir(dir.clone());
+        app.cfg.develop.enabled = true;
+        app.cfg.keyframes.set(Keyframe { frame: "a1.png".into(), exposure: 0.0, ..Default::default() });
+        app.cfg.keyframes.set(Keyframe { frame: "a5.png".into(), exposure: 3.0, ..Default::default() });
+        // a2 is excluded: the export sees a1, a3, a4, a5, so a3 sits one third along the ramp.
+        app.frame_enabled[1] = false;
+        app.current_frame_idx = 0;
+        app.select_frame(2);
+        let run_frames = app.enabled_frames();
+        let want = app
+            .cfg
+            .keyframes
+            .resolve(&run_frames)
+            .develop_for(&app.cfg.develop, 1)
+            .exposure;
+        assert!((app.cfg.develop.exposure - want).abs() < 1e-6);
+        assert!((want - 1.5).abs() > 0.2, "must differ from the all-frames position ({want})");
+        assert_eq!(app.keyframe_frame_indices(), vec![0, 4], "markers sit on the original frames");
+
+        // Reset all neither adds a keyframe nor changes the keyed value of this frame.
+        app.cfg.develop.contrast = 40.0;
+        app.reset_develop();
+        assert_eq!(app.cfg.keyframes.keyframes.len(), 2);
+        assert_eq!(app.cfg.develop.contrast, 0.0);
+        assert!((app.cfg.develop.exposure - want).abs() < 1e-6);
+
+        // An unreadable sidecar in a newly opened folder does not inherit these keyframes.
+        let broken = temp_frames_dir("kf_broken", &["b1.png", "b2.png"]);
+        std::fs::write(sidecar_path_for_dir(&broken), b"<tlstack><develop").unwrap();
+        app.load_input_dir(broken.clone());
+        assert!(app.cfg.keyframes.keyframes.is_empty());
+        assert_eq!(std::fs::read(sidecar_path_for_dir(&broken)).unwrap(), b"<tlstack><develop");
     }
 
     #[test]

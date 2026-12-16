@@ -14,7 +14,7 @@ pub(crate) enum CurveChannel {
 }
 
 impl TlStackApp {
-    /// `Photo Adjustments` card: develop sliders, tone curves, Holy Grail and sidecars.
+    /// `Photo Adjustments & Masks` card: develop sliders, tone curves, Holy Grail and sidecars.
     pub(crate) fn section_develop(&mut self, ui: &mut egui::Ui) {
         let before = self.cfg.develop.clone();
         let p = crate::ui::theme::palette(ui.visuals());
@@ -23,10 +23,13 @@ impl TlStackApp {
             .on_hover_text("Master switch: off leaves every frame exactly as stacked, whatever the values below");
         if ui
             .button(crate::ui::icons::label(ph::ARROW_COUNTER_CLOCKWISE, "Reset all"))
-            .on_hover_text("Set every adjustment and curve back to neutral (keyframes are kept)")
+            .on_hover_text(
+                "Set every adjustment and curve back to neutral. Keyframes are kept: values they control stay as keyed, use Clear all below to drop them",
+            )
             .clicked()
         {
-            self.cfg.develop.reset();
+            self.reset_develop();
+            return;
         }
 
         let channel = &mut self.curve_channel;

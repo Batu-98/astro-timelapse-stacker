@@ -35,7 +35,7 @@ impl Section {
             Section::Align => "Star Alignment & Stacking",
             Section::Astro => "Astro Settings",
             Section::Mask => "Freeze Ground & Sky Mask",
-            Section::Develop => "Photo Adjustments",
+            Section::Develop => "Photo Adjustments & Masks",
             Section::Output => "Output & Video",
             Section::Queue => "Batch Queue",
         }
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn develop_card_sits_sixth_and_summarises_its_state() {
         assert_eq!(Section::ALL[5], Section::Develop);
-        assert_eq!(Section::Develop.title(), "Photo Adjustments");
+        assert_eq!(Section::Develop.title(), "Photo Adjustments & Masks");
         let mut a = TlStackApp::new_for_test();
         assert_eq!(a.section_summary(Section::Develop), "Off");
         a.cfg.develop.enabled = true;
