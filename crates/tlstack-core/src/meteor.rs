@@ -306,6 +306,8 @@ pub struct MeteorTracker {
     height: u32,
     gamma: OutputGamma,
     exposure_stops: f32,
+    /// Output orientation applied to the written layers so they register with the oriented export.
+    orientation: crate::transform::Orientation,
     trails: Vec<DetectedTrail>,
     frame_stars: BTreeMap<usize, Vec<Star>>,
     scanned_frames: usize,
@@ -327,10 +329,17 @@ impl MeteorTracker {
             height,
             gamma,
             exposure_stops,
+            orientation: crate::transform::Orientation::IDENTITY,
             trails: Vec::new(),
             frame_stars: BTreeMap::new(),
             scanned_frames: 0,
         }
+    }
+
+    /// Write the layers in the given output orientation (detection still runs in source space).
+    pub fn with_orientation(mut self, orientation: crate::transform::Orientation) -> Self {
+        self.orientation = orientation;
+        self
     }
 
     /// Record detected stars for `frame_idx` when Radiant alignment (`AlignedToReference`) is enabled.
@@ -483,6 +492,15 @@ impl MeteorTracker {
             }
         }
 
+        let (canvas_w, canvas_h) = self.orientation.output_dimensions(self.width, self.height);
+        if !self.orientation.is_identity() {
+            tiff_layers = tiff_layers
+                .iter()
+                .map(|l| l.oriented(self.orientation, self.width, self.height))
+                .filter(|l| !l.spans.is_empty())
+                .collect();
+        }
+
         if tiff_layers.is_empty() {
             return Ok(MeteorReport {
                 scanned_frames: self.scanned_frames,
@@ -494,7 +512,7 @@ impl MeteorTracker {
             });
         }
 
-        write_layered_tiff_sparse(&self.cfg.output_path, self.width, self.height, &tiff_layers)?;
+        write_layered_tiff_sparse(&self.cfg.output_path, canvas_w, canvas_h, &tiff_layers)?;
         Ok(MeteorReport {
             scanned_frames: self.scanned_frames,
             layers_written: tiff_layers.len(),

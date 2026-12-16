@@ -46,6 +46,72 @@ pub struct SparseLayeredTiffLayer {
     pub spans: Vec<SparseRgbaSpan>,
 }
 
+impl SparseLayeredTiffLayer {
+    /// Re-express this layer on the oriented canvas so it registers with an oriented export.
+    /// `canvas_w` / `canvas_h` are the *unoriented* canvas dimensions the layer was built for.
+    pub fn oriented(
+        &self,
+        orientation: crate::transform::Orientation,
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> Self {
+        if orientation.is_identity() {
+            return self.clone();
+        }
+        let mut pixels: Vec<(u32, u32, [u16; 4])> = Vec::new();
+        for sp in &self.spans {
+            let sy = self.top + sp.y_rel;
+            for (i, px) in sp.pixels.iter().enumerate() {
+                let sx = self.left + sp.x_rel + i as u32;
+                if sx >= canvas_w || sy >= canvas_h {
+                    continue;
+                }
+                let (dx, dy) = orientation.src_to_dst_px(sx, sy, canvas_w, canvas_h);
+                pixels.push((dy, dx, *px));
+            }
+        }
+        if pixels.is_empty() {
+            return Self {
+                name: self.name.clone(),
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+                visible: self.visible,
+                spans: Vec::new(),
+            };
+        }
+        pixels.sort_unstable_by_key(|&(y, x, _)| (y, x));
+        let min_y = pixels[0].0;
+        let max_y = pixels[pixels.len() - 1].0;
+        let min_x = pixels.iter().map(|p| p.1).min().unwrap_or(0);
+        let max_x = pixels.iter().map(|p| p.1).max().unwrap_or(0);
+
+        let mut spans: Vec<SparseRgbaSpan> = Vec::new();
+        let mut last: Option<(u32, u32)> = None;
+        for (y, x, px) in pixels {
+            match (last, spans.last_mut()) {
+                (Some((ly, lx)), Some(run)) if ly == y && lx + 1 == x => run.pixels.push(px),
+                _ => spans.push(SparseRgbaSpan {
+                    y_rel: y - min_y,
+                    x_rel: x - min_x,
+                    pixels: vec![px],
+                }),
+            }
+            last = Some((y, x));
+        }
+        Self {
+            name: self.name.clone(),
+            left: min_x,
+            top: min_y,
+            width: max_x - min_x + 1,
+            height: max_y - min_y + 1,
+            visible: self.visible,
+            spans,
+        }
+    }
+}
+
 enum LayerSource<'a> {
     Dense(&'a LayeredTiffLayer),
     Sparse(&'a SparseLayeredTiffLayer),
@@ -1178,5 +1244,42 @@ mod tests {
             let _ = parse_layered_tiff_tag37724(&full[..cut]);
         }
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sparse_layer_oriented_matches_pixel_mapping() {
+        use crate::transform::Orientation;
+        // 10x6 canvas, a horizontal 3-pixel run starting at (2, 1).
+        let layer = SparseLayeredTiffLayer {
+            name: "L".into(),
+            left: 2,
+            top: 1,
+            width: 3,
+            height: 1,
+            visible: true,
+            spans: vec![SparseRgbaSpan {
+                y_rel: 0,
+                x_rel: 0,
+                pixels: vec![[1, 0, 0, 65535], [2, 0, 0, 65535], [3, 0, 0, 65535]],
+            }],
+        };
+        let mut o = Orientation::IDENTITY;
+        o.rotate_cw();
+        let out = layer.oriented(o, 10, 6);
+        // 90° CW: (sx, sy) -> (6 - 1 - sy, sx) => a vertical run at x = 4, y = 2..=4.
+        assert_eq!((out.left, out.top, out.width, out.height), (4, 2, 1, 3));
+        assert_eq!(out.spans.len(), 3);
+        for (i, sp) in out.spans.iter().enumerate() {
+            assert_eq!((sp.y_rel, sp.x_rel), (i as u32, 0));
+            assert_eq!(sp.pixels, vec![[i as u16 + 1, 0, 0, 65535]]);
+        }
+        // Flip H keeps the run horizontal but reverses it.
+        let fh = Orientation::from_degrees_and_flips(0, true, false);
+        let out = layer.oriented(fh, 10, 6);
+        assert_eq!((out.left, out.top, out.width, out.height), (5, 1, 3, 1));
+        assert_eq!(out.spans.len(), 1);
+        assert_eq!(out.spans[0].pixels[0][0], 3);
+        // Identity is a no-op.
+        assert_eq!(layer.oriented(Orientation::IDENTITY, 10, 6).spans.len(), 1);
     }
 }

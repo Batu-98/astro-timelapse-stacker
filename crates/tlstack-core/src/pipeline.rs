@@ -346,8 +346,9 @@ pub fn process_sequence(
         peak_rss_mb: init_mem.map(|m| m.peak_rss_mb),
     });
     let t_cal = Instant::now();
-    let (master_dark, master_flat) =
-        build_calibration_masters(dark_paths, flat_paths, cfg.input_color)?;
+    let (master_dark, master_flat) = cfg
+        .compute
+        .run_in_pool(|| build_calibration_masters(dark_paths, flat_paths, cfg.input_color))?;
     let cal_secs = t_cal.elapsed().as_secs_f64();
 
     let mut report = process_sequence_with_masters(
@@ -464,6 +465,7 @@ pub fn process_sequence_with_masters(
                             cfg,
                             tracker,
                             &mut scanned,
+                            worker_pool.as_ref(),
                         );
                         timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
                     }
@@ -522,7 +524,8 @@ pub fn process_sequence_with_masters(
                             image.height,
                             cfg.output_gamma,
                             cfg.exposure_stops,
-                        ));
+                        )
+                        .with_orientation(cfg.orientation));
                     }
                 }
                 Some((ew, eh)) => {
@@ -658,18 +661,20 @@ pub fn process_sequence_with_masters(
                             .filter(|&(k, _)| k != aligned_ref_rel)
                             .map(|(_, (&img, tf))| (img, tf))
                             .collect();
-                        let clean_bg = build_clean_neighbor_bg(
-                            &ref_frame.image,
-                            &neighbor_pairs,
-                            prepared_mask.as_ref(),
-                        );
-                        tracker.scan_frame(
-                            ref_frame.index,
-                            &cur_name,
-                            &ref_frame.image,
-                            &clean_bg,
-                            prepared_mask.as_ref(),
-                        );
+                        install_or_run(worker_pool.as_ref(), || {
+                            let clean_bg = build_clean_neighbor_bg(
+                                &ref_frame.image,
+                                &neighbor_pairs,
+                                prepared_mask.as_ref(),
+                            );
+                            tracker.scan_frame(
+                                ref_frame.index,
+                                &cur_name,
+                                &ref_frame.image,
+                                &clean_bg,
+                                prepared_mask.as_ref(),
+                            );
+                        });
                         timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
                     }
                     scanned[ref_frame.index] = true;
@@ -693,13 +698,15 @@ pub fn process_sequence_with_masters(
                     if aligned_imgs.len() >= 2 {
                         let t_md = Instant::now();
                         if aligned_imgs.len() >= 3 && !matches!(cfg.stack.mode, StackMode::Mean) {
-                            tracker.scan_frame(
-                                ref_frame.index,
-                                &cur_name,
-                                &ref_frame.image,
-                                &stacked,
-                                prepared_mask.as_ref(),
-                            );
+                            install_or_run(worker_pool.as_ref(), || {
+                                tracker.scan_frame(
+                                    ref_frame.index,
+                                    &cur_name,
+                                    &ref_frame.image,
+                                    &stacked,
+                                    prepared_mask.as_ref(),
+                                )
+                            });
                         } else {
                             let neighbor_pairs: Vec<(&LinearImage, &StarTransform)> = aligned_imgs
                                 .iter()
@@ -708,18 +715,20 @@ pub fn process_sequence_with_masters(
                                 .filter(|&(k, _)| k != aligned_ref_rel)
                                 .map(|(_, (&img, tf))| (img, tf))
                                 .collect();
-                            let clean_bg = build_clean_neighbor_bg(
-                                &ref_frame.image,
-                                &neighbor_pairs,
-                                prepared_mask.as_ref(),
-                            );
-                            tracker.scan_frame(
-                                ref_frame.index,
-                                &cur_name,
-                                &ref_frame.image,
-                                &clean_bg,
-                                prepared_mask.as_ref(),
-                            );
+                            install_or_run(worker_pool.as_ref(), || {
+                                let clean_bg = build_clean_neighbor_bg(
+                                    &ref_frame.image,
+                                    &neighbor_pairs,
+                                    prepared_mask.as_ref(),
+                                );
+                                tracker.scan_frame(
+                                    ref_frame.index,
+                                    &cur_name,
+                                    &ref_frame.image,
+                                    &clean_bg,
+                                    prepared_mask.as_ref(),
+                                );
+                            });
                         }
                         timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
                     }
@@ -819,6 +828,7 @@ pub fn process_sequence_with_masters(
                     cfg,
                     &mut tracker,
                     &mut scanned,
+                    worker_pool.as_ref(),
                 );
             }
         }
@@ -843,8 +853,9 @@ pub fn process_sequence_with_masters(
                     if ring.iter().any(|c| c.index == need_idx) {
                         continue;
                     }
-                    let (image, dc_secs, dm_secs) =
-                        decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg)?;
+                    let (image, dc_secs, dm_secs) = install_or_run(worker_pool.as_ref(), || {
+                        decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg)
+                    })?;
                     timings.decode_calibrate_secs += dc_secs;
                     timings.demosaic_secs += dm_secs;
                     if let Some((ew, eh)) = expected_dims {
@@ -857,7 +868,9 @@ pub fn process_sequence_with_masters(
                             });
                         }
                     }
-                    let stars = detect_stars(&image, prepared_mask.as_ref(), &cfg.star_detect);
+                    let stars = install_or_run(worker_pool.as_ref(), || {
+                        detect_stars(&image, prepared_mask.as_ref(), &cfg.star_detect)
+                    });
                     tracker.record_frame_stars(need_idx, &stars);
                     ring.push_back(CachedFrame {
                         index: need_idx,
@@ -874,6 +887,7 @@ pub fn process_sequence_with_masters(
                         cfg,
                         &mut tracker,
                         &mut scanned,
+                        worker_pool.as_ref(),
                     );
                 }
             }
@@ -894,7 +908,10 @@ pub fn process_sequence_with_masters(
             rss_mb: mem.map(|m| m.rss_mb),
             peak_rss_mb: mem.map(|m| m.peak_rss_mb),
         });
-        meteor_report = Some(tracker.finalize(input_frames.len())?);
+        let total_frames = input_frames.len();
+        meteor_report = Some(install_or_run(worker_pool.as_ref(), || {
+            tracker.finalize(total_frames)
+        })?);
         timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
     }
 
@@ -921,6 +938,7 @@ pub fn process_sequence_with_masters(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_frame_using_ring(
     target_pos: usize,
     ring: &VecDeque<CachedFrame>,
@@ -929,6 +947,7 @@ fn scan_frame_using_ring(
     cfg: &StackConfig,
     tracker: &mut MeteorTracker,
     scanned: &mut [bool],
+    pool: Option<&rayon::ThreadPool>,
 ) {
     let target = &ring[target_pos];
     if scanned[target.index] || ring.len() < 2 {
@@ -955,13 +974,15 @@ fn scan_frame_using_ring(
 
     let pairs: Vec<(&LinearImage, &StarTransform)> =
         transforms.iter().map(|(img, tf)| (*img, tf)).collect();
-    let clean_bg = build_clean_neighbor_bg(&target.image, &pairs, prepared_mask);
     let frame_name = input_frames[target.index]
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_string();
-    tracker.scan_frame(target.index, &frame_name, &target.image, &clean_bg, prepared_mask);
+    install_or_run(pool, || {
+        let clean_bg = build_clean_neighbor_bg(&target.image, &pairs, prepared_mask);
+        tracker.scan_frame(target.index, &frame_name, &target.image, &clean_bg, prepared_mask);
+    });
     scanned[target.index] = true;
 }
 
@@ -980,8 +1001,9 @@ pub fn preview_single_window(
     if input_frames.is_empty() {
         return Err(TlError::InvalidConfig("No input frames provided".into()));
     }
-    let (master_dark, master_flat) =
-        build_calibration_masters(dark_paths, flat_paths, cfg.input_color)?;
+    let (master_dark, master_flat) = cfg
+        .compute
+        .run_in_pool(|| build_calibration_masters(dark_paths, flat_paths, cfg.input_color))?;
     preview_single_window_with_masters(
         input_frames,
         center_idx,
@@ -993,7 +1015,28 @@ pub fn preview_single_window(
 }
 
 /// Fast single-window preview around `center_idx` using pre-built/cached calibration masters.
+/// Runs inside the bounded worker pool described by `cfg.compute`.
 pub fn preview_single_window_with_masters(
+    input_frames: &[PathBuf],
+    center_idx: usize,
+    sky_mask: Option<&SkyMask>,
+    master_dark: Option<&MasterDark>,
+    master_flat: Option<&MasterFlat>,
+    cfg: &StackConfig,
+) -> Result<PreviewResult> {
+    cfg.compute.run_in_pool(|| {
+        preview_single_window_in_current_pool(
+            input_frames,
+            center_idx,
+            sky_mask,
+            master_dark,
+            master_flat,
+            cfg,
+        )
+    })
+}
+
+fn preview_single_window_in_current_pool(
     input_frames: &[PathBuf],
     center_idx: usize,
     sky_mask: Option<&SkyMask>,

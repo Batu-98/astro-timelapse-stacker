@@ -1611,6 +1611,36 @@ fn test_meteor_detection_and_layered_tiff_e2e() {
     assert!(!parsed.iter().any(|l| l.name.contains("frame_0003")));
     assert!(!parsed.iter().any(|l| l.name.contains("frame_0007")));
 
+    // Rotated export: the layered TIFF must share the oriented canvas of the stacked frames.
+    let rot_dir = tmp.join("out_rot");
+    let rot_tiff = rot_dir.join("meteors_layers.tif");
+    let mut rot_cfg = cfg.clone();
+    rot_cfg.orientation.rotate_cw();
+    rot_cfg.meteor_export.as_mut().unwrap().output_path = rot_tiff.clone();
+    let rot_report = process_sequence(
+        &frame_paths,
+        &rot_dir,
+        Some(&seq.ground_truth_mask),
+        &[],
+        &[],
+        &rot_cfg,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let rot_mr = rot_report.meteor_report.expect("meteor report missing");
+    assert_eq!(rot_mr.layers_written, 4);
+    {
+        let f = std::fs::File::open(&rot_tiff).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(f).unwrap();
+        assert_eq!(dec.dimensions().unwrap(), (400, 640));
+        let f = std::fs::File::open(&rot_report.output_paths[0]).unwrap();
+        let mut dec = tiff::decoder::Decoder::new(f).unwrap();
+        assert_eq!(dec.dimensions().unwrap(), (400, 640));
+    }
+    let rot_parsed = parse_layered_tiff_tag37724(&std::fs::read(&rot_tiff).unwrap()).unwrap();
+    assert_eq!(rot_parsed.len(), 4);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
