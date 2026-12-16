@@ -241,4 +241,12 @@ mod tests {
         a.undo_mask();
         assert!(a.mask_untouched);
     }
+
+    #[test]
+    fn recent_missing_uses_cache_not_filesystem() {
+        let a = TlStackApp::new_for_test();
+        let ghost = PathBuf::from("Z:/definitely/not/here");
+        a.recent_status.lock().unwrap().insert(ghost.clone(), false);
+        assert!(!a.recent_is_missing(&ghost));
+    }
 }

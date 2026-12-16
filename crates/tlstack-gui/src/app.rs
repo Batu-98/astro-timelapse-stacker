@@ -105,6 +105,11 @@ pub(crate) struct TlStackApp {
     /// True while the sky mask is still the untouched all-sky default (cached; never scan the mask per frame).
     pub(crate) mask_untouched: bool,
     pub(crate) recent: RecentList,
+    /// Cached "folder missing" flags for recent entries, filled off the UI thread
+    /// (a stat on a sleeping network drive can block for seconds).
+    pub(crate) recent_status: Arc<Mutex<HashMap<PathBuf, bool>>>,
+    pub(crate) recent_check_inflight: Arc<AtomicBool>,
+    pub(crate) recent_checked_at: f64,
     /// `mask_untouched` values saved alongside `mask_undo_stack` entries.
     pub(crate) mask_untouched_undo: Vec<bool>,
 }
@@ -208,6 +213,9 @@ impl TlStackApp {
             open_section: Some(crate::panels::sidebar::Section::Sequence),
             mask_untouched: true,
             recent: RecentList::default(),
+            recent_status: Arc::new(Mutex::new(HashMap::new())),
+            recent_check_inflight: Arc::new(AtomicBool::new(false)),
+            recent_checked_at: f64::NEG_INFINITY,
             mask_untouched_undo: Vec::new(),
         }
     }

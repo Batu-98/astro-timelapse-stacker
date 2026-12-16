@@ -57,12 +57,32 @@ pub(crate) struct ToastQueue {
 impl ToastQueue {
     pub(crate) fn push(&mut self, kind: ToastKind, text: String, actions: Vec<ToastAction>, now: f64) -> u64 {
         let sticky = matches!(kind, ToastKind::Warning | ToastKind::Error) || !actions.is_empty();
+        // Same message again: refresh it instead of stacking copies.
+        if let Some(pos) = self.toasts.iter().position(|t| t.kind == kind && t.text == text) {
+            let mut t = self.toasts.remove(pos);
+            t.created = now;
+            t.sticky |= sticky;
+            for a in actions {
+                if !t.actions.contains(&a) {
+                    t.actions.push(a);
+                }
+            }
+            let id = t.id;
+            self.toasts.push(t);
+            return id;
+        }
         self.next_id += 1;
         let id = self.next_id;
         self.toasts.push(Toast { id, kind, text, actions, sticky, created: now });
         while self.toasts.len() > MAX_VISIBLE {
-            // Oldest non-sticky first; if all are sticky, the oldest sticky goes.
-            let idx = self.toasts.iter().position(|t| !t.sticky).unwrap_or(0);
+            // Oldest non-sticky first, then the oldest sticky message without actions.
+            // Run results (toasts with actions) go only if nothing else is left.
+            let idx = self
+                .toasts
+                .iter()
+                .position(|t| !t.sticky)
+                .or_else(|| self.toasts.iter().position(|t| t.actions.is_empty()))
+                .unwrap_or(0);
             self.toasts.remove(idx);
         }
         id
@@ -70,6 +90,12 @@ impl ToastQueue {
 
     pub(crate) fn dismiss(&mut self, id: u64) {
         self.toasts.retain(|t| t.id != id);
+    }
+
+    /// Drops previous run results (toasts carrying actions) when a new session or run starts,
+    /// so a stale "New session" link cannot wipe the work that follows.
+    pub(crate) fn clear_run_results(&mut self) {
+        self.toasts.retain(|t| t.actions.is_empty());
     }
 
     pub(crate) fn prune(&mut self, now: f64) {
@@ -201,5 +227,33 @@ mod tests {
         let id = q.push(ToastKind::Error, "boom".into(), vec![], 0.0);
         q.dismiss(id);
         assert!(q.visible().is_empty());
+    }
+    #[test]
+    fn overflow_never_evicts_run_results() {
+        let mut q = ToastQueue::default();
+        let run = q.push(ToastKind::Error, "batch failed".into(), vec![ToastAction::NewSession], 0.0);
+        for i in 0..5 {
+            q.push(ToastKind::Error, format!("decode {i}"), vec![], i as f64);
+        }
+        assert_eq!(q.visible().len(), MAX_VISIBLE);
+        assert!(q.visible().iter().any(|t| t.id == run));
+    }
+
+    #[test]
+    fn duplicate_toast_is_merged() {
+        let mut q = ToastQueue::default();
+        q.push(ToastKind::Error, "same".into(), vec![], 0.0);
+        q.push(ToastKind::Error, "same".into(), vec![], 1.0);
+        assert_eq!(q.visible().len(), 1);
+    }
+
+    #[test]
+    fn clear_run_results_removes_action_toasts() {
+        let mut q = ToastQueue::default();
+        q.push(ToastKind::Success, "done".into(), vec![ToastAction::NewSession], 0.0);
+        let keep = q.push(ToastKind::Error, "other".into(), vec![], 0.0);
+        q.clear_run_results();
+        assert_eq!(q.visible().len(), 1);
+        assert_eq!(q.visible()[0].id, keep);
     }
 }

@@ -6,6 +6,7 @@ use crate::ui::widgets::*;
 impl TlStackApp {
     pub(crate) fn show_empty_state_card(&mut self, ui: &mut egui::Ui) {
         let p = palette(ui.visuals());
+        self.refresh_recent_status();
         let recent: Vec<RecentFolder> = self.recent.entries().iter().take(5).cloned().collect();
         let now = unix_now();
         let mut open_clicked = false;
@@ -67,7 +68,7 @@ impl TlStackApp {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.label(egui::RichText::new("RECENT").small().strong().color(muted));
                         for f in &recent {
-                            let missing = is_missing(f);
+                            let missing = self.recent_is_missing(&f.path);
                             let name = f
                                 .path
                                 .file_name()

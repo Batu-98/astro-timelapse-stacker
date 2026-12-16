@@ -164,6 +164,31 @@ impl TlStackApp {
     }
 
     /// True when the current settings differ from the last applied preset.
+    /// Cached missing flag for a recent folder; unknown paths count as present until checked.
+    pub(crate) fn recent_is_missing(&self, path: &Path) -> bool {
+        self.recent_status.lock().map(|m| m.get(path).copied().unwrap_or(false)).unwrap_or(false)
+    }
+
+    /// Re-checks recent folders on a background thread, at most every 5 s.
+    pub(crate) fn refresh_recent_status(&mut self) {
+        if self.now - self.recent_checked_at < 5.0 || self.recent_check_inflight.load(Ordering::Relaxed) {
+            return;
+        }
+        self.recent_checked_at = self.now;
+        self.recent_check_inflight.store(true, Ordering::Relaxed);
+        let entries: Vec<RecentFolder> = self.recent.entries().to_vec();
+        let status = Arc::clone(&self.recent_status);
+        let inflight = Arc::clone(&self.recent_check_inflight);
+        std::thread::spawn(move || {
+            let results: Vec<(PathBuf, bool)> = entries.into_iter().map(|f| { let m = is_missing(&f); (f.path, m) }).collect();
+            if let Ok(mut map) = status.lock() {
+                map.clear();
+                map.extend(results);
+            }
+            inflight.store(false, Ordering::Relaxed);
+        });
+    }
+
     /// One-off message for the user (auto-dismissing info/success, sticky warning/error).
     pub(crate) fn notify(&mut self, kind: ToastKind, text: impl Into<String>) {
         self.notify_with(kind, text, Vec::new());
@@ -264,6 +289,7 @@ impl TlStackApp {
         self.is_loading_frame = false;
         self.progress = None;
         self.queue_progress_frac = None;
+        self.toasts.clear_run_results();
         self.notify(ToastKind::Info, "Started a new session. Drop a folder or click 'Open Input Folder'.");
     }
 
@@ -377,6 +403,8 @@ impl TlStackApp {
             Ok(frames) if !frames.is_empty() => {
                 self.session_id = self.session_id.wrapping_add(1);
                 self.recent.touch(dir.clone(), frames.len(), unix_now());
+                self.toasts.clear_run_results();
+                self.recent_checked_at = f64::NEG_INFINITY;
                 self.notify(ToastKind::Success, format!("Loaded {} frames from {}", frames.len(), dir.display()));
                 if self.output_dir.is_none() || self.output_dir_is_auto {
                     self.output_dir = Some(dir.join("stacked_out"));
@@ -631,6 +659,7 @@ impl TlStackApp {
         self.is_batch_running = true;
         self.progress = None;
         self.queue_progress_frac = None;
+        self.toasts.clear_run_results();
         self.status_line = format!("Starting batch stacking ({} active frames)...", frames.len());
 
         let mask = self.sky_mask.clone();
@@ -804,6 +833,7 @@ impl TlStackApp {
         self.is_batch_running = true;
         self.progress = None;
         self.queue_progress_frac = Some(0.0);
+        self.toasts.clear_run_results();
         self.status_line = format!("Starting batch queue ({} job(s))...", jobs.len());
 
         let seed_dark = self
