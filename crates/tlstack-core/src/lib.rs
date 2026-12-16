@@ -15,6 +15,7 @@ pub mod layered_tiff;
 pub mod meteor;
 pub mod pipeline;
 pub mod preset;
+pub mod sidecar;
 pub mod stack;
 pub mod stars;
 pub mod synthetic;
@@ -66,6 +67,10 @@ pub use pipeline::{
     VideoExportConfig,
 };
 pub use preset::{LoadedPresetFile, PresetStackMode, StackPreset};
+pub use sidecar::{
+    import_xmp_sequence, parse_xmp, read_xmp, sidecar_path_for_dir, xmp_sidecar_for, Sidecar,
+    XmpImport, XmpSettings, SIDECAR_FILE_NAME,
+};
 pub use stack::{stack_window, GroundMode, StackMode, StackParams};
 pub use stars::{detect_stars, Star, StarDetectConfig};
 pub use sysinfo::{process_memory_mb, ProcessMemoryMb};
