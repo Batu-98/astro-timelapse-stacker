@@ -3,6 +3,9 @@ use crate::image_buf::{
     float_to_u16, linear_to_rec709, linear_to_srgb, srgb_to_linear, BayerImage, CfaPattern,
     DecodedFrame, LinearImage,
 };
+use crate::watermark::{
+    composite_watermark_u16_rgb, composite_watermark_u8_rgb, LoadedWatermark, WatermarkConfig,
+};
 use rawler::rawimage::RawPhotometricInterpretation;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -750,8 +753,28 @@ pub fn save_image(
     gamma: OutputGamma,
     exposure_stops: f32,
 ) -> Result<()> {
+    save_image_with_watermark(image, path, format, gamma, exposure_stops, None)
+}
+
+/// Save a `LinearImage` to disk, optionally compositing a watermark in output gamma/sRGB space
+/// (straight-alpha) as the final step before encoding.
+pub fn save_image_with_watermark(
+    image: &LinearImage,
+    path: &Path,
+    format: OutputFormat,
+    gamma: OutputGamma,
+    exposure_stops: f32,
+    watermark: Option<(&LoadedWatermark, &WatermarkConfig)>,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
     let gain = 2.0f32.powf(exposure_stops);
-    let passthrough_linear = gamma == OutputGamma::Linear && exposure_stops.abs() < 1e-4;
+    let active_wm = watermark.filter(|(_, cfg)| cfg.is_active());
+    let passthrough_linear =
+        gamma == OutputGamma::Linear && exposure_stops.abs() < 1e-4 && active_wm.is_none();
 
     match format {
         OutputFormat::Tiff16 => {
@@ -774,8 +797,22 @@ pub fn save_image(
                         message: e.to_string(),
                     })?;
             } else {
-                let lut = build_output_lut_u16(gamma, gain);
-                let encoded: Vec<u16> = image.data.par_iter().map(|&v| lut[v as usize]).collect();
+                let mut encoded: Vec<u16> =
+                    if gamma == OutputGamma::Linear && exposure_stops.abs() < 1e-4 {
+                        image.data.clone()
+                    } else {
+                        let lut = build_output_lut_u16(gamma, gain);
+                        image.data.par_iter().map(|&v| lut[v as usize]).collect()
+                    };
+                if let Some((wm, wm_cfg)) = active_wm {
+                    composite_watermark_u16_rgb(
+                        &mut encoded,
+                        image.width,
+                        image.height,
+                        wm,
+                        wm_cfg,
+                    );
+                }
                 encoder
                     .write_image::<tiff::encoder::colortype::RGB16>(
                         image.width,
@@ -799,7 +836,20 @@ pub fn save_image(
                 message: e.to_string(),
             })?;
             let mut bytes = vec![0u8; image.data.len() * 2];
-            if passthrough_linear {
+            if let Some((wm, wm_cfg)) = active_wm {
+                let mut encoded: Vec<u16> =
+                    if gamma == OutputGamma::Linear && exposure_stops.abs() < 1e-4 {
+                        image.data.clone()
+                    } else {
+                        let lut = build_output_lut_u16(gamma, gain);
+                        image.data.par_iter().map(|&v| lut[v as usize]).collect()
+                    };
+                composite_watermark_u16_rgb(&mut encoded, image.width, image.height, wm, wm_cfg);
+                bytes
+                    .par_chunks_exact_mut(2)
+                    .zip(encoded.par_iter())
+                    .for_each(|(dst, &v)| dst.copy_from_slice(&v.to_be_bytes()));
+            } else if passthrough_linear {
                 bytes
                     .par_chunks_exact_mut(2)
                     .zip(image.data.par_iter())
@@ -820,7 +870,10 @@ pub fn save_image(
         }
         OutputFormat::Jpeg8 => {
             let lut = build_output_lut_u8(gamma, gain);
-            let bytes: Vec<u8> = image.data.par_iter().map(|&v| lut[v as usize]).collect();
+            let mut bytes: Vec<u8> = image.data.par_iter().map(|&v| lut[v as usize]).collect();
+            if let Some((wm, wm_cfg)) = active_wm {
+                composite_watermark_u8_rgb(&mut bytes, image.width, image.height, wm, wm_cfg);
+            }
             let img_buf: image::RgbImage =
                 image::ImageBuffer::from_raw(image.width, image.height, bytes).ok_or_else(|| {
                     TlError::ImageEncode {
@@ -1016,6 +1069,14 @@ impl FfmpegVideoWriter {
     }
 
     pub fn write_frame(&mut self, image: &LinearImage) -> Result<()> {
+        self.write_frame_with_watermark(image, None)
+    }
+
+    pub fn write_frame_with_watermark(
+        &mut self,
+        image: &LinearImage,
+        watermark: Option<(&LoadedWatermark, &WatermarkConfig)>,
+    ) -> Result<()> {
         if image.width != self.width || image.height != self.height {
             return Err(TlError::DimensionMismatch {
                 expected_w: self.width,
@@ -1031,14 +1092,27 @@ impl FfmpegVideoWriter {
         let lut = &self.lut_u16;
         let row_samples = (self.width as usize) * 3;
         let row_bytes = row_samples * 2;
-        self.frame_buf
-            .par_chunks_exact_mut(row_bytes)
-            .zip(image.data.par_chunks_exact(row_samples))
-            .for_each(|(dst_row, src_row)| {
-                for (dst, &v) in dst_row.as_chunks_mut::<2>().0.iter_mut().zip(src_row.iter()) {
-                    *dst = lut[v as usize].to_le_bytes();
-                }
-            });
+        if let Some((wm, wm_cfg)) = watermark.filter(|(_, c)| c.is_active()) {
+            let mut encoded: Vec<u16> = image.data.par_iter().map(|&v| lut[v as usize]).collect();
+            composite_watermark_u16_rgb(&mut encoded, self.width, self.height, wm, wm_cfg);
+            self.frame_buf
+                .par_chunks_exact_mut(row_bytes)
+                .zip(encoded.par_chunks_exact(row_samples))
+                .for_each(|(dst_row, src_row)| {
+                    for (dst, &v) in dst_row.as_chunks_mut::<2>().0.iter_mut().zip(src_row.iter()) {
+                        *dst = v.to_le_bytes();
+                    }
+                });
+        } else {
+            self.frame_buf
+                .par_chunks_exact_mut(row_bytes)
+                .zip(image.data.par_chunks_exact(row_samples))
+                .for_each(|(dst_row, src_row)| {
+                    for (dst, &v) in dst_row.as_chunks_mut::<2>().0.iter_mut().zip(src_row.iter()) {
+                        *dst = lut[v as usize].to_le_bytes();
+                    }
+                });
+        }
         let write_res = {
             let stdin = self
                 .stdin

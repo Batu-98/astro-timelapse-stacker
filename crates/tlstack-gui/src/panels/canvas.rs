@@ -339,10 +339,14 @@ impl TlStackApp {
             // Detected stars overlay
             if self.show_stars_overlay {
                 if let Some(cur) = &self.current_image {
-                    let sx = img_rect.width() / cur.width.max(1) as f32;
-                    let sy = img_rect.height() / cur.height.max(1) as f32;
+                    let inv_w = 1.0 / cur.width.max(1) as f32;
+                    let inv_h = 1.0 / cur.height.max(1) as f32;
                     for s in &self.preview_stars {
-                        let pos = egui::pos2(img_rect.left() + s.x * sx, img_rect.top() + s.y * sy);
+                        let (mx, my) = self.cfg.orientation.map_norm_point(s.x * inv_w, s.y * inv_h);
+                        let pos = egui::pos2(
+                            img_rect.left() + mx * img_rect.width(),
+                            img_rect.top() + my * img_rect.height(),
+                        );
                         painter.circle_stroke(
                             pos,
                             4.0,
@@ -360,6 +364,7 @@ impl TlStackApp {
                 if let Some(pointer) = resp.interact_pointer_pos() {
                     let nx = ((pointer.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
                     let ny = ((pointer.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
+                    let (src_nx, src_ny) = self.cfg.orientation.unmap_norm_point(nx, ny);
 
                     match self.tool {
                         CanvasTool::PaintSky | CanvasTool::EraseGround => {
@@ -370,8 +375,8 @@ impl TlStackApp {
                             }
                             if resp.clicked() || resp.dragged() {
                                 if let Some(mask) = &mut self.sky_mask {
-                                    let mx = nx * (mask.width - 1) as f32;
-                                    let my = ny * (mask.height - 1) as f32;
+                                    let mx = src_nx * (mask.width - 1) as f32;
+                                    let my = src_ny * (mask.height - 1) as f32;
                                     let r =
                                         self.brush_radius_norm * mask.width.max(mask.height) as f32;
                                     mask.paint_circle(mx, my, r, 0.65, paint_sky);
@@ -392,17 +397,19 @@ impl TlStackApp {
                                 if let (Some((x0, y0)), Some((x1, y1))) =
                                     (self.horizon_drag_start.take(), self.horizon_drag_cur.take())
                                 {
+                                    let (sx0, sy0) = self.cfg.orientation.unmap_norm_point(x0, y0);
+                                    let (sx1, sy1) = self.cfg.orientation.unmap_norm_point(x1, y1);
                                     self.push_mask_undo();
                                     if let Some(mask) = &mut self.sky_mask {
-                                        let dx = (x1 - x0).abs();
+                                        let dx = (sx1 - sx0).abs();
                                         let (yl, yr) = if dx > 0.01 {
-                                            let slope = (y1 - y0) / (x1 - x0);
-                                            let y_left = (y0 - slope * x0) * mask.height as f32;
+                                            let slope = (sy1 - sy0) / (sx1 - sx0);
+                                            let y_left = (sy0 - slope * sx0) * mask.height as f32;
                                             let y_right =
-                                                (y0 + slope * (1.0 - x0)) * mask.height as f32;
+                                                (sy0 + slope * (1.0 - sx0)) * mask.height as f32;
                                             (y_left, y_right)
                                         } else {
-                                            let ym = y1 * mask.height as f32;
+                                            let ym = sy1 * mask.height as f32;
                                             (ym, ym)
                                         };
                                         *mask = SkyMask::from_horizon_line(

@@ -3,12 +3,13 @@ use crate::calibration::{
     build_master_dark_from_paths, build_master_flat_from_paths, calibrate_bayer, calibrate_rgb,
     MasterDark, MasterFlat,
 };
+use crate::compute::{install_or_run, ComputeSettings};
 use crate::demosaic::demosaic_bayer;
 use crate::error::{Result, TlError};
 use crate::image_buf::{DecodedFrame, LinearImage, SkyMask};
 use crate::io::{
-    decode_frame, save_image, FfmpegVideoWriter, InputColorSpace, OutputFormat, OutputGamma,
-    VideoCodec,
+    decode_frame, save_image_with_watermark, FfmpegVideoWriter, InputColorSpace, OutputFormat,
+    OutputGamma, VideoCodec,
 };
 use crate::meteor::{
     build_clean_neighbor_bg, MeteorExportConfig, MeteorReport, MeteorTracker,
@@ -16,6 +17,8 @@ use crate::meteor::{
 use crate::stack::{stack_window, GroundMode, StackMode, StackParams};
 use crate::stars::{detect_stars, Star, StarDetectConfig};
 use crate::sysinfo::process_memory_mb;
+use crate::transform::Orientation;
+use crate::watermark::{LoadedWatermark, WatermarkConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -78,6 +81,15 @@ pub struct StackConfig {
     /// Optional bonus Photoshop-compatible Layered TIFF containing only frames with detected meteor/sky trails.
     #[serde(default)]
     pub meteor_export: Option<MeteorExportConfig>,
+    /// Non-destructive output orientation (applied on preview & export; never mutates source files).
+    #[serde(default)]
+    pub orientation: Orientation,
+    /// Optional output watermark composited in output gamma/sRGB space (straight-alpha).
+    #[serde(default)]
+    pub watermark: WatermarkConfig,
+    /// Runtime CPU thread budget and compute profile.
+    #[serde(default)]
+    pub compute: ComputeSettings,
 }
 
 impl Default for StackConfig {
@@ -99,6 +111,9 @@ impl Default for StackConfig {
             output_prefix: "stacked_".to_string(),
             video_export: None,
             meteor_export: None,
+            orientation: Orientation::IDENTITY,
+            watermark: WatermarkConfig::default(),
+            compute: ComputeSettings::default(),
         }
     }
 }
@@ -398,6 +413,16 @@ pub fn process_sequence_with_masters(
         std::fs::create_dir_all(output_dir)?;
     }
 
+    // Load optional watermark once for the entire sequence
+    let loaded_watermark: Option<LoadedWatermark> = if cfg.watermark.is_active() {
+        let wm_path = cfg.watermark.image_path.as_ref().expect("checked by is_active");
+        Some(LoadedWatermark::load_from_path(wm_path)?)
+    } else {
+        None
+    };
+    let wm_pair = loaded_watermark.as_ref().map(|wm| (wm, &cfg.watermark));
+    let worker_pool = cfg.compute.build_pool();
+
     // Ring buffer keeps only the active window's frames in memory!
     let ring_cap = if is_meteor_only {
         cfg.window_size.max(2).min(input_frames.len()) + 1
@@ -461,8 +486,9 @@ pub fn process_sequence_with_masters(
                 }
             }
 
-            let (image, dc_secs, dm_secs) =
-                decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg)?;
+            let (image, dc_secs, dm_secs) = install_or_run(worker_pool.as_ref(), || {
+                decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg)
+            })?;
             timings.decode_calibrate_secs += dc_secs;
             timings.demosaic_secs += dm_secs;
 
@@ -474,10 +500,13 @@ pub fn process_sequence_with_masters(
                     }
                     if let Some(vcfg) = &cfg.video_export {
                         let t_vw = Instant::now();
+                        let (vid_w, vid_h) = cfg
+                            .orientation
+                            .output_dimensions(image.width, image.height);
                         video_writer = Some(FfmpegVideoWriter::spawn(
                             &vcfg.output_path,
-                            image.width,
-                            image.height,
+                            vid_w,
+                            vid_h,
                             vcfg.fps,
                             vcfg.codec,
                             cfg.output_gamma,
@@ -511,7 +540,9 @@ pub fn process_sequence_with_masters(
             // Detect stars only AFTER image dimensions are verified against prepared_mask
             let t_sd = Instant::now();
             let stars = if cfg.window_size > 1 || cfg.meteor_export.is_some() {
-                detect_stars(&image, prepared_mask.as_ref(), &cfg.star_detect)
+                install_or_run(worker_pool.as_ref(), || {
+                    detect_stars(&image, prepared_mask.as_ref(), &cfg.star_detect)
+                })
             } else {
                 Vec::new()
             };
@@ -646,13 +677,15 @@ pub fn process_sequence_with_masters(
             }
         } else {
             let t_stack = Instant::now();
-            let stacked = stack_window(
-                &aligned_imgs,
-                &aligned_transforms,
-                aligned_ref_rel,
-                prepared_mask.as_ref(),
-                &cfg.stack,
-            );
+            let stacked = install_or_run(worker_pool.as_ref(), || {
+                stack_window(
+                    &aligned_imgs,
+                    &aligned_transforms,
+                    aligned_ref_rel,
+                    prepared_mask.as_ref(),
+                    &cfg.stack,
+                )
+            });
             timings.stack_secs += t_stack.elapsed().as_secs_f64();
 
             if let Some(tracker) = meteor_tracker.as_mut() {
@@ -695,6 +728,14 @@ pub fn process_sequence_with_masters(
             }
 
             let t_write = Instant::now();
+            let oriented_owned = if cfg.orientation.is_identity() {
+                None
+            } else {
+                Some(install_or_run(worker_pool.as_ref(), || {
+                    cfg.orientation.apply_to_image(&stacked)
+                }))
+            };
+            let export_img = oriented_owned.as_ref().unwrap_or(&stacked);
             if cfg.write_sequence {
                 let fname = format!(
                     "{}{:05}.{}",
@@ -703,18 +744,23 @@ pub fn process_sequence_with_masters(
                     cfg.output_format.extension()
                 );
                 let out_path = output_dir.join(fname);
-                save_image(
-                    &stacked,
-                    &out_path,
-                    cfg.output_format,
-                    cfg.output_gamma,
-                    cfg.exposure_stops,
-                )?;
+                install_or_run(worker_pool.as_ref(), || {
+                    save_image_with_watermark(
+                        export_img,
+                        &out_path,
+                        cfg.output_format,
+                        cfg.output_gamma,
+                        cfg.exposure_stops,
+                        wm_pair,
+                    )
+                })?;
                 output_paths.push(out_path);
             }
 
             if let Some(vw) = video_writer.as_mut() {
-                vw.write_frame(&stacked)?;
+                install_or_run(worker_pool.as_ref(), || {
+                    vw.write_frame_with_watermark(export_img, wm_pair)
+                })?;
             }
             timings.write_secs += t_write.elapsed().as_secs_f64();
         }

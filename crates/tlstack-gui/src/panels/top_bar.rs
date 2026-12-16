@@ -32,6 +32,13 @@ impl TlStackApp {
 
                 ui.menu_button("File", |ui| self.file_menu(ui));
                 ui.menu_button("View", |ui| self.view_menu(ui));
+                if ui
+                    .button("Settings")
+                    .on_hover_text("Program Settings (CPU profile, thread limit, proxy cache)")
+                    .clicked()
+                {
+                    self.show_settings = !self.show_settings;
+                }
                 ui.menu_button("Help", |ui| self.help_menu(ui));
                 ui.separator();
 
@@ -72,6 +79,7 @@ impl TlStackApp {
         });
         self.show_about_window(ctx);
         self.show_shortcuts_window(ctx);
+        self.show_settings_window(ctx);
     }
 
     fn file_menu(&mut self, ui: &mut egui::Ui) {

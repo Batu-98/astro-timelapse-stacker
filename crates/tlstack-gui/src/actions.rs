@@ -14,14 +14,16 @@ impl TlStackApp {
         if self.last_viewport_size.x <= 1.0 || self.last_viewport_size.y <= 1.0 {
             return None;
         }
+        let (ow, oh) = self.cfg.orientation.output_dimensions(img.width, img.height);
         let ppp = ctx.pixels_per_point();
-        let sx = (self.last_viewport_size.x * ppp) / (img.width.max(1) as f32);
-        let sy = (self.last_viewport_size.y * ppp) / (img.height.max(1) as f32);
+        let sx = (self.last_viewport_size.x * ppp) / (ow.max(1) as f32);
+        let sy = (self.last_viewport_size.y * ppp) / (oh.max(1) as f32);
         Some(sx.min(sy))
     }
 
     pub(crate) fn build_effective_config_for_output(&self, out_dir: Option<&std::path::Path>) -> StackConfig {
         let mut cfg = self.to_stack_preset().to_stack_config(out_dir);
+        cfg.compute = self.compute;
         if self.meteor_align_to_ref && self.meteor_use_current_ref {
             if let Some(ref mut mcfg) = cfg.meteor_export {
                 let active_ref = if self
@@ -95,6 +97,8 @@ impl TlStackApp {
         self.meteor_align_to_ref = p.meteor_align_to_ref;
         self.meteor_filename = p.meteor_filename.clone();
         self.mask_tex_dirty = true;
+        self.textures_dirty = true;
+        self.watermark_cache_path = None;
         self.baseline_preset = self.to_stack_preset();
     }
 
@@ -263,6 +267,8 @@ impl TlStackApp {
             recent: self.recent.clone(),
             open_section: self.open_section,
             baseline_preset: Some(self.baseline_preset.clone()),
+            compute: self.compute,
+            auto_preview: self.auto_preview,
         }
     }
 
@@ -296,6 +302,8 @@ impl TlStackApp {
         self.mask_tex = None;
         self.textures_dirty = false;
         self.mask_tex_dirty = false;
+        self.pending_preview_since = None;
+        self.stage_cache.clear();
         self.sky_mask = None;
         self.mask_undo_stack.clear();
         self.mask_untouched_undo.clear();
@@ -1052,12 +1060,86 @@ impl TlStackApp {
         }
     }
 
+    /// Schedule a debounced (~180 ms) proxy preview refresh when `Auto` is enabled,
+    /// or mark a pending refresh waiting for manual `Refresh` when `Auto` is off.
+    pub(crate) fn schedule_preview_refresh(&mut self) {
+        self.pending_preview_since = Some(self.now);
+    }
+
+    /// Force an immediate preview refresh with all active settings.
+    pub(crate) fn refresh_preview_now(&mut self) {
+        self.pending_preview_since = None;
+        self.textures_dirty = true;
+        self.mask_tex_dirty = true;
+    }
+
+    fn resolve_loaded_watermark(&mut self) -> Option<Arc<LoadedWatermark>> {
+        if !self.cfg.watermark.is_active() {
+            return None;
+        }
+        let path = self.cfg.watermark.image_path.as_ref()?.clone();
+        if self.watermark_cache_path.as_ref() == Some(&path) {
+            return self.watermark_cache_img.clone();
+        }
+        self.watermark_cache_path = Some(path.clone());
+        match LoadedWatermark::load_from_path(&path) {
+            Ok(loaded) => {
+                let arc = Arc::new(loaded);
+                self.watermark_cache_img = Some(Arc::clone(&arc));
+                Some(arc)
+            }
+            Err(e) => {
+                self.watermark_cache_img = None;
+                self.notify(ToastKind::Warning, format!("Watermark load failed: {e}"));
+                None
+            }
+        }
+    }
+
+    fn get_or_build_oriented_proxy(
+        &mut self,
+        stage: StageId,
+        frame_tag: u64,
+        source: &LinearImage,
+    ) -> Arc<LinearImage> {
+        let max_dim = self.compute.effective_proxy_max_dim();
+        let orient = self.cfg.orientation;
+        let orient_key = hash_stage_key(&(stage, frame_tag, max_dim, orient));
+        if let Some(hit) = self.stage_cache.get(StageId::OrientedProxy, orient_key) {
+            return hit;
+        }
+        let base_key = hash_stage_key(&(stage, frame_tag, max_dim));
+        let base_proxy = if let Some(hit) = self.stage_cache.get(stage, base_key) {
+            hit
+        } else {
+            let ds = Arc::new(downsample_proxy(source, max_dim));
+            self.stage_cache.insert(stage, base_key, Arc::clone(&ds));
+            ds
+        };
+        let oriented = if orient.is_identity() {
+            base_proxy
+        } else {
+            Arc::new(orient.apply_to_image(&base_proxy))
+        };
+        self.stage_cache
+            .insert(StageId::OrientedProxy, orient_key, Arc::clone(&oriented));
+        oriented
+    }
+
     pub(crate) fn rebuild_textures_if_needed(&mut self, ctx: &egui::Context) {
-        const MAX_TEX: u32 = 1600;
         if self.textures_dirty {
             self.textures_dirty = false;
-            if let Some(img) = &self.current_image {
-                let (w, h, rgb) = img.to_srgb_u8_preview(MAX_TEX, self.preview_exposure);
+            let max_dim = self.compute.effective_proxy_max_dim();
+            let wm_loaded = self.resolve_loaded_watermark();
+            let wm_cfg = self.cfg.watermark.clone();
+            let frame_tag = hash_stage_key(&(self.session_id, self.current_frame_idx));
+
+            if let Some(img) = self.current_image.clone() {
+                let proxy = self.get_or_build_oriented_proxy(StageId::DecodedProxy, frame_tag, &img);
+                let (w, h, mut rgb) = proxy.to_srgb_u8_preview(max_dim, self.preview_exposure);
+                if let Some(ref wm) = wm_loaded {
+                    composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg);
+                }
                 let color_img = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
                 self.orig_tex = Some(ctx.load_texture(
                     "orig_frame",
@@ -1065,8 +1147,13 @@ impl TlStackApp {
                     egui::TextureOptions::LINEAR,
                 ));
             }
-            if let Some(stk) = &self.stacked_preview {
-                let (w, h, rgb) = stk.to_srgb_u8_preview(MAX_TEX, self.preview_exposure);
+            if let Some(stk) = self.stacked_preview.clone() {
+                let stack_tag = hash_stage_key(&(frame_tag, stk.width, stk.height, stk.data.first().copied().unwrap_or(0)));
+                let proxy = self.get_or_build_oriented_proxy(StageId::StackedProxy, stack_tag, &stk);
+                let (w, h, mut rgb) = proxy.to_srgb_u8_preview(max_dim, self.preview_exposure);
+                if let Some(ref wm) = wm_loaded {
+                    composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg);
+                }
                 let color_img = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
                 self.stacked_tex = Some(ctx.load_texture(
                     "stacked_frame",
@@ -1092,9 +1179,11 @@ impl TlStackApp {
                         rgba[base + 3] = (a.clamp(0.0, 1.0) * 85.0) as u8;
                     }
                 }
+                let (oriented_rgba, ow, oh) =
+                    self.cfg.orientation.apply_to_rgba8(&rgba, mask.width, mask.height);
                 let ci = egui::ColorImage::from_rgba_unmultiplied(
-                    [mask.width as usize, mask.height as usize],
-                    &rgba,
+                    [ow as usize, oh as usize],
+                    &oriented_rgba,
                 );
                 self.mask_tex = Some(ctx.load_texture(
                     "sky_mask",

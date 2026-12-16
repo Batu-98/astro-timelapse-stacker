@@ -53,7 +53,101 @@ impl TlStackApp {
                         self.preview_exposure = 0.0;
                     }
                     if r.changed() || r.double_clicked() {
+                        self.schedule_preview_refresh();
+                    }
+                    ui.separator();
+
+                    // Auto (debounced proxy toggle) & Refresh
+                    let auto_tip = if self.auto_preview {
+                        "Auto preview ON (~180 ms debounced proxy updates). Click to switch to manual Refresh."
+                    } else {
+                        "Auto preview OFF (changes wait until you click Refresh)."
+                    };
+                    let auto_btn = ui
+                        .selectable_label(self.auto_preview, "Auto")
+                        .on_hover_text(auto_tip);
+                    if auto_btn.clicked() {
+                        self.auto_preview = !self.auto_preview;
+                        if self.auto_preview && self.pending_preview_since.is_some() {
+                            self.refresh_preview_now();
+                        }
+                    }
+                    let has_pending = self.pending_preview_since.is_some() && !self.auto_preview;
+                    if icon_button(
+                        ui,
+                        ph::ARROWS_CLOCKWISE,
+                        "Refresh preview now (rebuilds proxy with all active settings)",
+                        has_pending,
+                    )
+                    .clicked()
+                    {
+                        self.refresh_preview_now();
+                    }
+                    ui.separator();
+
+                    // Non-destructive Orientation buttons (90° CCW, 90° CW, Flip H, Flip V)
+                    let mut orient_changed = false;
+                    if icon_button(
+                        ui,
+                        ph::ARROW_COUNTER_CLOCKWISE,
+                        "Rotate 90° CCW (non-destructive; never modifies source file)",
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.cfg.orientation.rotate_ccw();
+                        orient_changed = true;
+                    }
+                    if icon_button(
+                        ui,
+                        ph::ARROW_CLOCKWISE,
+                        "Rotate 90° CW (non-destructive; never modifies source file)",
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.cfg.orientation.rotate_cw();
+                        orient_changed = true;
+                    }
+                    if icon_button(
+                        ui,
+                        ph::FLIP_HORIZONTAL,
+                        "Flip horizontal (non-destructive)",
+                        self.cfg.orientation.flip_h,
+                    )
+                    .clicked()
+                    {
+                        self.cfg.orientation.toggle_flip_h();
+                        orient_changed = true;
+                    }
+                    if icon_button(
+                        ui,
+                        ph::FLIP_VERTICAL,
+                        "Flip vertical (non-destructive)",
+                        self.cfg.orientation.flip_v,
+                    )
+                    .clicked()
+                    {
+                        self.cfg.orientation.toggle_flip_v();
+                        orient_changed = true;
+                    }
+                    if orient_changed {
                         self.textures_dirty = true;
+                        self.mask_tex_dirty = true;
+                        self.pending_preview_since = None;
+                    }
+                    if !self.cfg.orientation.is_identity() {
+                        let summary = self.cfg.orientation.summary();
+                        if ui
+                            .small_button(&summary)
+                            .on_hover_text("Click to reset orientation to Original")
+                            .clicked()
+                        {
+                            self.cfg.orientation.reset();
+                            self.textures_dirty = true;
+                            self.mask_tex_dirty = true;
+                            self.pending_preview_since = None;
+                        }
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

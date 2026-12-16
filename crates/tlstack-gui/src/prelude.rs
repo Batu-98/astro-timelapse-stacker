@@ -10,12 +10,16 @@ pub(crate) use std::sync::{mpsc, Arc, Condvar, Mutex};
 pub(crate) use std::time::{Duration, Instant};
 pub(crate) use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 pub(crate) use tlstack_core::{
-    build_master_dark_from_paths, build_master_flat_from_paths, decode_frame,
-    discover_frames_in_dir, plan_windows, preview_single_window_with_masters, process_memory_mb,
-    process_sequence_with_masters, save_image, DecodedFrame, EdgeHandling, GroundMode,
-    InputColorSpace, LinearImage, MasterDark, MasterFlat, MeteorCoordMode, MeteorSensitivity,
-    OutputFormat, OutputGamma, PresetStackMode, PreviewResult, ProcessMemoryMb, ProgressUpdate,
-    RunReport, SkyMask, StackConfig, StackPreset, Star, VideoCodec,
+    build_master_dark_from_paths, build_master_flat_from_paths, composite_watermark_u8_rgb,
+    decode_frame, delete_watermark_preset, discover_frames_in_dir, downsample_proxy,
+    hash_stage_key, list_watermark_presets, plan_windows, preview_single_window_with_masters,
+    process_memory_mb, process_sequence_with_masters, save_image, save_watermark_preset,
+    watermark_presets_dir, ComputeSettings, DecodedFrame, EdgeHandling, GroundMode,
+    InputColorSpace, LinearImage, LoadedWatermark, MasterDark, MasterFlat, MeteorCoordMode,
+    MeteorSensitivity, Orientation, OutputFormat, OutputGamma, PerformanceProfile,
+    PresetStackMode, PreviewResult, ProcessMemoryMb, ProgressUpdate, RunReport, SkyMask,
+    StackConfig, StackPreset, StageCache, StageId, Star, VideoCodec, WatermarkAnchor,
+    WatermarkConfig, WatermarkPreset,
 };
 
 pub(crate) use crate::app::TlStackApp;

@@ -100,6 +100,22 @@ pub(crate) struct TlStackApp {
     pub(crate) show_shortcuts: bool,
     /// About window visibility.
     pub(crate) show_about: bool,
+    /// Program Settings window visibility (opened from top menu bar).
+    pub(crate) show_settings: bool,
+    /// Performance profile, thread override, proxy resolution and StageCache budget.
+    pub(crate) compute: ComputeSettings,
+    /// Proxy-only LRU StageCache (never holds full-resolution batch frames).
+    pub(crate) stage_cache: StageCache,
+    /// Automatic debounced (~180 ms) proxy preview updates when display/watermark controls change.
+    pub(crate) auto_preview: bool,
+    /// Timestamp (`self.now`) when a debounced preview refresh was last requested.
+    pub(crate) pending_preview_since: Option<f64>,
+    /// Cached decoded watermark image for instant preview compositing.
+    pub(crate) watermark_cache_path: Option<PathBuf>,
+    pub(crate) watermark_cache_img: Option<Arc<LoadedWatermark>>,
+    /// Saved watermark presets loaded from the user config directory.
+    pub(crate) watermark_presets: Vec<WatermarkPreset>,
+    pub(crate) watermark_preset_name: String,
     /// Open accordion card in the left panel (`None` = all collapsed).
     pub(crate) open_section: Option<crate::panels::sidebar::Section>,
     /// True while the sky mask is still the untouched all-sky default (cached; never scan the mask per frame).
@@ -210,6 +226,15 @@ impl TlStackApp {
             baseline_preset: StackPreset::default(),
             show_shortcuts: false,
             show_about: false,
+            show_settings: false,
+            compute: ComputeSettings::default(),
+            stage_cache: StageCache::new(ComputeSettings::default().effective_cache_budget_mb()),
+            auto_preview: true,
+            pending_preview_since: None,
+            watermark_cache_path: None,
+            watermark_cache_img: None,
+            watermark_presets: Vec::new(),
+            watermark_preset_name: String::new(),
             open_section: Some(crate::panels::sidebar::Section::Sequence),
             mask_untouched: true,
             recent: RecentList::default(),
@@ -239,6 +264,7 @@ impl TlStackApp {
         Self::spawn_frame_loader_worker(Arc::clone(&frame_loader_slot), tx.clone());
 
         let mut app = Self::with_defaults(tx, rx, frame_loader_slot);
+        app.watermark_presets = list_watermark_presets();
 
         if let Some(storage) = cc.storage {
             if let Some(saved) = eframe::get_value::<PersistedGuiState>(storage, eframe::APP_KEY) {
@@ -270,6 +296,10 @@ impl TlStackApp {
             self.baseline_preset = keep;
         }
         self.theme = saved.theme;
+        self.compute = saved.compute;
+        self.stage_cache
+            .set_budget_mb(self.compute.effective_cache_budget_mb());
+        self.auto_preview = saved.auto_preview;
         self.open_section = saved.open_section;
         self.recent = saved.recent.clone();
         if self.recent.entries().is_empty() {
@@ -336,6 +366,20 @@ impl eframe::App for TlStackApp {
                 self.load_input_dir(first.clone());
             } else if let Some(parent) = first.parent() {
                 self.load_input_dir(parent.to_path_buf());
+            }
+        }
+
+        // Debounced (~180 ms) automatic proxy preview refresh when Auto mode is enabled
+        if self.auto_preview {
+            if let Some(since) = self.pending_preview_since {
+                let elapsed = self.now - since;
+                if elapsed >= 0.18 {
+                    self.pending_preview_since = None;
+                    self.textures_dirty = true;
+                } else {
+                    let wait_ms = ((0.18 - elapsed) * 1000.0).ceil().max(16.0) as u64;
+                    ctx.request_repaint_after(Duration::from_millis(wait_ms));
+                }
             }
         }
 

@@ -1,0 +1,139 @@
+//! Program Settings modal window opened from the top menu bar.
+//! Controls CPU performance profile, manual thread override, and Proxy StageCache limits.
+//! (GPU backend options are intentionally hidden until Faz 5 / v0.5.0.)
+
+use crate::prelude::*;
+use crate::ui::icons::ph;
+use crate::ui::theme::palette;
+use crate::ui::widgets::*;
+use egui::RichText;
+
+impl TlStackApp {
+    pub(crate) fn show_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = self.show_settings;
+        let mut close_clicked = false;
+        let total_cores = ComputeSettings::available_cores();
+        egui::Window::new(format!("{}  Program Settings", ph::GEAR))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let p = palette(ui.visuals());
+
+                sub_header(ui, "CPU & Threading");
+                ui.label(RichText::new("Performance profile").weak());
+                let prev_profile = self.compute.profile;
+                segmented(
+                    ui,
+                    &mut self.compute.profile,
+                    &[
+                        (PerformanceProfile::Eco, "Eco (40%)"),
+                        (PerformanceProfile::Balanced, "Balanced (75%)"),
+                        (PerformanceProfile::Max, "Max (100%)"),
+                    ],
+                );
+                if self.compute.profile != prev_profile {
+                    self.compute.manual_threads = None;
+                }
+
+                let mut use_manual = self.compute.manual_threads.is_some();
+                if toggle_row(ui, "Manual worker thread limit", &mut use_manual).changed() {
+                    if use_manual {
+                        self.compute.manual_threads = Some(self.compute.effective_threads());
+                    } else {
+                        self.compute.manual_threads = None;
+                    }
+                }
+                if let Some(ref mut manual) = self.compute.manual_threads {
+                    slider_row(
+                        ui,
+                        "Worker threads",
+                        manual,
+                        1..=total_cores.max(1),
+                        "",
+                        Some("Caps parallel worker threads so the UI stays responsive during batch runs"),
+                    );
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Active worker pool: {} / {} logical CPU cores",
+                        self.compute.effective_threads(),
+                        total_cores
+                    ))
+                    .small()
+                    .color(p.muted),
+                );
+
+                ui.add_space(6.0);
+                sub_header(ui, "Interactive Proxy Preview & Cache");
+                let prev_dim = self.compute.proxy_max_dim;
+                slider_row(
+                    ui,
+                    "Proxy resolution",
+                    &mut self.compute.proxy_max_dim,
+                    600..=1600,
+                    " px",
+                    Some("Longest edge for interactive Proxy previews (batch export always runs at full native resolution)"),
+                );
+                if self.compute.proxy_max_dim != prev_dim {
+                    self.stage_cache.clear();
+                    self.textures_dirty = true;
+                }
+
+                let prev_budget = self.compute.cache_budget_mb;
+                slider_row(
+                    ui,
+                    "Proxy cache budget",
+                    &mut self.compute.cache_budget_mb,
+                    64..=1024,
+                    " MB",
+                    Some("LRU memory budget for Proxy stage caching (never holds full-resolution batch frames)"),
+                );
+                if self.compute.cache_budget_mb != prev_budget {
+                    self.stage_cache.set_budget_mb(self.compute.effective_cache_budget_mb());
+                }
+
+                let stats = self.stage_cache.stats();
+                ui.horizontal(|ui| {
+                    let used_mb = stats.bytes_used as f64 / (1024.0 * 1024.0);
+                    let budget_mb = stats.budget_bytes as f64 / (1024.0 * 1024.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Cache: {} entries · {:.1} / {:.0} MB · {} hits / {} misses",
+                            stats.entries, used_mb, budget_mb, stats.hits, stats.misses
+                        ))
+                        .small()
+                        .color(p.faint),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Clear Cache").clicked() {
+                            self.stage_cache.clear();
+                            self.notify(ToastKind::Info, "Cleared Proxy StageCache.");
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Reset to Defaults").clicked() {
+                        self.compute = ComputeSettings::default();
+                        self.stage_cache.set_budget_mb(self.compute.effective_cache_budget_mb());
+                        self.stage_cache.clear();
+                        self.textures_dirty = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+        self.show_settings = open && !close_clicked;
+    }
+}

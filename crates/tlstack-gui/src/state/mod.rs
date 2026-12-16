@@ -22,6 +22,10 @@ pub(crate) struct PersistedGuiState {
     pub(crate) recent: RecentList,
     /// Preset the settings were last applied from, so the "modified" mark survives a restart.
     pub(crate) baseline_preset: Option<StackPreset>,
+    /// Performance profile, thread override, proxy size and StageCache budget.
+    pub(crate) compute: ComputeSettings,
+    /// Automatic debounced proxy preview updates when controls change.
+    pub(crate) auto_preview: bool,
 }
 
 impl Default for PersistedGuiState {
@@ -42,6 +46,8 @@ impl Default for PersistedGuiState {
             open_section: Some(crate::panels::sidebar::Section::Sequence),
             recent: RecentList::default(),
             baseline_preset: None,
+            compute: ComputeSettings::default(),
+            auto_preview: true,
         }
     }
 }

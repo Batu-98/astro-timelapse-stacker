@@ -1,10 +1,13 @@
 use crate::align::AlignConfig;
+use crate::compute::ComputeSettings;
 use crate::error::{Result, TlError};
 use crate::io::{InputColorSpace, OutputFormat, OutputGamma, VideoCodec};
 use crate::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
 use crate::pipeline::{EdgeHandling, StackConfig, VideoExportConfig};
 use crate::stack::{GroundMode, StackMode, StackParams};
 use crate::stars::StarDetectConfig;
+use crate::transform::Orientation;
+use crate::watermark::WatermarkConfig;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -55,6 +58,8 @@ pub struct StackPreset {
     pub meteor_sensitivity: MeteorSensitivity,
     pub meteor_align_to_ref: bool,
     pub meteor_filename: String,
+    pub orientation: Orientation,
+    pub watermark: WatermarkConfig,
 }
 
 impl Default for StackPreset {
@@ -149,6 +154,8 @@ impl StackPreset {
             meteor_sensitivity,
             meteor_align_to_ref,
             meteor_filename,
+            orientation: cfg.orientation,
+            watermark: cfg.watermark.clone(),
         }
     }
 
@@ -249,6 +256,9 @@ impl StackPreset {
             output_prefix: self.output_prefix.clone(),
             video_export,
             meteor_export,
+            orientation: self.orientation,
+            watermark: self.watermark.clone(),
+            compute: ComputeSettings::default(),
         }
     }
 

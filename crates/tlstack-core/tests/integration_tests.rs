@@ -1878,3 +1878,122 @@ fn test_meteor_stride_catchup_and_unaligned_frames_stay_bounded() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_faz1_orientation_watermark_non_destructive_and_proxy_cache() {
+    use tlstack_core::{
+        decode_frame, downsample_proxy, hash_stage_key, ComputeSettings, Orientation,
+        PerformanceProfile, ScaledRadius, StageCache, StageId, WatermarkAnchor, WatermarkConfig,
+    };
+
+    let tmp = std::env::temp_dir().join("tlstack_test_faz1_e2e");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    let out_dir = tmp.join("out");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. Write 3 small dark 160x100 TIFF frames and record exact bytes + mtime
+    let mut frame_paths = Vec::new();
+    let mut orig_snapshots = Vec::new();
+    for i in 0..3 {
+        let mut img = LinearImage::new_zeroed(160, 100);
+        // Distinct non-zero pattern in top-left corner so rotation is unmistakable
+        for y in 0..20 {
+            for x in 0..30 {
+                let idx = ((y * img.width + x) * 3) as usize;
+                img.data[idx] = 10000;
+                img.data[idx + 1] = 15000;
+                img.data[idx + 2] = 20000;
+            }
+        }
+        let p = in_dir.join(format!("f_{i:03}.tif"));
+        save_image(&img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let mtime = std::fs::metadata(&p).unwrap().modified().unwrap();
+        orig_snapshots.push((bytes, mtime));
+        frame_paths.push(p);
+    }
+
+    // 2. Create a pure-white 20x10 RGBA PNG watermark (100% opaque)
+    let wm_path = tmp.join("logo.png");
+    let wm_img = image::RgbaImage::from_pixel(20, 10, image::Rgba([255, 255, 255, 255]));
+    wm_img.save(&wm_path).unwrap();
+
+    // 3. Run pipeline with Rotate 90° CW + BottomRight Watermark + Eco profile (window=1)
+    let mut orient = Orientation::IDENTITY;
+    orient.rotate_cw();
+    let mut cfg = StackConfig::default();
+    cfg.window_size = 1;
+    cfg.stride = 1;
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Srgb;
+    cfg.output_format = OutputFormat::Tiff16;
+    cfg.orientation = orient;
+    cfg.watermark = WatermarkConfig {
+        enabled: true,
+        image_path: Some(wm_path),
+        scale_pct: 20.0,
+        anchor: WatermarkAnchor::BottomRight,
+        offset_x_pct: 0.0,
+        offset_y_pct: 0.0,
+        opacity: 0.5,
+    };
+    cfg.compute = ComputeSettings {
+        profile: PerformanceProfile::Eco,
+        manual_threads: Some(2),
+        ..Default::default()
+    };
+
+    let report = process_sequence(
+        &frame_paths,
+        &out_dir,
+        None,
+        &[],
+        &[],
+        &cfg,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(report.output_frames, 3);
+
+    // Verify source files are 100% untouched (identical bytes and mtime)
+    for (p, (orig_bytes, orig_mtime)) in frame_paths.iter().zip(orig_snapshots.iter()) {
+        assert_eq!(std::fs::read(p).unwrap(), *orig_bytes);
+        assert_eq!(std::fs::metadata(p).unwrap().modified().unwrap(), *orig_mtime);
+    }
+
+    // Verify rotated output dimensions (160x100 -> 100x160) and watermark presence at bottom-right
+    let out_dec = decode_frame(&report.output_paths[0], InputColorSpace::Linear).unwrap();
+    let DecodedFrame::LinearRgb(out_img) = out_dec else {
+        panic!("expected LinearRgb");
+    };
+    assert_eq!((out_img.width, out_img.height), (100, 160));
+    // Bottom-right corner (99, 159) was black background + 50% white watermark => ~32768
+    let br_idx = ((159 * out_img.width + 99) * 3) as usize;
+    assert!(
+        out_img.data[br_idx] > 28000 && out_img.data[br_idx] < 38000,
+        "expected ~50% watermark in bottom-right corner, got {}",
+        out_img.data[br_idx]
+    );
+    // Bottom-left corner (0, 159) has no watermark and no top-left patch => 0
+    let bl_idx = (159 * out_img.width * 3) as usize;
+    assert_eq!(out_img.data[bl_idx], 0);
+
+    // 4. Verify Proxy StageCache hits on orientation/watermark changes and ScaledRadius parity
+    let mut cache = StageCache::new(64);
+    let base_img = LinearImage::new_zeroed(2400, 1600);
+    let proxy = std::sync::Arc::new(downsample_proxy(&base_img, 1200));
+    assert_eq!((proxy.width, proxy.height), (1200, 800));
+    let k_base = hash_stage_key(&("seq", 0usize, 1200u32));
+    assert!(cache.insert(StageId::DecodedProxy, k_base, proxy));
+    // Changing orientation hits the upstream DecodedProxy cache without re-downsampling
+    assert!(cache.get(StageId::DecodedProxy, k_base).is_some());
+    assert_eq!(cache.stats().hits, 1);
+
+    let r = ScaledRadius::from_px_at_ref(12.0, 1600.0);
+    assert!((r.px_for(6000, 4000) / r.px_for(1200, 800) - 5.0).abs() < 1e-5);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -4,9 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 use tlstack_core::{
-    discover_frames_in_dir, process_sequence, save_image, EdgeHandling, GroundMode,
-    InputColorSpace, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity, OutputFormat,
-    OutputGamma, PresetStackMode, SkyMask, StackPreset, VideoCodec, VideoExportConfig,
+    discover_frames_in_dir, load_watermark_preset, process_sequence, save_image, EdgeHandling,
+    GroundMode, InputColorSpace, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity,
+    Orientation, OutputFormat, OutputGamma, PerformanceProfile, PresetStackMode, SkyMask,
+    StackPreset, VideoCodec, VideoExportConfig, WatermarkAnchor,
 };
 
 #[derive(Parser)]
@@ -148,6 +149,46 @@ enum Commands {
         /// Shorthand: scan for meteor trails without writing stacked sequence frames
         #[arg(long)]
         meteor_only: bool,
+
+        /// Non-destructive output rotation in clockwise degrees (0, 90, 180, 270)
+        #[arg(long)]
+        rotate: Option<u16>,
+
+        /// Non-destructive horizontal flip applied to output
+        #[arg(long)]
+        flip_h: bool,
+
+        /// Non-destructive vertical flip applied to output
+        #[arg(long)]
+        flip_v: bool,
+
+        /// Optional watermark image path (.png, .jpg, .webp) composited in output gamma space
+        #[arg(long)]
+        watermark: Option<PathBuf>,
+
+        /// Load a saved watermark preset by name from the user config directory
+        #[arg(long)]
+        watermark_preset: Option<String>,
+
+        /// Watermark width as percentage of output width (1..100, default: 12)
+        #[arg(long)]
+        watermark_scale: Option<f32>,
+
+        /// Watermark opacity (0.0..1.0, default: 0.75)
+        #[arg(long)]
+        watermark_opacity: Option<f32>,
+
+        /// Watermark anchor position (tl, tc, tr, ml, center, mr, bl, bc, br; default: br)
+        #[arg(long)]
+        watermark_anchor: Option<String>,
+
+        /// CPU performance profile (eco=40%, balanced=75%, max=100%)
+        #[arg(long, value_enum)]
+        profile: Option<ProfileArg>,
+
+        /// Optional manual worker thread count override
+        #[arg(long)]
+        threads: Option<usize>,
     },
 
     /// Generate a realistic synthetic night-sky timelapse dataset for testing
@@ -228,6 +269,13 @@ enum MeteorSensitivityArg {
 enum MeteorAlignArg {
     Original,
     Reference,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ProfileArg {
+    Eco,
+    Balanced,
+    Max,
 }
 
 fn main() -> ExitCode {
@@ -311,6 +359,16 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             meteor_align,
             meteor_ref_frame,
             meteor_only,
+            rotate,
+            flip_h,
+            flip_v,
+            watermark,
+            watermark_preset,
+            watermark_scale,
+            watermark_opacity,
+            watermark_anchor,
+            profile,
+            threads,
         } => {
             let mut active_preset = match preset {
                 Some(ref p) => StackPreset::load_from_file(p)?,
@@ -428,12 +486,64 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                 }
             }
 
+            if let Some(deg) = rotate {
+                if !matches!(deg, 0 | 90 | 180 | 270) {
+                    return Err(tlstack_core::TlError::InvalidConfig(format!(
+                        "--rotate must be 0, 90, 180, or 270 (got {deg})"
+                    )));
+                }
+                active_preset.orientation = Orientation::from_degrees_and_flips(
+                    deg,
+                    active_preset.orientation.flip_h,
+                    active_preset.orientation.flip_v,
+                );
+            }
+            if flip_h {
+                active_preset.orientation.toggle_flip_h();
+            }
+            if flip_v {
+                active_preset.orientation.toggle_flip_v();
+            }
+            if let Some(ref wp_name) = watermark_preset {
+                let loaded = load_watermark_preset(wp_name)?;
+                active_preset.watermark = loaded.config;
+                active_preset.watermark.enabled = true;
+            }
+            if let Some(ref wm_path) = watermark {
+                active_preset.watermark.enabled = true;
+                active_preset.watermark.image_path = Some(wm_path.clone());
+            }
+            if let Some(ws) = watermark_scale {
+                active_preset.watermark.scale_pct = ws.clamp(1.0, 100.0);
+            }
+            if let Some(wo) = watermark_opacity {
+                active_preset.watermark.opacity = wo.clamp(0.0, 1.0);
+            }
+            if let Some(ref wa) = watermark_anchor {
+                let parsed = WatermarkAnchor::parse(wa).ok_or_else(|| {
+                    tlstack_core::TlError::InvalidConfig(format!(
+                        "Unknown --watermark-anchor '{wa}' (use tl/tc/tr/ml/center/mr/bl/bc/br)"
+                    ))
+                })?;
+                active_preset.watermark.anchor = parsed;
+            }
+
             if let Some(save_path) = save_preset {
                 active_preset.save_to_file(&save_path)?;
                 println!("Saved preset to {}", save_path.display());
             }
 
             let mut cfg = active_preset.to_stack_config(Some(&output));
+            if let Some(prof) = profile {
+                cfg.compute.profile = match prof {
+                    ProfileArg::Eco => PerformanceProfile::Eco,
+                    ProfileArg::Balanced => PerformanceProfile::Balanced,
+                    ProfileArg::Max => PerformanceProfile::Max,
+                };
+            }
+            if let Some(t) = threads {
+                cfg.compute.manual_threads = Some(t.max(1));
+            }
             if let Some(vpath) = video {
                 cfg.video_export = Some(VideoExportConfig {
                     output_path: vpath,

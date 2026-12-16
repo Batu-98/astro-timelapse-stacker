@@ -1,5 +1,7 @@
 pub mod align;
+pub mod cache;
 pub mod calibration;
+pub mod compute;
 pub mod demosaic;
 pub mod error;
 pub mod image_buf;
@@ -12,18 +14,25 @@ pub mod stack;
 pub mod stars;
 pub mod synthetic;
 pub mod sysinfo;
+pub mod transform;
 pub mod warp;
+pub mod watermark;
 
 pub use align::{align_stars, AlignConfig, LocalMesh, StarTransform};
+pub use cache::{
+    downsample_proxy, hash_stage_key, ScaledRadius, StageCache, StageCacheStats, StageId,
+    MAX_PROXY_DIM,
+};
 pub use calibration::{
     build_master_dark, build_master_dark_from_paths, build_master_flat,
     build_master_flat_from_paths, MasterDark, MasterFlat,
 };
+pub use compute::{ComputeMode, ComputeSettings, PerformanceProfile};
 pub use error::{Result, TlError};
 pub use image_buf::{BayerImage, CfaPattern, DecodedFrame, LinearImage, SkyMask};
 pub use io::{
-    decode_frame, discover_frames_in_dir, save_image, FfmpegVideoWriter, InputColorSpace,
-    OutputFormat, OutputGamma, VideoCodec,
+    decode_frame, discover_frames_in_dir, save_image, save_image_with_watermark,
+    FfmpegVideoWriter, InputColorSpace, OutputFormat, OutputGamma, VideoCodec,
 };
 pub use layered_tiff::{
     write_layered_tiff, write_layered_tiff_sparse, LayeredTiffLayer, SparseLayeredTiffLayer,
@@ -42,6 +51,12 @@ pub use preset::{PresetStackMode, StackPreset};
 pub use stack::{stack_window, GroundMode, StackMode, StackParams};
 pub use stars::{detect_stars, Star, StarDetectConfig};
 pub use sysinfo::{process_memory_mb, ProcessMemoryMb};
+pub use transform::Orientation;
+pub use watermark::{
+    composite_watermark_u16_rgb, composite_watermark_u8_rgb, compute_placement,
+    delete_watermark_preset, list_watermark_presets, load_watermark_preset, save_watermark_preset,
+    watermark_presets_dir, LoadedWatermark, WatermarkAnchor, WatermarkConfig, WatermarkPreset,
+};
 
 struct StderrLogger;
 
