@@ -2620,3 +2620,222 @@ fn test_real_nef_tl01_exif_metadata() {
     assert!((optics.pixel_pitch_um - 3.92).abs() < 0.02);
     assert!(relative_ev(&metas).iter().all(|ev| ev.is_some()));
 }
+
+/// Write `img` (values taken as-is, 8 bit) as a JPEG carrying ISO / shutter / aperture EXIF.
+fn write_jpeg_with_exif(path: &std::path::Path, img: &LinearImage, iso: u16, exposure_s: u32) {
+    use kexif::experimental::Writer;
+    use kexif::{Field, In, Rational, Tag, Value};
+    let rgb8: Vec<u8> = img.data.iter().map(|v| (v >> 8) as u8).collect();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+        .encode(&rgb8, img.width, img.height, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    let fields = [
+        Field { tag: Tag::Make, ifd_num: In::PRIMARY, value: Value::Ascii(vec![b"TEST".to_vec()]) },
+        Field {
+            tag: Tag::ExposureTime,
+            ifd_num: In::PRIMARY,
+            value: Value::Rational(vec![Rational { num: exposure_s, denom: 1 }]),
+        },
+        Field { tag: Tag::FNumber, ifd_num: In::PRIMARY, value: Value::Rational(vec![Rational { num: 28, denom: 10 }]) },
+        Field { tag: Tag::PhotographicSensitivity, ifd_num: In::PRIMARY, value: Value::Short(vec![iso]) },
+    ];
+    let mut writer = Writer::new();
+    for f in &fields {
+        writer.push_field(f);
+    }
+    let mut tiff = std::io::Cursor::new(Vec::new());
+    writer.write(&mut tiff, false).unwrap();
+    let tiff = tiff.into_inner();
+    // SOI, then an APP1 "Exif" segment, then the rest of the encoded file.
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    out.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+    out.extend_from_slice(b"Exif\0\0");
+    out.extend_from_slice(&tiff);
+    out.extend_from_slice(&jpeg[2..]);
+    std::fs::write(path, out).unwrap();
+}
+
+/// Mean pixel value (0..1) of a linear 16-bit TIFF written by the pipeline.
+fn tiff_mean(path: &std::path::Path) -> f64 {
+    match tlstack_core::io::decode_frame(path, InputColorSpace::Linear).unwrap() {
+        DecodedFrame::LinearRgb(img) => img.data.iter().map(|v| *v as f64).sum::<f64>() / img.data.len() as f64 / 65535.0,
+        DecodedFrame::Bayer(_) => panic!("expected RGB output"),
+    }
+}
+
+/// Faz 3 acceptance: a synthetic Holy Grail sequence whose EXIF shows a 1 EV ISO step. The
+/// scene fades smoothly; the camera doubles ISO half way. With step compensation the jump
+/// between frames is gone, the first and last frame keep their brightness, anti-flicker on
+/// top does not re-introduce a step, and no source file is modified.
+#[test]
+fn test_faz3_holy_grail_exif_iso_step_is_removed() {
+    use tlstack_core::pipeline::preview_single_window;
+    let tmp = std::env::temp_dir().join("tlstack_test_faz3_holy_grail");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let (n, step_at) = (40usize, 20usize);
+    let mut paths = Vec::new();
+    for i in 0..n {
+        // Scene loses one stop every 20 frames; ISO 800 -> 1600 at frame 20.
+        let scene = 2f32.powf(-(i as f32) / 20.0);
+        let iso_gain = if i >= step_at { 2.0 } else { 1.0 };
+        let level = 0.30 * scene * iso_gain;
+        let mut img = LinearImage::new_zeroed(96, 64);
+        for y in 0..64u32 {
+            for x in 0..96u32 {
+                let v = level * (0.8 + 0.4 * x as f32 / 96.0);
+                img.set_rgb_f32(x, y, [v, v * 0.9, v * 0.8]);
+            }
+        }
+        let p = in_dir.join(format!("hg_{:03}.jpg", i + 1));
+        write_jpeg_with_exif(&p, &img, if i >= step_at { 1600 } else { 800 }, 10);
+        paths.push(p);
+    }
+    let source_bytes: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    let source_mtime: Vec<_> = paths.iter().map(|p| std::fs::metadata(p).unwrap().modified().unwrap()).collect();
+
+    // The metadata really carries the step.
+    let metas = tlstack_core::read_sequence_meta(&paths);
+    assert_eq!(metas[0].iso, Some(800));
+    assert_eq!(metas[step_at].iso, Some(1600));
+    assert_eq!(tlstack_core::count_exif_steps(&tlstack_core::relative_ev(&metas)), 1);
+
+    let mut cfg = StackConfig::default();
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Linear;
+    cfg.hot_pixel_sigma = None;
+    cfg.edge_handling = EdgeHandling::KeepFrameCount;
+    let max_jump = |lumas: &[f64]| lumas.windows(2).map(|w| (w[1] / w[0]).log2().abs()).fold(0.0f64, f64::max);
+    let run = |cfg: &StackConfig, name: &str| {
+        let report = process_sequence(&paths, &tmp.join(name), None, &[], &[], cfg, None, |_| {}).unwrap();
+        let lumas: Vec<f64> = report.output_paths.iter().map(|p| tiff_mean(p)).collect();
+        (report, lumas)
+    };
+
+    for window in [1usize, 3] {
+        cfg.window_size = window;
+        cfg.flicker.enabled = false;
+        cfg.keyframes.exif_compensation = false;
+        let (plain_report, plain) = run(&cfg, &format!("plain{window}"));
+        assert_eq!(plain_report.exif_compensated_frames, 0);
+        assert!(max_jump(&plain) > 0.5, "window {window}: the uncorrected sequence has the step");
+
+        cfg.keyframes.exif_compensation = true;
+        let (report, fixed) = run(&cfg, &format!("fixed{window}"));
+        assert_eq!(report.exif_compensated_frames, step_at - 1);
+        assert!(
+            max_jump(&fixed) < 0.1,
+            "window {window}: largest frame-to-frame jump {:.3} EV (was {:.3})",
+            max_jump(&fixed),
+            max_jump(&plain)
+        );
+        // First and last frame keep their brightness: the sequence still ends as dark as shot.
+        assert!((fixed[0] / plain[0] - 1.0).abs() < 0.03);
+        assert!((fixed[n - 1] / plain[n - 1] - 1.0).abs() < 0.03);
+
+        // Anti-flicker on top: it sees the already compensated frames, so nothing is
+        // corrected twice and no opposite step appears.
+        cfg.flicker.enabled = true;
+        let (_, both) = run(&cfg, &format!("both{window}"));
+        assert!(max_jump(&both) < 0.1, "window {window} with anti-flicker: {:.3} EV", max_jump(&both));
+        assert!((both[0] / plain[0] - 1.0).abs() < 0.1 && (both[n - 1] / plain[n - 1] - 1.0).abs() < 0.1);
+    }
+
+    // The single-window preview shows the same brightness as the exported frame.
+    cfg.window_size = 3;
+    cfg.flicker.enabled = false;
+    let (_, fixed) = run(&cfg, "for_preview");
+    let preview = preview_single_window(&paths, 12, None, &[], &[], &cfg).unwrap();
+    let preview_mean = preview.stacked_image.data.iter().map(|v| *v as f64).sum::<f64>()
+        / preview.stacked_image.data.len() as f64
+        / 65535.0;
+    assert!((preview_mean / fixed[12] - 1.0).abs() < 0.02, "preview {preview_mean} vs export {}", fixed[12]);
+
+    // Nothing was written to the source frames.
+    for (i, p) in paths.iter().enumerate() {
+        assert!(std::fs::read(p).unwrap() == source_bytes[i], "source frame {i} was modified");
+        assert_eq!(std::fs::metadata(p).unwrap().modified().unwrap(), source_mtime[i]);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Faz 3: the develop stage and its keyframes reach the exported frames; with the master
+/// switch off (the default) the output is byte-identical to a build without the stage.
+#[test]
+fn test_faz3_develop_and_keyframes_reach_export() {
+    use tlstack_core::{CurvePoints, Keyframe};
+    let tmp = std::env::temp_dir().join("tlstack_test_faz3_develop_export");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    let n = 9usize;
+    let mut paths = Vec::new();
+    for i in 0..n {
+        let mut img = LinearImage::new_zeroed(64, 48);
+        for y in 0..48u32 {
+            for x in 0..64u32 {
+                let v = 0.05 + 0.25 * x as f32 / 64.0;
+                img.set_rgb_f32(x, y, [v, v * 0.8, v * 0.6]);
+            }
+        }
+        let p = in_dir.join(format!("dev_{:03}.tif", i + 1));
+        save_image(&img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        paths.push(p);
+    }
+    let mut cfg = StackConfig::default();
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Linear;
+    cfg.hot_pixel_sigma = None;
+    cfg.window_size = 1;
+    let run = |cfg: &StackConfig, name: &str| {
+        let report = process_sequence(&paths, &tmp.join(name), None, &[], &[], cfg, None, |_| {}).unwrap();
+        let lumas: Vec<f64> = report.output_paths.iter().map(|p| tiff_mean(p)).collect();
+        (report, lumas)
+    };
+
+    let (base_report, base) = run(&cfg, "base");
+    assert_eq!(base_report.stage_timings.develop_secs, 0.0);
+    // Values set but master switch off: byte-identical output.
+    cfg.develop.exposure = 1.0;
+    cfg.develop.saturation = -50.0;
+    let (off_report, _) = run(&cfg, "off");
+    for (a, b) in base_report.output_paths.iter().zip(&off_report.output_paths) {
+        assert!(std::fs::read(a).unwrap() == std::fs::read(b).unwrap());
+    }
+
+    // Master switch on: one stop brighter.
+    cfg.develop.enabled = true;
+    cfg.develop.saturation = 0.0;
+    let (on_report, on) = run(&cfg, "on");
+    assert!(on_report.stage_timings.develop_secs > 0.0);
+    for (a, b) in base.iter().zip(&on) {
+        assert!((b / a - 2.0).abs() < 0.02, "{a} -> {b}");
+    }
+
+    // Keyframes: exposure 0 on the first frame, +1 on the last, a curve change in between.
+    cfg.develop.exposure = 0.0;
+    cfg.keyframes.keyframes = vec![
+        Keyframe { frame: "dev_001.tif".into(), ..Default::default() },
+        Keyframe {
+            frame: "DEV_009.TIF".into(),
+            exposure: 1.0,
+            curve: Some(CurvePoints(vec![[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]])),
+            ..Default::default()
+        },
+        Keyframe { frame: "not_in_this_folder.tif".into(), exposure: 4.0, ..Default::default() },
+    ];
+    let (key_report, keyed) = run(&cfg, "keyed");
+    assert_eq!(key_report.unmatched_keyframes, vec!["not_in_this_folder.tif".to_string()]);
+    assert!((keyed[0] / base[0] - 1.0).abs() < 0.01, "first keyframe is neutral");
+    assert!(keyed[n - 1] / base[n - 1] > 2.0, "last keyframe: +1 EV and a lifted curve");
+    for i in 1..n {
+        assert!(keyed[i] > keyed[i - 1], "brightness rises smoothly between the keyframes");
+    }
+    let steps: Vec<f64> = keyed.windows(2).map(|w| (w[1] / w[0]).log2()).collect();
+    assert!(steps.iter().all(|s| *s < 0.35), "no sudden step: {steps:?}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

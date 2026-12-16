@@ -1,5 +1,7 @@
 use crate::align::AlignConfig;
 use crate::astro::AstroConfig;
+use crate::develop::DevelopConfig;
+use crate::keyframes::KeyframeConfig;
 use crate::flicker::FlickerConfig;
 use crate::compute::ComputeSettings;
 use crate::error::{Result, TlError};
@@ -73,6 +75,10 @@ pub struct StackPreset {
     pub passthrough: PassthroughConfig,
     pub flicker: FlickerConfig,
     pub astro: AstroConfig,
+    pub develop: DevelopConfig,
+    /// Spread metadata exposure steps into ramps (Holy Grail). Keyframes themselves belong
+    /// to one sequence and live in its `.tlstack.xml` sidecar, not in a preset.
+    pub exif_compensation: bool,
 }
 
 impl Default for StackPreset {
@@ -172,6 +178,8 @@ impl StackPreset {
             passthrough: cfg.passthrough,
             flicker: cfg.flicker,
             astro: cfg.astro,
+            develop: cfg.develop.clone(),
+            exif_compensation: cfg.keyframes.exif_compensation,
         }
     }
 
@@ -278,6 +286,11 @@ impl StackPreset {
             passthrough: self.passthrough,
             flicker: self.flicker,
             astro: self.astro,
+            develop: self.develop.clone(),
+            keyframes: KeyframeConfig {
+                exif_compensation: self.exif_compensation,
+                keyframes: Vec::new(),
+            },
         }
     }
 
