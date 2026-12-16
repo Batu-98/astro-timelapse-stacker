@@ -18,9 +18,10 @@
 | Alan | Karar | Gerekçe |
 | :--- | :--- | :--- |
 | **Arayüz Yerleşimi** | `Program Settings` sol iş akışı kartı değil, **üst menü çubuğundan açılan Settings penceresi**; `Watermark` ise `Output & Video` kartı içinde yer alır. `GPU` seçeneği GPU backend hazır olana kadar gizlenir. | Sol menü sadece kare işleme akışına odaklanır ve sade kalır; etkisiz/boş seçenek gösterilmez. |
+| **Tek Çalıştırma Butonu** | Mevcut `Start Batch Stack` / `Start Meteor Scan` korunur; yeni özellikler ayrı çalıştırma butonu eklemez, bu akışların ayarı olarak gelir. | Kullanıcı tek bir yerden çalıştırır; iş akışı sade ve öngörülebilir kalır. |
 | **Önbellek vs RAM** | `StageCache` **yalnızca Proxy önizleme (`<= 1600 px`, ~6–10 MB/kare)** için kullanılır. Toplu export kesinlikle **akış (streaming)** halinde çalışır, tam çözünürlüklü ara kopyalar tutulmaz. | 24 MP 16-bit RGB tek kare ~144 MB'tır; tam çözünürlükte aşama önbelleği sınırlı RAM garantisiyle çelişir. |
 | **Proxy ≡ Export Tutarlılığı** | `Feather`, `Clarity`, `Texture`, `Star Reduction`, `Denoise` gibi tüm uzamsal yarıçaplar **sabit piksel yerine görüntü boyutuna oranlı** (`r_norm` / referans genişliğe ölçekli) tanımlanır. | 1600 px proxy önizleme ile 6000 px final çıktının birebir aynı görünmesini sağlar. |
-| **Yıldız Kataloğu & Plate Solving** | 6 farklı format okuyucu yerine **tek kompakt ikili katalog** (**Hipparcos / Tycho-2, `mag < 8–9`, ~2–4 MB**) + opsiyonel **ASTAP CLI** köprüsü. Geniş açıda **TAN-SIP** veya merkez kırpımı + mevcut `16×12 LocalMesh`. | Geniş açı timelapse'te `mag < 9` yeterlidir, parlak yıldızlarda Gaia'dan daha temiz `B-V` rengi verir ve 10 MB'lık hafif binary kimliğini korur. |
+| **Yıldız Kataloğu & Plate Solving** | 6 farklı format okuyucu yerine **tek gömülü katalog bileşeni**: AstroMosaic R8'de üretilip doğrulanan **Gaia DR4 `G < 10` + Hipparcos parlak yıldız eki** (~475k yıldız, dörtlü desen indeksiyle ~12.5 MB). Çözüm, kamera modeliyle **birim ışın vektörleri** üzerinden desen eşleştirme + log-odds doğrulama; ASTAP yalnızca dar alanlar için opsiyonel yedek. | AstroMosaic R8 gerçek geniş açı verisinde 7/7 panel çözdü (ASTAP 0/7), panel başına 0.2–0.4 s, 1000 rastgele alanda sıfır yanlış eşleşme. BP−RP rengi fotometrik kalibrasyona yeter; ESA arşivi tek kaynak olduğu için lisans izi nettir. |
 | **XMP Stratejisi** | Önce **yalnızca `.XMP` okuma** (`WB`, `Tint`, `Exposure`, `ToneCurve`) + kendi non-destructive `.tlstack.xml` formatımız. `.XMP` yazma ayrı/ileri aşamaya ertelenir. | Adobe'nin `crs:*2012` kaydırıcıları görüntüye uyarlanır ve `.xmp` sidecar'ı ham RAW'a aittir; stack çıktısına doğrudan yazmak uyumsuzluk üretir. |
 | **Yerel Maske Sadeliği** | Her yerel maske katmanında yalnızca **4–5 temel ayar** (`Exposure`, `Contrast`, `WB/Tint`, `Saturation`) + `Feather`/`Invert`/`Opacity` bulunur. | Arayüzü ve geliştirme motorunu sade, hızlı ve tutarlı tutar. |
 | **GPU & Ölçüm Odaklılık** | GPU geçişi önce gerçek 24 MP NEF profiliyle doğrulanır; GPU'ya ilk olarak tek-karelik **`develop` / önizleme** aşaması taşınır. Stacking ancak profil darboğazı gösterirse şeritli (tiled) olarak eklenir. GPU → CPU düşüşü **uyarı Toast'ı** ile bildirilir. | Darboğaz RAW decode/disk ise stack shader az kazandırır; 15 kare 24 MP f32 ~5–6 GB VRAM gerektirir. |
@@ -230,25 +231,48 @@ flowchart LR
 
 ---
 
-## 9. Faz 6 (`v0.6.0`) — Kompakt Katalog, Plate Solving ve Fotometrik Yıldız Rengi
+## 9. Faz 6 (`v0.6.0`) — Gömülü Gaia Kataloğu, Işın Tabanlı Plate Solving ve Fotometrik Yıldız Rengi
 
-**Odak:** Tek küçük ikili katalog ile hızlı geniş açı plate solving ve fotometrik yıldız renk kalibrasyonu.
+**Odak:** AstroMosaic R8'de (`C:\Software\AstroMosaic_v1`, ADR-0043, `docs/superpowers/specs/2026-12-12-r8-wide-field-catalog-design.md`) gerçek veriyle doğrulanan geniş açı çözücüyü Rust'a taşıyıp tek referans karede çözüm + homografi ile WCS yayılımı ve fotometrik yıldız rengi sağlamak.
+
+### Neden Hipparcos/Tycho-2 + TAN quad-hash yerine R8 yaklaşımı (karşılaştırma özeti, 2026-12-16)
+| Konu | Eski Faz 6 planı | AstroMosaic R8 (v0.3.0'da yayınlandı) |
+| :--- | :--- | :--- |
+| Katalog | Hipparcos/Tycho-2 `mag <= 9`, ~100k, ~2–4 MB | Gaia DR4 `G < 10` + 51 Hipparcos yıldızı, 474,790 yıldız, 12.5 MB (86k desen dahil), manifest + SHA-256, tekrar üretilebilir builder |
+| Renk | `B-V` | Gaia `BP−RP` (0.05 mag adım; eksik değer işaretli) |
+| Yöntem | Görüntü düzleminde TAN/TAN-SIP, EXIF ölçeği ±%15, quad-hash | Kamera ışınları ("lost-in-space"), ölçekten bağımsız desen kodu, Kabsch dönüşü, log-odds `>= ln(1e9)` doğrulama |
+| Odak toleransı | ±%15 | Pratikte ±%5 (yalnız-dönüş doğrulaması; R8 Q-071 madde 4) |
+| Doğrulama | Yalnızca sentetik | Gerçek veri 5/5, 23/23, 7/7 panel; P95 1.35–1.57 px; 1000 rastgele alanda 0 kabul |
+
+Timelapse lens aralığında (14–50 mm; en dar durum D5300 + 50 mm ≈ 26° uzun kenar) her kare R8'in `>= 8°` kapsamına girer; ASTAP köprüsü bu yüzden yedek önceliğe iner.
 
 ### Kapsam
-1. **Tek Kompakt Yıldız Kataloğu (`crates/tlstack-core/src/catalog.rs`):**
-   - Geniş açı (14–50 mm) timelapse için **Hipparcos / Tycho-2 (`mag <= 9.0`, ~100k yıldız, ~2–4 MB tek kompakt ikili dosya)** — sıfır C bağımlılığı, parlak yıldızlarda Gaia'dan daha temiz `B-V` renk bilgisi.
-   - İleri kullanıcılar için opsiyonel **ASTAP CLI köprüsü** (kuruluysa yerel ASTAP veritabanından `.wcs` okuma).
-   - `Astro Settings` içinde tek seferlik katalog/ASTAP yolu + doğrulama durumu.
-2. **Geniş Açı Plate Solving & WCS Yayılımı (`crates/tlstack-core/src/platesolve.rs`):**
-   - EXIF plate scale (±%15) ile 4-yıldız quad-hash eşleştirme.
-   - Geniş açı lens distorsiyonu için **TAN-SIP** polinom terimleri (veya merkez kırpımından TAN çözümü + mevcut `16×12 LocalMesh` köşe eşlemesi).
-   - İlk/referans karede çözülüp kalan yüzlerce kareye mevcut yıldız homografisi ile anında WCS yayılımı; çözülemeyen karelerde temiz fallback.
-3. **Fotometrik Star Color Calibration (`ON/OFF`):**
-   - Faz 2'deki katalogsuz Planckian modun üzerine, WCS çözüldüğünde yıldız `B-V` renk indeksiyle RANSAC/medyan fotometrik renk kalibrasyonu ekler.
+1. **Gömülü Katalog Bileşeni (`crates/tlstack-core/src/catalog.rs`):**
+   - AstroMosaic'in `tools/build_star_catalog.py` builder'ının ürettiği bileşen (`stars` yıldız başına 20 bayt: birim vektör, G, BP−RP, özdevinim, kaynak bayrağı; 1° hücreli koni sorgusu; A-B yay bantlarına ayrılmış dörtlü desen tabloları; `manifest.json`, `LICENSE-DATA.txt`).
+   - Rust tarafı: `.npy` okuyucusu veya builder'a tek `.bin` çıktısı ekleyip memory-map ile salt-okunur erişim; manifest hash doğrulaması, bozuk/eksik bileşende temiz uyarı ve astro araçlarının katalogsuz moda dönmesi.
+   - Konum sırası: yapılandırılmış yol → ortam değişkeni → çalıştırılabilir dosyanın yanındaki `catalog/` → kullanıcı veri klasörü. `Astro Settings` katalog sürümünü, konumunu ve doğrulama durumunu gösterir (R8'de hâlâ açık olan Q-071 madde 2'yi burada baştan çöz).
+   - **Lisans:** Gaia verisi CC BY-NC 3.0 IGO ("ESA, Gaia DPAC"). Kod MIT kalır; katalog kendi lisans metniyle ayrı veri bileşeni olarak dağıtılır, `THIRD_PARTY_NOTICES` ve sürüm notları bunu belirtir (AstroMosaic Q-070 kararıyla aynı model).
+2. **Işın Tabanlı Plate Solving (`crates/tlstack-core/src/platesolve.rs`):**
+   - Faz 2 `resolve_optics` (EXIF odak + sensör piksel boyutu) ile tespit edilen yıldızlar kamera çerçevesinde birim ışınlara çevrilir (başlangıçta `k1 = k2 = 0`).
+   - Desen yıldızları SkyMask içinden, ana noktaya göre yarım köşegenin `%60`'ı içinden ve zemin sınırına ~5°'den uzak bölgeden seçilir (kırılma ve bilinmeyen distorsiyon).
+   - Desen kodu eşleştirme → aday dönüş (Kabsch, ayna desenler reddedilir) → tüm alanda katalog projeksiyonu ile doğrulama; log-odds `>= ln(1e9)` (dörtlü desen yıldızları kanıt sayılmaz). Kabulden sonra eşleşen yıldızlarla dönüş + odak (40+ eşleşmede `k1`) yeniden fit edilir.
+   - Odak toleransı ±%5; EXIF odağı daha fazla sapabilen zoom lensler için **odak taraması** (R8'de açık kalan Q-071 madde 4).
+   - Kör arama bütçesi kare başına en fazla 10 s; çözülemezse sonraki uygun referans kare denenir.
+   - Opsiyonel **ASTAP CLI köprüsü** yalnızca `< 8°` alanlar veya kullanıcı tercihi için yedek.
+   - **Kod taşıma notu:** AstroMosaic GPL-3.0-only, bu proje MIT. Kendi yazdığımız kod yeniden lisanslanabilir; SetiAstro (GPL-3) kaynaklı doğrudan kopya parça varsa MIT tarafına alınmaz — taşımadan önce dosya dosya kontrol edilir. tetra3 (Apache-2.0) yöntemi bildirimiyle kullanılabilir.
+3. **WCS Yayılımı ve Timelapse'e Özgü Avantajlar:**
+   - Referans karede çözülen poz, mevcut yıldız homografisi (+ `16×12 LocalMesh`) ile kalan karelere anında yayılır; çözülemeyen karelerde temiz fallback.
+   - EXIF `DateTimeOriginal` her karede mevcut: özdevinim çekim epoğuna taşınır, Ay ve parlak gezegenler (Venüs, Mars, Jüpiter, Satürn) refit öncesinde ayıklanır (R8'de açık kalan Q-071 madde 3).
+4. **Fotometrik Star Color Calibration (`ON/OFF`):**
+   - Faz 2'deki katalogsuz Planckian modun üzerine, WCS çözüldüğünde eşleşen yıldızların Gaia `BP−RP` rengi (sıcaklığa çevrilerek) ile RANSAC/medyan fotometrik renk kalibrasyonu ekler; rengi eksik yıldızlar atlanır.
 
 ### Kabul Kriterleri
-- Sentetik bilinen RA/Dec + geniş açı radial distorsiyonlu 10 karelik sahnede plate solve + homografi WCS yayılımı **piksel cinsinden `< 1.0 px` RMS** doğrulukla eşleşmeli.
-- Fotometrik renk kalibrasyonu testinde yapay renk kaymalı yıldızlar katalog `B-V` sıcaklığına yakınsamalı.
+- **Gerçek veri:** `tests/TL01` (24 MP D5300 `.NEF`) ve en az bir 14–24 mm geniş açı dizisinde referans kare kör çözülmeli; katalog eşleşme P95 `< 2 px`; kare başına kör çözüm medyanı `< 3 s`, en fazla 10 s.
+- **Yanlış eşleşme yok:** 1000 rastgele/karıştırılmış yıldız alanında hiçbir aday kabul edilmemeli.
+- **Sentetik:** Bilinen RA/Dec + geniş açı radial distorsiyonlu 10 karelik sahnede plate solve + homografi WCS yayılımı `< 1.0 px` RMS; ±%5 odak hatasında çözüm, odak taramasıyla daha büyük hatada çözüm.
+- **Katalog:** Manifest hash'leri doğrulanır; bozuk dosya reddedilir; katalog yokken pipeline katalogsuz modda çalışmaya devam eder.
+- **Renk:** Yapay renk kaymalı yıldızlar katalog `BP−RP` sıcaklığına yakınsamalı.
+- **Kayıtlar:** Sürüm paketinde katalog lisans metni ve "ESA, Gaia DPAC" kredisi yer almalı.
 
 ---
 
@@ -273,7 +297,7 @@ flowchart LR
 | Faz 2 | `data/camera_sensors.json` | Sensör `pixel_pitch_um` tablosu | Gömülü (~10 KB) |
 | Faz 3 | `quick-xml` | `.tlstack.xml` okuma/yazma + `.XMP` okuma | Hafif, saf Rust |
 | Faz 5 | `wgpu` + `pollster` + `bytemuck` | Compute shaders (Vulkan/DX12/Metal) | Opsiyonel `gpu` feature |
-| Faz 6 | `data/bright_stars.bin` (Hipparcos/Tycho-2) | Kompakt geniş açı yıldız kataloğu (`mag <= 9`) | ~2–4 MB tek ikili dosya |
+| Faz 6 | `catalog/` (Gaia DR4 `G < 10` + Hipparcos eki; AstroMosaic R8 builder'ı) | Gömülü geniş açı yıldız kataloğu + dörtlü desen indeksi | ~12.5 MB ayrı lisanslı veri bileşeni (CC BY-NC 3.0 IGO), manifest + SHA-256 |
 | Faz 7 | `ort` (ONNX Runtime) | Opsiyonel `AI Auto Sky` & `AI Denoise` | Opsiyonel `ai-onnx` feature + harici `.onnx` |
 
 ---
@@ -308,15 +332,20 @@ flowchart LR
 3. `[v0.4.0] Standalone Develop Engine, RGB Curves, EXIF-Aware Holy Grail Keyframes, .tlstack.xml & Read-Only .XMP Import`
 4. `[v0.4.5] Streamlined Layered Masks (4–5 local controls, Radial/Brush/Sky/Foreground) & Classical PSF Star Shape Correction`
 5. `[v0.5.0] Profile-Guided wgpu GPU Acceleration (Develop/Preview first, tiled stack if bottleneck) with Toast Fallback`
-6. `[v0.6.0] Compact Hipparcos/Tycho-2 Plate Solving (TAN-SIP + WCS Propagation), Optional ASTAP Bridge & Photometric Star Color`
+6. `[v0.6.0] Bundled Gaia DR4 Catalog, Ray-Based Wide-Field Plate Solving (port of AstroMosaic R8) + WCS Propagation & Photometric Star Color`
 7. `[v0.7.0] Optional Downloadable ONNX AI Modules (AI Auto Sky & Star-Protected AI Denoise)`
 
 ---
 
-## 14. Değişmez Kalite Kapıları ve Mühendislik Kuralları
+## 14. Hedeflenen Kalite Kapıları ve Mühendislik Kuralları
 
 - **Sıfır Kaynak Dosya Mutasyonu:** Hiçbir önizleme, yönlendirme, maske, sidecar veya watermark adımı diskteki orijinal RAW/TIFF dosyalarını değiştirmez.
-- **Tek Çalıştırma Butonu:** Mevcut `Start Batch Stack` / `Start Meteor Scan` korunur.
-- **Sınırlı RAM Garantisi:** Batch export akış (streaming) modunda kalır; `StageCache` yalnızca proxy önizleme içindir.
-- **Geriye Dönük Uyumluluk:** Eski `.toml` presetleri ve kayıtlı GUI durumları (`#[serde(default)]`) kırılmaz.
-- **Zorunlu Derleme & Lint Kapısı:** Her faz sonunda `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --release --workspace` ve `cargo build --release --workspace` 0 hata, 0 uyarı ile geçer.
+- **Sınırlı RAM ve VRAM Garantisi:** Batch export akış (streaming) modunda kalır; `StageCache` yalnızca proxy önizleme içindir. GPU yolları şeritli çalışır; her tampon, oluşturulmadan önce adaptörün `max_buffer_size` / `max_storage_buffer_binding_size` limitine göre boyutlandırılır, limit aşılacaksa şerit küçültülür veya iş baştan CPU'ya verilir.
+- **Geriye Dönük Uyumluluk (Okuma ve Davranış):** Eski `.toml` presetleri ve kayıtlı GUI durumları (`#[serde(default)]`) kırılmaz. Varsayılan davranışı değiştiren her değişiklik (ör. yeni varsayılan backend) kayıtlı ayarlar için bir migrasyon ve sürüm notuyla gelir. CPU yolunun çıktısı sürümler arasında bit-düzeyinde aynı kalır; kalmıyorsa fark ve nedeni sürüm notunda yazılır.
+- **CPU Referans Yolu ve Güvenli Fallback:** CPU yolu kanonik referanstır. Her alternatif backend (GPU, ileride ONNX) CPU'ya karşı tanımlı toleranslarla parity testine sahiptir. Fallback her zaman dokunulmamış girdi üzerinde çalışır: alternatif backend sonucunu yalnızca tüm hata kontrolleri temiz döndükten sonra yazar.
+- **İsteğe Bağlı Bileşenlerde Zarif Geri Çekilme:** GPU, yıldız kataloğu, ASTAP, FFmpeg veya AI modeli eksik ya da bozuksa kullanıcı görünür bir uyarı (Toast / CLI satırı) alır ve iş akışı çökmeden çalışmaya devam eder.
+- **UI İş Parçacığında Bloklayan İş Yok:** GPU cihaz başlatma, katalog yükleme, klasör tarama ve benzeri işler arka planda yapılır; arayüz bir kare süresinden uzun bloklanmaz.
+- **Gerçek Veriyle Kabul:** Sentetik testler doğruluk kurallarını, gerçek veri (ör. `tests/TL01`) kabulü kanıtlar. Eşleştirici ve çözücüler (plate solve, yıldız eşleme) ayrıca rastgele/karıştırılmış girdilerle yanlış pozitif testinden geçer.
+- **Veri ve Lisans Hijyeni:** Kod MIT lisanslıdır. MIT ile uyumsuz kod (ör. GPL kaynaklı) kopyalanmaz; yalnızca kendi yazdığımız kod veya MIT/Apache/BSD uyumlu kod alınır ve bildirimi korunur. LGPL bağımlılıklar (`rawler`, LGPL-2.1) için kaynak erişimi ve yeniden bağlama koşulu karşılanır. Gömülü her veri bileşeni (ör. Faz 6 Gaia kataloğu, CC BY-NC 3.0 IGO) kendi lisans metni, kredisi, manifesti ve SHA-256 değerleriyle ayrı olarak dağıtılır ve `THIRD_PARTY_NOTICES` içinde anılır.
+- **Test İzolasyonu:** Süreç genelinde durum değiştiren test kancaları (ör. `set_force_gpu_failure_for_test`) yalnızca ortak bir kilitle veya iş parçacığına özel olarak kullanılır; paralel testler birbirini etkilemez.
+- **Zorunlu Derleme, Lint ve Performans Kapısı:** Her faz sonunda `cargo clippy --workspace --all-targets -- -D warnings`, `cargo clippy -p tlstack-core --no-default-features --all-targets -- -D warnings`, `cargo test --release --workspace` ve `cargo build --release --workspace` 0 hata, 0 uyarı ile geçer. `tests/TL01` CPU uçtan uca süresi bir önceki fazın ölçümüne göre `%10`'dan fazla gerilemez.
