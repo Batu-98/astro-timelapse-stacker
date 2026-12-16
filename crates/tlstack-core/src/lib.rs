@@ -12,11 +12,13 @@ pub mod image_buf;
 pub mod keyframes;
 pub mod io;
 pub mod layered_tiff;
+pub mod masks;
 pub mod meteor;
 pub mod pipeline;
 pub mod preset;
 pub mod sidecar;
 pub mod stack;
+pub mod star_shape;
 pub mod stars;
 pub mod synthetic;
 pub mod sysinfo;
@@ -39,6 +41,10 @@ pub use develop::{
     apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,
 };
 pub use error::{Result, TlError};
+pub use star_shape::mean_star_ellipticity;
+pub use masks::{
+    apply_masks, BrushMask, LocalAdjust, MaskLayer, MaskPlanes, MaskShape, MaskStack, RadialMask,
+};
 pub use keyframes::{
     count_exif_steps, exif_step_gains, frame_key, read_sequence_meta, sequence_exif_gains,
     Keyframe, KeyframeConfig, ResolvedKeyframes,

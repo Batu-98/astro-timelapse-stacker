@@ -95,6 +95,8 @@ pub(crate) enum CanvasTool {
     PaintSky,
     EraseGround,
     HorizonLine,
+    /// Dragging on the image edits the selected mask layer (radial handles or brush).
+    EditLayer,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

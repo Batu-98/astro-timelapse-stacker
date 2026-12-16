@@ -16,7 +16,8 @@ pub(crate) use tlstack_core::{
     process_memory_mb, process_sequence_with_masters, save_image, save_watermark_preset,
     apply_develop, frame_key, import_xmp_sequence, read_frame_meta, resolve_optics,
     watermark_presets_dir, AstroConfig, AstroState, CurvePoints, DetailBase, DetailNeeds,
-    DevelopConfig, Keyframe, Sidecar, SIDECAR_FILE_NAME,
+    BrushMask, DevelopConfig, Keyframe, LocalAdjust, MaskLayer, MaskPlanes, MaskShape, MaskStack,
+    RadialMask, Sidecar, SIDECAR_FILE_NAME,
     sidecar_path_for_dir,
     ComputeSettings, DecodedFrame, EdgeHandling, FrameMeta, GroundMode, OpticsOverride,
     OpticsSource, PassthroughMode,
@@ -28,6 +29,8 @@ pub(crate) use tlstack_core::{
 };
 
 pub(crate) use crate::app::TlStackApp;
+pub(crate) use crate::panels::layer_canvas::LayerHandle;
+pub(crate) use crate::panels::sidebar::layers::LayerKind;
 pub(crate) use crate::state::*;
 pub(crate) use crate::util::*;
 pub(crate) use crate::worker::*;

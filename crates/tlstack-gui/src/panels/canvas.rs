@@ -412,7 +412,7 @@ impl TlStackApp {
                                 }
                             }
                         }
-                        CanvasTool::Pan => {}
+                        CanvasTool::Pan | CanvasTool::EditLayer => {}
                     }
                 } else {
                     self.mask_stroke_active = false;
@@ -448,6 +448,8 @@ impl TlStackApp {
                     );
                 }
             }
+
+            self.layer_canvas(ui, &resp, img_rect, mid_or_right_drag || self.dragging_split);
 
             self.show_mask_toolbar(ui, rect);
 

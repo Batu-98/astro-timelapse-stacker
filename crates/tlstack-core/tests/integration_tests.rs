@@ -2839,3 +2839,219 @@ fn test_faz3_develop_and_keyframes_reach_export() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+fn tiff_rgb(path: &std::path::Path) -> LinearImage {
+    match tlstack_core::io::decode_frame(path, InputColorSpace::Linear).unwrap() {
+        DecodedFrame::LinearRgb(img) => img,
+        DecodedFrame::Bayer(_) => panic!("expected RGB output"),
+    }
+}
+
+/// Faz 4 acceptance: the same mask layers exported at proxy size and at three times that
+/// size cover the same part of the picture with the same softness, because every position
+/// and feather is proportional to the frame. Also: layers reach the export on their own
+/// (global adjustments off), the master switch gives byte-identical output, layers are
+/// applied before orientation, and no source file is touched.
+#[test]
+fn test_faz4_mask_layers_match_between_proxy_and_export_size() {
+    use tlstack_core::{BrushMask, MaskShape, MaskStack, RadialMask};
+    let tmp = std::env::temp_dir().join("tlstack_test_faz4_masks");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let mut brush = BrushMask::for_frame(3, 2);
+    brush.stroke((0.12, 0.3), (0.5, 0.75), 0.07, 1.0, false);
+    let mut masks = MaskStack::default();
+    masks.add(MaskShape::Radial(RadialMask { cx: 0.72, cy: 0.3, rx: 0.3, ry: 0.16, angle_deg: 25.0 }));
+    masks.add(MaskShape::Brush(brush));
+    masks.add(MaskShape::Sky);
+    masks.add(MaskShape::Foreground);
+    masks.layers[0].feather = 60.0;
+    masks.layers[0].adjust.exposure = 1.0;
+    masks.layers[1].feather = 30.0;
+    masks.layers[1].adjust.exposure = -1.0;
+    masks.layers[2].feather = 40.0;
+    masks.layers[2].adjust.temperature = -60.0;
+    masks.layers[3].feather = 40.0;
+    masks.layers[3].adjust.saturation = -100.0;
+    masks.layers[3].adjust.exposure = 0.5;
+
+    // Flat warm grey frames, so everything seen in the output is the layers' doing.
+    let export_at = |scale: u32, masks: &MaskStack, name: &str, turn: bool| {
+        let (w, h) = (480 * scale, 320 * scale);
+        let dir = tmp.join(format!("in_{scale}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for i in 0..2 {
+            let mut img = LinearImage::new_zeroed(w, h);
+            for px in img.data.chunks_mut(3) {
+                px.copy_from_slice(&[14000, 12000, 9000]);
+            }
+            let p = dir.join(format!("m_{i}.tif"));
+            if !p.exists() {
+                save_image(&img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+            }
+            paths.push(p);
+        }
+        // Sky above a slanted horizon, painted at a fixed size independent of the frame.
+        let (mw, mh) = (600u32, 400u32);
+        let mut sky = SkyMask::empty(mw, mh);
+        for y in 0..mh {
+            for x in 0..mw {
+                if (y as f32) < 180.0 + 0.15 * x as f32 {
+                    sky.alpha[(y * mw + x) as usize] = 1.0;
+                }
+            }
+        }
+        let mut cfg = StackConfig::default();
+        cfg.input_color = InputColorSpace::Linear;
+        cfg.output_gamma = OutputGamma::Linear;
+        cfg.hot_pixel_sigma = None;
+        cfg.window_size = 1;
+        cfg.masks = masks.clone();
+        if turn {
+            cfg.orientation.rotate_cw();
+        }
+        let before: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        let report = process_sequence(&paths, &tmp.join(name), Some(&sky), &[], &[], &cfg, None, |_| {}).unwrap();
+        let after: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        assert!(before == after, "source frames must not change");
+        (tiff_rgb(&report.output_paths[0]), report)
+    };
+
+    let (small, small_report) = export_at(1, &masks, "small", false);
+    let (large, _) = export_at(3, &masks, "large", false);
+    assert!(small_report.stage_timings.masks_secs > 0.0);
+    assert_eq!(small_report.stage_timings.develop_secs, 0.0, "layers do not need the global stage");
+    assert_eq!((large.width, large.height), (small.width * 3, small.height * 3));
+
+    // Average the large export down 3x3 and compare pixel by pixel.
+    let (mut worst, mut soft, mut changed) = (0i32, 0usize, 0usize);
+    for y in 0..small.height {
+        for x in 0..small.width {
+            for c in 0..3usize {
+                let mut sum = 0u32;
+                for dy in 0..3 {
+                    for dx in 0..3 {
+                        sum += large.data[(((y * 3 + dy) * large.width + x * 3 + dx) * 3) as usize + c] as u32;
+                    }
+                }
+                let a = small.data[((y * small.width + x) * 3) as usize + c] as i32;
+                worst = worst.max((a - (sum / 9) as i32).abs());
+            }
+            let r = small.data[((y * small.width + x) * 3) as usize];
+            if r != 14000 {
+                changed += 1;
+            }
+            // Pixels inside the radial layer's fade: strictly between untouched and +1 EV.
+            if x > small.width / 2 && y < small.height / 2 && r > 15500 && r < 26000 {
+                soft += 1;
+            }
+        }
+    }
+    assert!(changed > (small.width * small.height / 2) as usize, "the layers must act ({changed} px)");
+    assert!(soft > 2000, "the comparison must include soft edges ({soft} px)");
+    // 2 % of full scale: the layers sit in the same place and fade over the same share of the frame.
+    assert!(worst < 1300, "proxy-size and export-size outputs differ by {worst} of 65535");
+
+    // Master switch off: exactly the output without any layer.
+    let (plain, plain_report) = export_at(1, &MaskStack::default(), "plain", false);
+    let mut off = masks.clone();
+    off.enabled = false;
+    let (_, off_report) = export_at(1, &off, "off", false);
+    assert!(
+        std::fs::read(&plain_report.output_paths[0]).unwrap() == std::fs::read(&off_report.output_paths[0]).unwrap()
+    );
+    assert!(plain.data.chunks(3).all(|p| p == [14000, 12000, 9000]));
+
+    // Layers are placed on the sensor frame and turned with the picture.
+    let (turned, _) = export_at(1, &masks, "turned", true);
+    let mut o = tlstack_core::transform::Orientation::IDENTITY;
+    o.rotate_cw();
+    assert!(turned.data == o.apply_to_image(&small).data);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Faz 4 acceptance: on a sequence of elongated stars the exported frames have clearly
+/// rounder stars, the same number of stars, and untouched frames when the option is off.
+#[test]
+fn test_faz4_star_shape_correction_rounds_elongated_stars_in_the_export() {
+    use tlstack_core::mean_star_ellipticity;
+    let tmp = std::env::temp_dir().join("tlstack_test_faz4_star_shape");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    // Stars trailed along one direction (tracking drift), stronger towards the corners (coma).
+    let (w, h) = (720u32, 480u32);
+    let mut paths = Vec::new();
+    for i in 0..3u32 {
+        let mut buf = vec![[0.04f32, 0.045, 0.055]; (w * h) as usize];
+        for gy in 0..5u32 {
+            for gx in 0..8u32 {
+                let (cx, cy) = (50.0 + gx as f32 * 88.0 + 0.3, 50.0 + gy as f32 * 95.0 - 0.2);
+                let far = ((cx - 360.0) / 360.0).hypot((cy - 240.0) / 240.0) / 1.41;
+                let (long, short, angle) = (2.2 + 1.2 * far, 1.5f32, 0.5f32);
+                let amp = 0.25 + 0.03 * ((gx + gy) % 4) as f32;
+                let (cos, sin) = (angle.cos(), angle.sin());
+                for dy in -16i32..=16 {
+                    for dx in -16i32..=16 {
+                        let (x, y) = (cx.round() as i32 + dx, cy.round() as i32 + dy);
+                        if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                            continue;
+                        }
+                        let (ex, ey) = (x as f32 - cx, y as f32 - cy);
+                        let (u, v) = (ex * cos + ey * sin, -ex * sin + ey * cos);
+                        let g = amp * (-(u * u) / (2.0 * long * long) - (v * v) / (2.0 * short * short)).exp();
+                        let p = &mut buf[(y as u32 * w + x as u32) as usize];
+                        p[0] += g;
+                        p[1] += g;
+                        p[2] += g * 0.9;
+                    }
+                }
+            }
+        }
+        let mut seed = 99u32 + i;
+        let mut img = LinearImage::new_zeroed(w, h);
+        for (k, p) in buf.iter().enumerate() {
+            let mut noise = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.004
+            };
+            img.set_rgb_f32(k as u32 % w, k as u32 / w, [p[0] + noise(), p[1] + noise(), p[2] + noise()]);
+        }
+        let p = in_dir.join(format!("trail_{i}.tif"));
+        save_image(&img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        paths.push(p);
+    }
+
+    let mut cfg = StackConfig::default();
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Linear;
+    cfg.hot_pixel_sigma = None;
+    cfg.window_size = 1;
+    let run = |cfg: &StackConfig, name: &str| {
+        let report = process_sequence(&paths, &tmp.join(name), None, &[], &[], cfg, None, |_| {}).unwrap();
+        report.output_paths.iter().map(|p| tiff_rgb(p)).collect::<Vec<_>>()
+    };
+    let plain = run(&cfg, "plain");
+    // Values set but switch off: nothing changes.
+    cfg.astro.star_shape_strength = 1.0;
+    cfg.astro.star_shape_threshold = 0.15;
+    let off = run(&cfg, "off");
+    assert!(plain.iter().zip(&off).all(|(a, b)| a.data == b.data));
+
+    cfg.astro.star_shape_enabled = true;
+    let fixed = run(&cfg, "fixed");
+    for (before, after) in plain.iter().zip(&fixed) {
+        let (e0, n0) = mean_star_ellipticity(before, None).unwrap();
+        let (e1, n1) = mean_star_ellipticity(after, None).unwrap();
+        assert_eq!(n0, 40, "all stars of the test field are measured");
+        assert_eq!(n1, n0, "no star lost and none invented");
+        assert!(e0 > 0.3 && e1 < 0.12 && e1 < e0 * 0.35, "mean ellipticity {e0} -> {e1}");
+        // Only light that was already there is moved: nothing gets brighter than before.
+        assert!(after.data.iter().max() <= before.data.iter().max());
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

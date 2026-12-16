@@ -3,6 +3,7 @@ use crate::astro::{apply_astro, AstroConfig, AstroState};
 use crate::cache::ScaledRadius;
 use crate::develop::{apply_develop, DevelopConfig};
 use crate::keyframes::{sequence_exif_gains, KeyframeConfig};
+use crate::masks::{MaskPlanes, MaskStack};
 use crate::calibration::{
     build_master_dark_from_paths, build_master_flat_from_paths, calibrate_bayer, calibrate_rgb,
     MasterDark, MasterFlat,
@@ -169,6 +170,10 @@ pub struct StackConfig {
     /// Holy Grail: metadata exposure-step compensation and develop keyframes.
     #[serde(default)]
     pub keyframes: KeyframeConfig,
+    /// Layered local adjustments, applied right after the develop stage. Per sequence,
+    /// like keyframes: stored in the sidecar, not in presets.
+    #[serde(default)]
+    pub masks: MaskStack,
 }
 
 impl Default for StackConfig {
@@ -198,6 +203,7 @@ impl Default for StackConfig {
             astro: AstroConfig::default(),
             develop: DevelopConfig::default(),
             keyframes: KeyframeConfig::default(),
+            masks: MaskStack::default(),
         }
     }
 }
@@ -217,6 +223,8 @@ pub struct StageTimings {
     pub flicker_measure_secs: f64,
     pub astro_secs: f64,
     pub develop_secs: f64,
+    /// Layered local adjustments (included separately from `develop_secs`).
+    pub masks_secs: f64,
 }
 
 /// Real-time progress update sent to CLI / GUI observers.
@@ -555,6 +563,8 @@ pub fn process_sequence_with_masters(
         .as_ref()
         .map_or(0, |g| g.iter().filter(|v| (**v - 1.0).abs() > 1e-4).count());
     let resolved_keyframes = cfg.keyframes.resolve(input_frames);
+    // Alpha planes of the mask layers: built for the first output frame, reused for the rest.
+    let mut mask_planes: Option<MaskPlanes> = None;
 
     let flicker_gains: Option<Vec<f32>> =
         if cfg.flicker.is_active() && !is_meteor_only && input_frames.len() >= 3 {
@@ -915,6 +925,23 @@ pub fn process_sequence_with_masters(
                 let develop = resolved_keyframes.develop_for(&cfg.develop, ref_frame.index);
                 install_or_run(worker_pool.as_ref(), || apply_develop(&mut stacked, &develop, None));
                 timings.develop_secs += t_dev.elapsed().as_secs_f64();
+            }
+
+            // Local adjustment layers, in sensor orientation like everything above.
+            if cfg.masks.is_active() {
+                let t_masks = Instant::now();
+                let (mw, mh) = (stacked.width, stacked.height);
+                install_or_run(worker_pool.as_ref(), || {
+                    if !mask_planes.as_ref().is_some_and(|p| p.matches(&cfg.masks, mw, mh)) {
+                        // In All-Sky mode the painted mask is ignored everywhere: all sky.
+                        let sky = sky_mask.filter(|_| cfg.stack.ground_mode != GroundMode::AllSky);
+                        mask_planes = Some(MaskPlanes::build(&cfg.masks, mw, mh, sky));
+                    }
+                    if let Some(planes) = &mask_planes {
+                        planes.apply(&mut stacked, &cfg.masks, Orientation::IDENTITY);
+                    }
+                });
+                timings.masks_secs += t_masks.elapsed().as_secs_f64();
             }
 
             let t_write = Instant::now();

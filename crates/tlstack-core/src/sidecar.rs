@@ -1,7 +1,7 @@
 //! Non-destructive sidecars.
 //!
 //! * **`.tlstack.xml` (read + write).** One file per sequence folder holding the develop
-//!   settings, tone curves and keyframes. Source frames are never touched: the sidecar is a
+//!   settings, tone curves, keyframes and mask layers. Source frames are never touched: the sidecar is a
 //!   separate file, written to a temporary name first and then renamed into place.
 //! * **Adobe `.xmp` (read only).** The portable basics of a Lightroom / Camera Raw sidecar
 //!   (`crs:Temperature`, `crs:Tint`, `crs:Exposure2012`, `crs:ToneCurvePV2012*`) are imported.
@@ -11,7 +11,8 @@ use crate::develop::{CurvePoints, DevelopConfig};
 use crate::error::{Result, TlError};
 use crate::io::is_supported_image_path;
 use crate::keyframes::{frame_key, Keyframe, KeyframeConfig};
-use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event};
+use crate::masks::{BrushMask, LocalAdjust, MaskLayer, MaskShape, MaskStack, RadialMask};
+use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use quick_xml::{Reader, Writer};
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,7 @@ pub fn sidecar_path_for_dir(dir: &Path) -> PathBuf {
 pub struct Sidecar {
     pub develop: DevelopConfig,
     pub keyframes: KeyframeConfig,
+    pub masks: MaskStack,
 }
 
 fn xml_err(context: &str, e: impl std::fmt::Display) -> TlError {
@@ -162,6 +164,54 @@ impl Sidecar {
             }
         }
         w.write_event(Event::End(BytesEnd::new("keyframes"))).map_err(werr)?;
+
+        let flag = |on: bool| if on { "true" } else { "false" };
+        let mut masks = BytesStart::new("masks");
+        masks.push_attribute(("enabled", flag(self.masks.enabled)));
+        w.write_event(Event::Start(masks)).map_err(werr)?;
+        for layer in &self.masks.layers {
+            let mut start = BytesStart::new("layer");
+            start.push_attribute(("name", layer.name.as_str()));
+            let kind = match layer.shape {
+                MaskShape::Radial(_) => "radial",
+                MaskShape::Brush(_) => "brush",
+                MaskShape::Sky => "sky",
+                MaskShape::Foreground => "foreground",
+            };
+            start.push_attribute(("kind", kind));
+            start.push_attribute(("enabled", flag(layer.enabled)));
+            start.push_attribute(("invert", flag(layer.invert)));
+            let a = &layer.adjust;
+            let mut numbers = vec![
+                ("opacity", layer.opacity),
+                ("feather", layer.feather),
+                ("exposure", a.exposure),
+                ("contrast", a.contrast),
+                ("temperature", a.temperature),
+                ("tint", a.tint),
+                ("saturation", a.saturation),
+            ];
+            if let MaskShape::Radial(r) = &layer.shape {
+                numbers.extend([("cx", r.cx), ("cy", r.cy), ("rx", r.rx), ("ry", r.ry), ("angle", r.angle_deg)]);
+            }
+            for (name, value) in numbers {
+                start.push_attribute((name, value.to_string().as_str()));
+            }
+            match &layer.shape {
+                MaskShape::Brush(brush) => {
+                    w.write_event(Event::Start(start)).map_err(werr)?;
+                    let mut b = BytesStart::new("brush");
+                    b.push_attribute(("width", brush.width().to_string().as_str()));
+                    b.push_attribute(("height", brush.height().to_string().as_str()));
+                    w.write_event(Event::Start(b)).map_err(werr)?;
+                    w.write_event(Event::Text(BytesText::new(&brush.to_rle()))).map_err(werr)?;
+                    w.write_event(Event::End(BytesEnd::new("brush"))).map_err(werr)?;
+                    w.write_event(Event::End(BytesEnd::new("layer"))).map_err(werr)?;
+                }
+                _ => w.write_event(Event::Empty(start)).map_err(werr)?,
+            }
+        }
+        w.write_event(Event::End(BytesEnd::new("masks"))).map_err(werr)?;
         w.write_event(Event::End(BytesEnd::new("tlstack"))).map_err(werr)?;
         let mut text = String::from_utf8(w.into_inner()).map_err(|e| xml_err("Sidecar is not UTF-8", e))?;
         text.push('\n');
@@ -171,63 +221,103 @@ impl Sidecar {
     /// Parse a `.tlstack.xml`. Unknown elements and attributes are ignored, and anything
     /// missing keeps its default, so files from older or newer versions still load.
     pub fn from_xml_str(text: &str) -> Result<Self> {
-        let mut reader = Reader::from_str(text);
-        let mut out = Sidecar::default();
-        let mut saw_root = false;
-        let mut keyframe: Option<Keyframe> = None;
-        let mut curve: Option<(String, Vec<[f32; 2]>)> = None;
+        /// What the parser is in the middle of.
+        #[derive(Default)]
+        struct State {
+            out: Sidecar,
+            saw_root: bool,
+            keyframe: Option<Keyframe>,
+            curve: Option<(String, Vec<[f32; 2]>)>,
+            layer: Option<MaskLayer>,
+            /// Size and collected text of the `<brush>` being read.
+            brush: Option<(u32, u32, String)>,
+        }
 
         // An empty element is handled as an opening immediately followed by a closing.
-        let open = |e: &BytesStart,
-                        out: &mut Sidecar,
-                        keyframe: &mut Option<Keyframe>,
-                        curve: &mut Option<(String, Vec<[f32; 2]>)>,
-                        saw_root: &mut bool| {
+        fn open(e: &BytesStart, st: &mut State) {
             let attrs = attributes(e);
             let get = |name: &str| attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+            let num = |name: &str, default: f32| get(name).and_then(parse_f32).unwrap_or(default);
             match e.name().as_ref() {
-                b"tlstack" => *saw_root = true,
+                b"tlstack" => st.saw_root = true,
                 b"develop" => {
-                    out.develop.enabled = get("enabled") == Some("true");
+                    st.out.develop.enabled = get("enabled") == Some("true");
                     for (k, v) in &attrs {
-                        if let (Some(slot), Some(value)) = (develop_field(&mut out.develop, k), parse_f32(v)) {
+                        if let (Some(slot), Some(value)) = (develop_field(&mut st.out.develop, k), parse_f32(v)) {
                             *slot = value;
                         }
                     }
                 }
-                b"keyframes" => out.keyframes.exif_compensation = get("exifCompensation") == Some("true"),
+                b"keyframes" => st.out.keyframes.exif_compensation = get("exifCompensation") == Some("true"),
                 b"keyframe" => {
-                    *keyframe = Some(Keyframe {
+                    st.keyframe = Some(Keyframe {
                         frame: get("frame").unwrap_or_default().to_string(),
-                        exposure: get("exposure").and_then(parse_f32).unwrap_or(0.0),
-                        temperature: get("temperature").and_then(parse_f32).unwrap_or(0.0),
-                        tint: get("tint").and_then(parse_f32).unwrap_or(0.0),
+                        exposure: num("exposure", 0.0),
+                        temperature: num("temperature", 0.0),
+                        tint: num("tint", 0.0),
                         curve: None,
                     });
                 }
-                b"curve" => *curve = Some((get("channel").unwrap_or("rgb").to_string(), Vec::new())),
+                b"curve" => st.curve = Some((get("channel").unwrap_or("rgb").to_string(), Vec::new())),
                 b"point" => {
                     if let (Some((_, points)), Some(x), Some(y)) =
-                        (curve.as_mut(), get("x").and_then(parse_f32), get("y").and_then(parse_f32))
+                        (st.curve.as_mut(), get("x").and_then(parse_f32), get("y").and_then(parse_f32))
                     {
                         points.push([x, y]);
                     }
                 }
+                b"masks" => st.out.masks.enabled = get("enabled") != Some("false"),
+                b"layer" => {
+                    let defaults = MaskLayer::default();
+                    let radial = RadialMask::default();
+                    let shape = match get("kind") {
+                        Some("radial") => MaskShape::Radial(RadialMask {
+                            cx: num("cx", radial.cx),
+                            cy: num("cy", radial.cy),
+                            rx: num("rx", radial.rx).max(1e-3),
+                            ry: num("ry", radial.ry).max(1e-3),
+                            angle_deg: num("angle", 0.0),
+                        }),
+                        // Filled in by its <brush> child; a brush layer without one is dropped.
+                        Some("brush") => MaskShape::Brush(BrushMask::for_frame(1, 1)),
+                        Some("sky") => MaskShape::Sky,
+                        Some("foreground") => MaskShape::Foreground,
+                        // A mask type from a newer version: skip the layer, keep the rest.
+                        _ => return,
+                    };
+                    st.layer = Some(MaskLayer {
+                        name: get("name").unwrap_or_default().to_string(),
+                        enabled: get("enabled") != Some("false"),
+                        invert: get("invert") == Some("true"),
+                        opacity: num("opacity", defaults.opacity).clamp(0.0, 1.0),
+                        feather: num("feather", defaults.feather).max(0.0),
+                        shape,
+                        adjust: LocalAdjust {
+                            exposure: num("exposure", 0.0),
+                            contrast: num("contrast", 0.0),
+                            temperature: num("temperature", 0.0),
+                            tint: num("tint", 0.0),
+                            saturation: num("saturation", 0.0),
+                        },
+                    });
+                    st.brush = None;
+                }
+                b"brush" => {
+                    let size = |name: &str| get(name).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+                    st.brush = Some((size("width"), size("height"), String::new()));
+                }
                 _ => {}
             }
-        };
-        let close = |name: &[u8],
-                         out: &mut Sidecar,
-                         keyframe: &mut Option<Keyframe>,
-                         curve: &mut Option<(String, Vec<[f32; 2]>)>| {
+        }
+        fn close(name: &[u8], st: &mut State) {
             match name {
                 b"curve" => {
-                    if let Some((channel, points)) = curve.take() {
+                    if let Some((channel, points)) = st.curve.take() {
                         let points = CurvePoints(points).sanitized();
-                        match keyframe.as_mut() {
+                        match st.keyframe.as_mut() {
                             Some(kf) => kf.curve = Some(points),
                             None => {
-                                if let Some(slot) = curve_slot(&mut out.develop, &channel) {
+                                if let Some(slot) = curve_slot(&mut st.out.develop, &channel) {
                                     *slot = points;
                                 }
                             }
@@ -235,33 +325,60 @@ impl Sidecar {
                     }
                 }
                 b"keyframe" => {
-                    if let Some(kf) = keyframe.take().filter(|k| !k.frame.is_empty()) {
-                        out.keyframes.set(kf);
+                    if let Some(kf) = st.keyframe.take().filter(|k| !k.frame.is_empty()) {
+                        st.out.keyframes.set(kf);
+                    }
+                }
+                b"layer" => {
+                    let brush = st.brush.take();
+                    if let Some(mut layer) = st.layer.take() {
+                        if matches!(layer.shape, MaskShape::Brush(_)) {
+                            match brush.and_then(|(w, h, text)| BrushMask::from_rle(w, h, &text)) {
+                                Some(mask) => layer.shape = MaskShape::Brush(mask),
+                                None => return,
+                            }
+                        }
+                        st.out.masks.layers.push(layer);
                     }
                 }
                 _ => {}
             }
-        };
+        }
 
+        let mut reader = Reader::from_str(text);
+        let mut st = State::default();
+        let mut in_brush = false;
         loop {
             match reader.read_event() {
-                Ok(Event::Start(e)) => open(&e, &mut out, &mut keyframe, &mut curve, &mut saw_root),
-                Ok(Event::Empty(e)) => {
-                    open(&e, &mut out, &mut keyframe, &mut curve, &mut saw_root);
-                    close(e.name().as_ref(), &mut out, &mut keyframe, &mut curve);
+                Ok(Event::Start(e)) => {
+                    in_brush = e.name().as_ref() == b"brush";
+                    open(&e, &mut st);
                 }
-                Ok(Event::End(e)) => close(e.name().as_ref(), &mut out, &mut keyframe, &mut curve),
+                Ok(Event::Empty(e)) => {
+                    open(&e, &mut st);
+                    close(e.name().as_ref(), &mut st);
+                }
+                Ok(Event::Text(t)) if in_brush => {
+                    if let Some((_, _, data)) = st.brush.as_mut() {
+                        data.push_str(&String::from_utf8_lossy(t.as_ref()));
+                        data.push(' ');
+                    }
+                }
+                Ok(Event::End(e)) => {
+                    in_brush = false;
+                    close(e.name().as_ref(), &mut st);
+                }
                 Ok(Event::Eof) => break,
                 Ok(_) => {}
                 Err(e) => return Err(xml_err("Failed to parse sidecar XML", e)),
             }
         }
-        if !saw_root {
+        if !st.saw_root {
             return Err(TlError::InvalidConfig(
                 "Not a tlstack sidecar: missing <tlstack> root element".into(),
             ));
         }
-        Ok(out)
+        Ok(st.out)
     }
 
     pub fn load(path: &Path) -> Result<Self> {
@@ -615,6 +732,7 @@ mod tests {
 
     fn sample() -> Sidecar {
         Sidecar {
+            masks: sample_masks(),
             develop: DevelopConfig {
                 enabled: true,
                 temperature: 12.5,
@@ -671,6 +789,78 @@ mod tests {
         // Defaults round-trip as well.
         let empty = Sidecar::default();
         assert_eq!(Sidecar::from_xml_str(&empty.to_xml_string().unwrap()).unwrap(), empty);
+    }
+
+    fn sample_masks() -> MaskStack {
+        let mut brush = BrushMask::for_frame(3000, 2000);
+        brush.stroke((0.2, 0.3), (0.7, 0.6), 0.07, 0.8, false);
+        let mut masks = MaskStack::default();
+        masks.add(MaskShape::Radial(RadialMask {
+            cx: 0.31,
+            cy: 0.62,
+            rx: 0.4,
+            ry: 0.15,
+            angle_deg: -25.5,
+        }));
+        masks.add(MaskShape::Brush(brush));
+        masks.add(MaskShape::Sky);
+        masks.add(MaskShape::Foreground);
+        masks.layers[0].name = "Milky Way <core> & \"dust\"".into();
+        masks.layers[0].adjust = LocalAdjust {
+            exposure: 0.35,
+            contrast: 22.0,
+            temperature: -8.0,
+            tint: 4.5,
+            saturation: 30.0,
+        };
+        masks.layers[1].opacity = 0.65;
+        masks.layers[1].adjust.exposure = -0.5;
+        masks.layers[2].invert = true;
+        masks.layers[2].feather = 80.0;
+        masks.layers[3].enabled = false;
+        masks
+    }
+
+    #[test]
+    fn mask_layers_round_trip_through_the_sidecar() {
+        let side = Sidecar {
+            masks: sample_masks(),
+            ..Default::default()
+        };
+        let text = side.to_xml_string().unwrap();
+        assert!(text.contains("kind=\"brush\"") && text.contains("<brush width=\"768\" height=\"512\">"));
+        let back = Sidecar::from_xml_str(&text).unwrap();
+        assert_eq!(back, side);
+        assert_eq!(back.masks.layers[0].name, "Milky Way <core> & \"dust\"");
+
+        // The master switch is stored too.
+        let mut off = side.clone();
+        off.masks.enabled = false;
+        assert!(!Sidecar::from_xml_str(&off.to_xml_string().unwrap()).unwrap().masks.enabled);
+
+        // A v0.4.0 sidecar has no <masks>: it loads with the default (on, no layers).
+        let old = "<tlstack version=\"1\"><develop enabled=\"true\" exposure=\"0.5\"/>\
+                   <keyframes exifCompensation=\"true\"/></tlstack>";
+        let loaded = Sidecar::from_xml_str(old).unwrap();
+        assert_eq!(loaded.masks, MaskStack::default());
+        assert!(loaded.develop.enabled && loaded.keyframes.exif_compensation);
+
+        // Damaged or unknown layers are dropped; the others survive.
+        let odd = "<tlstack version=\"1\"><masks>\
+                   <layer name=\"a\" kind=\"hologram\" exposure=\"1\"/>\
+                   <layer name=\"b\" kind=\"brush\"><brush width=\"4\" height=\"4\">1*3</brush></layer>\
+                   <layer name=\"c\" kind=\"brush\"/>\
+                   <layer name=\"d\" kind=\"sky\" exposure=\"1\" opacity=\"7\"/>\
+                   <layer name=\"e\" kind=\"brush\"><brush width=\"2\" height=\"2\">0 255*2 9</brush></layer>\
+                   </masks></tlstack>";
+        let loaded = Sidecar::from_xml_str(odd).unwrap();
+        let names: Vec<&str> = loaded.masks.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["d", "e"]);
+        assert_eq!(loaded.masks.layers[0].opacity, 1.0);
+        match &loaded.masks.layers[1].shape {
+            MaskShape::Brush(b) => assert_eq!(b.data(), &[0, 255, 255, 9]),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

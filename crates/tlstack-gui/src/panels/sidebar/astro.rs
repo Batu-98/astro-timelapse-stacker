@@ -56,6 +56,32 @@ impl TlStackApp {
                 Some("Soft edge of the star mask, proportional to image size (pixels at a 1600 px short edge)"),
             );
         }
+        toggle_row(ui, "Star shape correction", &mut self.cfg.astro.star_shape_enabled).on_hover_text(
+            "Makes stars drawn out by tracking drift, wind or lens coma round again. Only stars that are clearly elongated are changed, only inside their own outline, and close double stars are left alone",
+        );
+        if self.cfg.astro.star_shape_enabled {
+            slider_row(
+                ui,
+                "Strength",
+                &mut self.cfg.astro.star_shape_strength,
+                0.0..=1.0,
+                "",
+                Some("How far an elongated star is pulled towards round: 1 = fully round"),
+            );
+            slider_row(
+                ui,
+                "Elongation threshold",
+                &mut self.cfg.astro.star_shape_threshold,
+                0.05..=0.6,
+                "",
+                Some("How elongated a star must be before it is corrected: 0 = round, 0.5 = twice as long as wide. Lower corrects more stars"),
+            );
+            info_box(
+                ui,
+                ph::INFO,
+                "Stars only a pixel or two wide cannot be measured and are skipped, so the small preview shows less of this than the full-size export.",
+            );
+        }
         toggle_row(ui, "Star reduction", &mut self.cfg.astro.star_reduction_enabled)
             .on_hover_text("Pulls star halos in towards the core; cores keep their brightness and no dark ring is created");
         if self.cfg.astro.star_reduction_enabled {

@@ -15,7 +15,8 @@ pub(crate) const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Mask", "E", "Erase ground"),
     ("Mask", "H", "Horizon line"),
     ("Mask", "[ / ]", "Smaller / larger brush"),
-    ("Mask", "Ctrl+Z", "Undo mask edit"),
+    ("Mask", "Ctrl+Z", "Undo mask edit (sky mask, or the mask layer being edited)"),
+    ("Mask", "Ctrl+Y", "Redo mask layer edit"),
     ("File", "Ctrl+N", "New session"),
     ("File", "Ctrl+O", "Open input folder"),
     ("File", "Ctrl+S", "Save preset as…"),
@@ -41,6 +42,7 @@ impl TlStackApp {
         let mut do_100 = false;
         let mut do_space = false;
         let mut do_undo_mask = false;
+        let mut do_redo_layers = false;
         let mut do_toggle_mask = false;
         let mut set_tool: Option<CanvasTool> = None;
         let mut brush_delta: f32 = 0.0;
@@ -50,7 +52,14 @@ impl TlStackApp {
         ctx.input(|i| {
             let cmd = i.modifiers.ctrl || i.modifiers.command;
             if cmd && i.key_pressed(egui::Key::Z) {
-                do_undo_mask = true;
+                if i.modifiers.shift {
+                    do_redo_layers = true;
+                } else {
+                    do_undo_mask = true;
+                }
+            }
+            if cmd && i.key_pressed(egui::Key::Y) {
+                do_redo_layers = true;
             }
             if cmd && i.key_pressed(egui::Key::N) {
                 do_new = true;
@@ -114,7 +123,14 @@ impl TlStackApp {
             }
         });
 
-        if do_undo_mask {
+        // While a mask layer is being edited on the image, undo / redo belong to the layers.
+        let layers_have_focus = self.tool == CanvasTool::EditLayer;
+        if do_redo_layers && layers_have_focus {
+            self.redo_layers();
+        }
+        if do_undo_mask && layers_have_focus {
+            self.undo_layers();
+        } else if do_undo_mask {
             self.undo_mask();
         }
         let idle = !self.is_batch_running;
@@ -176,7 +192,10 @@ impl TlStackApp {
             Some(t) => self.select_mask_tool(t),
             None => {}
         }
-        if brush_delta.abs() > 0.0 && self.cfg.stack.ground_mode != GroundMode::AllSky {
+        if brush_delta.abs() > 0.0 && self.tool == CanvasTool::EditLayer {
+            // [ and ] size the layer brush, not the sky-mask brush.
+            self.layer_brush_radius = (self.layer_brush_radius + brush_delta).clamp(0.01, 0.30);
+        } else if brush_delta.abs() > 0.0 && self.cfg.stack.ground_mode != GroundMode::AllSky {
             let tool = if self.tool == CanvasTool::Pan { CanvasTool::PaintSky } else { self.tool };
             self.select_mask_tool(tool);
             self.brush_radius_norm = (self.brush_radius_norm + brush_delta).clamp(0.01, 0.20);

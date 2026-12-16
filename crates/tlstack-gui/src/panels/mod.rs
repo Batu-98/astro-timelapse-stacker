@@ -1,6 +1,7 @@
 mod bottom_bar;
 mod canvas;
 mod frames;
+pub(crate) mod layer_canvas;
 mod settings_window;
 pub(crate) mod sidebar;
 mod shortcuts_window;

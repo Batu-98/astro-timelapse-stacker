@@ -292,6 +292,8 @@ impl StackPreset {
                 exif_compensation: self.exif_compensation,
                 keyframes: Vec::new(),
             },
+            // Mask layers belong to a sequence and live in its sidecar.
+            masks: crate::masks::MaskStack::default(),
         }
     }
 
