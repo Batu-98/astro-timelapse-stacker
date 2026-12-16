@@ -3063,8 +3063,8 @@ fn test_faz4_star_shape_correction_rounds_elongated_stars_in_the_export() {
 #[test]
 fn test_gpu_pipeline_parity_and_forced_cpu_fallback() {
     use tlstack_core::{
-        gpu_device_info, set_force_gpu_failure_for_test, ComputeMode, LocalAdjust, MaskLayer,
-        MaskShape, RadialMask,
+        gpu_device_info, lock_gpu_test, with_forced_gpu_failure_for_test, ComputeMode, LocalAdjust,
+        MaskLayer, MaskShape, RadialMask,
     };
 
     let tmp = std::env::temp_dir().join(format!(
@@ -3150,19 +3150,20 @@ fn test_gpu_pipeline_parity_and_forced_cpu_fallback() {
 
     // 2. Forced GPU failure -> must fall back cleanly to CPU and produce bit-identical output + warning
     cfg.compute.compute_mode = ComputeMode::Gpu;
-    set_force_gpu_failure_for_test(true);
-    let rep_fb = process_sequence(
-        &paths,
-        &tmp.join("out_fb"),
-        Some(&seq.ground_truth_mask),
-        &[],
-        &[],
-        &cfg,
-        None,
-        |_| {},
-    )
-    .unwrap();
-    set_force_gpu_failure_for_test(false);
+    let rep_fb = with_forced_gpu_failure_for_test(|| {
+        process_sequence(
+            &paths,
+            &tmp.join("out_fb"),
+            Some(&seq.ground_truth_mask),
+            &[],
+            &[],
+            &cfg,
+            None,
+            |_| {},
+        )
+        .unwrap()
+    });
+    assert_eq!(rep_fb.compute_backend_used, "CPU (fallback)");
     assert!(
         rep_fb
             .gpu_fallback_warning
@@ -3178,6 +3179,7 @@ fn test_gpu_pipeline_parity_and_forced_cpu_fallback() {
     }
 
     // 3. Real GPU run (when host has a GPU adapter) -> verify parity vs CPU
+    let _gpu_guard = lock_gpu_test();
     if gpu_device_info().available {
         let rep_gpu = process_sequence(
             &paths,

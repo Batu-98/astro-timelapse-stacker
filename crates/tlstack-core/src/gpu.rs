@@ -26,11 +26,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const AUTO_GPU_MIN_PIXELS: usize = 2_000_000;
 
 static FORCE_GPU_FAILURE: AtomicBool = AtomicBool::new(false);
+static GPU_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquire the process-wide GPU test lock so tests toggling `FORCE_GPU_FAILURE` never race
+/// with concurrent GPU parity tests in the same test binary.
+pub fn lock_gpu_test() -> std::sync::MutexGuard<'static, ()> {
+    GPU_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Test helper: force the GPU backend to report unavailability so CPU fallback and UI Toast
 /// paths can be deterministically verified on machines that have a working GPU.
 pub fn set_force_gpu_failure_for_test(force: bool) {
     FORCE_GPU_FAILURE.store(force, Ordering::SeqCst);
+}
+
+/// Run `f` with `FORCE_GPU_FAILURE` enabled under the shared GPU test lock, restoring `false`
+/// automatically even if `f` panics.
+pub fn with_forced_gpu_failure_for_test<R>(f: impl FnOnce() -> R) -> R {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            FORCE_GPU_FAILURE.store(false, Ordering::SeqCst);
+        }
+    }
+    let _lock = lock_gpu_test();
+    FORCE_GPU_FAILURE.store(true, Ordering::SeqCst);
+    let _reset = ResetGuard;
+    f()
 }
 
 /// Information about the active or detected GPU compute adapter.
@@ -52,6 +74,8 @@ pub struct ComputeRunInfo {
 }
 
 /// Query whether a usable `wgpu` GPU compute adapter is available on this host.
+/// Lightweight: probes adapter info only without creating a device or compiling shaders
+/// (reuses cached context info if the compute device was already initialized).
 pub fn gpu_device_info() -> GpuDeviceInfo {
     if FORCE_GPU_FAILURE.load(Ordering::SeqCst) {
         return GpuDeviceInfo {
@@ -63,15 +87,7 @@ pub fn gpu_device_info() -> GpuDeviceInfo {
     }
     #[cfg(feature = "gpu")]
     {
-        match imp::get_context() {
-            Ok(ctx) => ctx.info.clone(),
-            Err(msg) => GpuDeviceInfo {
-                available: false,
-                name: String::new(),
-                backend: "None".to_string(),
-                error: Some(msg),
-            },
-        }
+        imp::probe_device_info()
     }
     #[cfg(not(feature = "gpu"))]
     {
@@ -405,6 +421,50 @@ mod imp {
     }
 
     static GPU_CONTEXT: OnceLock<Result<GpuContext, String>> = OnceLock::new();
+    static GPU_PROBE_INFO: OnceLock<GpuDeviceInfo> = OnceLock::new();
+
+    pub(super) fn probe_device_info() -> GpuDeviceInfo {
+        if let Some(Ok(ctx)) = GPU_CONTEXT.get() {
+            return ctx.info.clone();
+        }
+        GPU_PROBE_INFO
+            .get_or_init(|| {
+                let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::PRIMARY,
+                    ..Default::default()
+                });
+                let Some(adapter) =
+                    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: false,
+                    }))
+                else {
+                    return GpuDeviceInfo {
+                        available: false,
+                        name: String::new(),
+                        backend: "None".to_string(),
+                        error: Some("No hardware GPU adapter found".to_string()),
+                    };
+                };
+                let info = adapter.get_info();
+                if info.device_type == wgpu::DeviceType::Cpu {
+                    return GpuDeviceInfo {
+                        available: false,
+                        name: info.name.clone(),
+                        backend: format!("{:?}", info.backend),
+                        error: Some(format!("Only software adapter '{}' found", info.name)),
+                    };
+                }
+                GpuDeviceInfo {
+                    available: true,
+                    name: info.name,
+                    backend: format!("{:?}", info.backend),
+                    error: None,
+                }
+            })
+            .clone()
+    }
 
     pub(super) fn get_context() -> Result<&'static GpuContext, String> {
         GPU_CONTEXT
@@ -717,19 +777,24 @@ mod imp {
         if let Some(e) = val_err {
             return Err(format!("GPU validation error: {e}"));
         }
-        result?;
+        // Commit only after both error scopes came back clean: on any error `img` stays
+        // untouched, so the CPU fallback develops the original pixels.
+        if let Some(out_data) = result? {
+            img.data = out_data;
+        }
         Ok(format!("GPU ({} / {})", ctx.info.name, ctx.info.backend))
     }
 
+    /// Returns the developed pixels (`None` for an empty image) without touching `img`.
     fn run_develop_and_masks_inner(
         ctx: &GpuContext,
-        img: &mut LinearImage,
+        img: &LinearImage,
         develop: &DevelopConfig,
         masks: Option<(&MaskStack, &MaskPlanes, Orientation)>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Vec<u16>>, String> {
         let (w, h) = (img.width, img.height);
         if w == 0 || h == 0 {
-            return Ok(());
+            return Ok(None);
         }
 
         let dev_enabled = develop.is_active();
@@ -1216,8 +1281,7 @@ mod imp {
             y0 = y1;
         }
 
-        img.data = out_data;
-        Ok(())
+        Ok(Some(out_data))
     }
 
     pub(super) fn run_stack_window_gpu(
@@ -1367,69 +1431,108 @@ mod imp {
         let mut out = LinearImage::new_zeroed(w, h);
 
         // Choose strip height dynamically to keep per-strip packed input under ~112 MB
-        // (and within adapter storage-buffer limits) while minimizing Vulkan sync points.
-        let max_bind = ctx.device.limits().max_storage_buffer_binding_size as u64;
-        let budget = STACK_STRIP_TARGET_BYTES.min(max_bind.saturating_mul(3) / 4);
+        // and strictly within the adapter's storage/buffer size limits, even when
+        // rotation or LocalMesh offsets expand the required source row span.
+        let limits = ctx.device.limits();
+        let max_buf_bytes = (limits.max_storage_buffer_binding_size as u64)
+            .min(limits.max_buffer_size)
+            .min((u32::MAX as u64) * 2);
+        let budget = STACK_STRIP_TARGET_BYTES.min(max_buf_bytes.saturating_mul(3) / 4);
         let bytes_per_row_all = ((w as u64) * 6 * (n as u64)).max(1);
-        let strip_step = ((budget / bytes_per_row_all) as u32).clamp(64, STACK_STRIP_H_MAX);
+        let strip_step = ((budget / bytes_per_row_all) as u32).clamp(1, STACK_STRIP_H_MAX);
         let mut frames_u16: Vec<u16> = Vec::new();
 
         let mut y0 = 0u32;
         while y0 < h {
-            let strip_h = strip_step.min(h - y0);
-            let y1 = y0 + strip_h;
+            let mut strip_h = strip_step.min(h - y0);
+            let (y1, descs, slice_ranges, packed_u16_total) = loop {
+                let y1 = y0 + strip_h;
+                let mut descs: Vec<FrameDesc> = Vec::with_capacity(n);
+                let mut packed_u16_total = 0u64;
+                let mut slice_ranges: Vec<(u32, u32)> = Vec::with_capacity(n);
 
-            // Compute minimal required source row slice `[src_y0..src_y1)` for each frame `k`
-            let mut descs: Vec<FrameDesc> = Vec::with_capacity(n);
-            let mut packed_u16_total = 0usize;
-            let mut slice_ranges: Vec<(u32, u32)> = Vec::with_capacity(n);
-
-            for (k, tf) in transforms.iter().enumerate() {
-                let mut sy_min = y0 as f32;
-                let mut sy_max = (y1 - 1) as f32;
-                if k != ref_idx {
-                    // Sample strip boundary points through transform to bound source y extent
+                for (k, tf) in transforms.iter().enumerate() {
+                    let mut sy_min = y0 as f32;
+                    let mut sy_max = (y1 - 1) as f32;
+                    // Bound the source y extent as homography part + local-mesh part. A homography
+                    // is linear-fractional, so over the strip rectangle its y reaches its extremes
+                    // at the corners (sampling a few edge points as well is cheap insurance). The
+                    // bilinear mesh offset always lies within its node range, so adding the node
+                    // [min dy, max dy] covers peaks that fall between any sampled x positions.
                     let xs = [0.0f32, w as f32 * 0.25, w as f32 * 0.5, w as f32 * 0.75, (w - 1) as f32];
                     let ys = [y0 as f32, (y0 + strip_h / 2) as f32, (y1 - 1) as f32];
+                    let (mesh_dy_min, mesh_dy_max) = tf.local_mesh.as_ref().map_or((0.0f32, 0.0f32), |m| {
+                        m.offsets.iter().fold((0.0f32, 0.0f32), |(lo, hi), &(_, dy)| {
+                            if dy.is_finite() {
+                                (lo.min(dy), hi.max(dy))
+                            } else {
+                                (lo, hi)
+                            }
+                        })
+                    });
+                    let hm = &tf.homography;
                     for &yy in &ys {
                         for &xx in &xs {
-                            let (_, sy) = tf.map_point(xx, yy);
+                            let (xd, yd) = (xx as f64, yy as f64);
+                            let vy = hm[(1, 0)] * xd + hm[(1, 1)] * yd + hm[(1, 2)];
+                            let vz = hm[(2, 0)] * xd + hm[(2, 1)] * yd + hm[(2, 2)];
+                            let sy = if vz.abs() > 1e-12 { (vy / vz) as f32 } else { f32::NAN };
                             if sy.is_finite() {
-                                sy_min = sy_min.min(sy);
-                                sy_max = sy_max.max(sy);
+                                sy_min = sy_min.min(sy + mesh_dy_min);
+                                sy_max = sy_max.max(sy + mesh_dy_max);
                             }
                         }
                     }
-                }
-                // Include generous margin (+6 px) for Catmull-Rom 4x4 taps & local mesh curvature
-                let src_y0 = (sy_min.floor() as i32 - 6).clamp(0, (h - 1) as i32) as u32;
-                let src_y1 = ((sy_max.ceil() as i32 + 7).clamp(src_y0 as i32 + 1, h as i32)) as u32;
-                // Ensure reference/ground rows are also covered when ground stacking is needed
-                let (src_y0, src_y1) = if effective_mask.is_some() {
-                    (src_y0.min(y0), src_y1.max(y1))
-                } else {
-                    (src_y0, src_y1)
-                };
-                let src_rows = src_y1 - src_y0;
-                slice_ranges.push((src_y0, src_y1));
+                    // Include generous margin (+6 px) for Catmull-Rom 4x4 taps & local mesh curvature
+                    let src_y0 = (sy_min.floor() as i32 - 6).clamp(0, (h - 1) as i32) as u32;
+                    let src_y1 = ((sy_max.ceil() as i32 + 7).clamp(src_y0 as i32 + 1, h as i32)) as u32;
+                    // Ensure reference/ground rows are also covered when ground stacking is needed
+                    let (src_y0, src_y1) = if effective_mask.is_some() {
+                        (src_y0.min(y0), src_y1.max(y1))
+                    } else {
+                        (src_y0, src_y1)
+                    };
+                    let src_rows = src_y1 - src_y0;
+                    slice_ranges.push((src_y0, src_y1));
 
-                let (mc, mr, moff, mw, mh) = mesh_meta[k];
-                descs.push(FrameDesc {
-                    h0: centered_h[k][0],
-                    h1: centered_h[k][1],
-                    h2: centered_h[k][2],
-                    offset_rgb: [offsets[k][0], offsets[k][1], offsets[k][2], 0.0],
-                    data_offset_u16: packed_u16_total as u32,
-                    src_y0,
-                    src_rows,
-                    mesh_cols: mc,
-                    mesh_rows: mr,
-                    mesh_offset: moff,
-                    mesh_w: mw,
-                    mesh_h: mh,
-                });
-                packed_u16_total += (src_rows as usize) * row_samples;
-            }
+                    let (mc, mr, moff, mw, mh) = mesh_meta[k];
+                    descs.push(FrameDesc {
+                        h0: centered_h[k][0],
+                        h1: centered_h[k][1],
+                        h2: centered_h[k][2],
+                        offset_rgb: [offsets[k][0], offsets[k][1], offsets[k][2], 0.0],
+                        data_offset_u16: packed_u16_total.min(u32::MAX as u64) as u32,
+                        src_y0,
+                        src_rows,
+                        mesh_cols: mc,
+                        mesh_rows: mr,
+                        mesh_offset: moff,
+                        mesh_w: mw,
+                        mesh_h: mh,
+                    });
+                    packed_u16_total = packed_u16_total
+                        .saturating_add((src_rows as u64).saturating_mul(row_samples as u64));
+                }
+
+                let packed_bytes = packed_u16_total.saturating_mul(2).div_ceil(4).saturating_mul(4);
+                let out_bytes = (strip_h as u64)
+                    .saturating_mul(row_samples as u64)
+                    .saturating_mul(2)
+                    .div_ceil(4)
+                    .saturating_mul(4);
+                if packed_u16_total <= u32::MAX as u64
+                    && packed_bytes <= max_buf_bytes
+                    && out_bytes <= max_buf_bytes
+                {
+                    break (y1, descs, slice_ranges, packed_u16_total as usize);
+                }
+                if strip_h <= 1 {
+                    return Err(format!(
+                        "Stack strip buffer ({packed_bytes} B) exceeds GPU limit ({max_buf_bytes} B)"
+                    ));
+                }
+                strip_h = (strip_h / 2).max(1);
+            };
 
             // Pack all `N` frame row slices contiguously into one reusable strip buffer
             frames_u16.clear();
@@ -1579,11 +1682,8 @@ mod tests {
         img
     }
 
-    static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn forced_gpu_failure_falls_back_to_cpu_with_warning() {
-        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let orig = sample_image(64, 48, 0);
         let dev = DevelopConfig {
             enabled: true,
@@ -1597,10 +1697,12 @@ mod tests {
         let mut cpu_img = orig.clone();
         apply_develop(&mut cpu_img, &dev, None);
 
-        set_force_gpu_failure_for_test(true);
-        let mut fb_img = orig.clone();
-        let info = apply_develop_and_masks_with_compute(&mut fb_img, &dev, None, None, ComputeMode::Gpu);
-        set_force_gpu_failure_for_test(false);
+        let (fb_img, info) = with_forced_gpu_failure_for_test(|| {
+            let mut fb = orig.clone();
+            let info =
+                apply_develop_and_masks_with_compute(&mut fb, &dev, None, None, ComputeMode::Gpu);
+            (fb, info)
+        });
 
         assert!(!info.used_gpu);
         assert!(info.fallback_warning.is_some());
@@ -1609,7 +1711,7 @@ mod tests {
 
     #[test]
     fn gpu_develop_and_masks_match_cpu_within_2_u16() {
-        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_gpu_test();
         if !gpu_device_info().available {
             return;
         }
@@ -1804,8 +1906,74 @@ mod tests {
     }
 
     #[test]
+    fn gpu_stack_mesh_peak_between_sample_columns_matches_cpu_across_strips() {
+        let _guard = lock_gpu_test();
+        if !gpu_device_info().available {
+            return;
+        }
+        // Tall enough for several 512-row strips; a 12-column mesh whose only large offset
+        // (+/-30 px in y) sits on node column 1 (x ~ 0.09 w), between the bound sample points.
+        let (w, h) = (220u32, 1200u32);
+        let frames_owned: Vec<LinearImage> = (0..3).map(|i| sample_image(w, h, i * 7)).collect();
+        let frames: Vec<&LinearImage> = frames_owned.iter().collect();
+        let (cols, rows) = (12usize, 9usize);
+        let mesh_with = |dy: f32| {
+            let mut offsets = vec![(0.0f32, 0.0f32); cols * rows];
+            for r in 0..rows {
+                offsets[r * cols + 1] = (0.0, dy);
+            }
+            LocalMesh {
+                cols,
+                rows,
+                width: w as f32,
+                height: h as f32,
+                offsets,
+            }
+        };
+        let tf = |dy: f32| StarTransform {
+            homography: Matrix3::new(1.0, 0.0, 0.4, 0.0, 1.0, -0.3, 0.0, 0.0, 1.0),
+            local_mesh: Some(mesh_with(dy)),
+            inlier_count: 40,
+            rms_error_px: 0.4,
+        };
+        let tfs = [tf(30.0), StarTransform::identity(), tf(-30.0)];
+        let params = StackParams {
+            mode: StackMode::Mean,
+            ground_mode: GroundMode::AllSky,
+            bright_outlier_guard_n2: false,
+            normalize_sky_brightness: false,
+        };
+        let cpu = stack_window(&frames, &tfs, 1, None, &params);
+        let (gpu, info) = stack_window_with_compute(&frames, &tfs, 1, None, &params, ComputeMode::Gpu);
+        assert!(info.used_gpu, "expected GPU stack, got {info:?}");
+        // Check across all strips including strip boundaries (y = 512, y = 1024), excluding
+        // the top/bottom 35-row image border where ±30px mesh displacement lands on sy == 0.0
+        // and 1-ULP f32 vs f64 rounding can flip the out-of-bounds check on a single pixel.
+        let row_s = (w as usize) * 3;
+        let interior_cpu = &cpu.data[35 * row_s..(h as usize - 35) * row_s];
+        let interior_gpu = &gpu.data[35 * row_s..(h as usize - 35) * row_s];
+        let total = interior_cpu.len();
+        let within_2 = interior_cpu
+            .iter()
+            .zip(interior_gpu)
+            .filter(|(&a, &b)| a.abs_diff(b) <= 2)
+            .count();
+        let max_d = interior_cpu
+            .iter()
+            .zip(interior_gpu)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            within_2 as f64 / total as f64 >= 0.999 && max_d <= 8,
+            "mesh-peak strip parity failed: within_2={:.4}%, max_diff={max_d}",
+            within_2 as f64 * 100.0 / total as f64
+        );
+    }
+
+    #[test]
     fn gpu_stack_kappa_sigma_median_mean_match_cpu_parity() {
-        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lock_gpu_test();
         if !gpu_device_info().available {
             return;
         }

@@ -610,11 +610,16 @@ pub fn process_sequence_with_masters(
     let gain_for = |idx: usize| {
         exif_gains.as_ref().map_or(1.0, |g| g[idx]) * flicker_gains.as_ref().map_or(1.0, |g| g[idx])
     };
-    let mut compute_backend_used = "CPU".to_string();
+    let mut gpu_stages = 0usize;
+    let mut fallback_stages = 0usize;
+    let mut gpu_label: Option<String> = None;
     let mut gpu_fallback_warning: Option<String> = None;
     let mut record_compute = |info: ComputeRunInfo| {
-        if info.used_gpu || (compute_backend_used == "CPU" && !info.backend_label.is_empty()) {
-            compute_backend_used = info.backend_label;
+        if info.used_gpu {
+            gpu_stages += 1;
+            gpu_label = Some(info.backend_label);
+        } else if info.fallback_warning.is_some() {
+            fallback_stages += 1;
         }
         if gpu_fallback_warning.is_none() {
             gpu_fallback_warning = info.fallback_warning;
@@ -1218,6 +1223,15 @@ pub fn process_sequence_with_masters(
         timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
     }
 
+    let compute_backend_used = match (gpu_stages, fallback_stages) {
+        (g, f) if g > 0 && f > 0 => format!(
+            "{} ({f} stage(s) fell back to CPU)",
+            gpu_label.unwrap_or_else(|| "GPU".to_string())
+        ),
+        (g, _) if g > 0 => gpu_label.unwrap_or_else(|| "GPU".to_string()),
+        (_, f) if f > 0 => "CPU (fallback)".to_string(),
+        _ => "CPU".to_string(),
+    };
     let final_mem = process_memory_mb();
     Ok(RunReport {
         input_frames: input_frames.len(),

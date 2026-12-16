@@ -175,6 +175,8 @@ pub(crate) struct TlStackApp {
     pub(crate) layer_overlay_tex: Option<(u64, egui::TextureHandle)>,
     /// Lazily queried GPU compute adapter info shown in Program Settings (never polled per frame).
     pub(crate) cached_gpu_info: Option<GpuDeviceInfo>,
+    /// True once a background thread has been spawned to probe GPU adapter info.
+    pub(crate) gpu_probe_started: bool,
 }
 
 impl Drop for TlStackApp {
@@ -316,6 +318,7 @@ impl TlStackApp {
             show_layer_overlay: true,
             layer_overlay_tex: None,
             cached_gpu_info: None,
+            gpu_probe_started: false,
         }
     }
 
@@ -371,6 +374,14 @@ impl TlStackApp {
         }
         self.theme = saved.theme;
         self.compute = saved.compute;
+        // One-time v0.5.0 migration: pre-v0.5.0 versions persisted the hidden default
+        // `ComputeMode::Cpu`; upgrade those once to `AutoFastest` while respecting any
+        // explicit `Cpu` choice saved on `settings_version >= 1`.
+        if saved.settings_version < CURRENT_SETTINGS_VERSION
+            && self.compute.compute_mode == ComputeMode::Cpu
+        {
+            self.compute.compute_mode = ComputeMode::AutoFastest;
+        }
         self.stage_cache
             .set_budget_mb(self.compute.effective_cache_budget_mb());
         self.auto_preview = saved.auto_preview;

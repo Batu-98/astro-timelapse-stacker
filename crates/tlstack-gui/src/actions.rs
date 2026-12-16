@@ -298,6 +298,7 @@ impl TlStackApp {
 
     pub(crate) fn to_persisted_state(&self) -> PersistedGuiState {
         PersistedGuiState {
+            settings_version: CURRENT_SETTINGS_VERSION,
             preset: self.to_stack_preset(),
             preview_exposure: self.preview_exposure,
             show_stars_overlay: self.show_stars_overlay,
@@ -1279,12 +1280,11 @@ impl TlStackApp {
             return None;
         }
         let mut out = img.clone();
-        // Full-res Refresh (`base_slot.is_none()`) or explicit GPU mode uses the fused
-        // GPU Develop+Masks backend (with safe CPU fallback & warning Toast on error).
-        // Interactive Proxy drags in Auto/CPU mode keep the cached CPU `DetailBase` path.
-        let use_compute_dispatch =
-            base_slot.is_none() || self.compute.compute_mode == ComputeMode::Gpu;
-        if use_compute_dispatch {
+        // Full-res Refresh (`base_slot.is_none()`) uses the fused GPU Develop+Masks backend
+        // (with safe CPU fallback & warning Toast on error). Interactive Proxy drags
+        // (`base_slot.is_some()`, <= 1600 px) always keep the cached CPU `DetailBase` path
+        // so slider drags stay ~10-20 ms even when `ComputeMode::Gpu` is selected.
+        if base_slot.is_none() {
             let develop = if develop_on {
                 self.cfg.develop.clone()
             } else {
@@ -2749,10 +2749,10 @@ mod tests {
         let tag = hash_stage_key(&(7u64, 0usize));
 
         // 1. Forced GPU failure during full-resolution Refresh falls back to CPU & shows Warning Toast.
-        tlstack_core::set_force_gpu_failure_for_test(true);
         app.refresh_preview_now();
-        let (w, h, _) = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 4096, None);
-        tlstack_core::set_force_gpu_failure_for_test(false);
+        let (w, h, _) = tlstack_core::with_forced_gpu_failure_for_test(|| {
+            app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 4096, None)
+        });
         assert_eq!((w, h), (64, 48));
         let refresh_toast = app
             .toasts
@@ -2825,5 +2825,24 @@ mod tests {
             .find(|t| t.text.contains("GPU unavailable — running on CPU"))
             .expect("expected GPU fallback warning toast on BatchDone");
         assert!(batch_toast.kind == ToastKind::Warning);
+    }
+
+    #[test]
+    fn legacy_persisted_cpu_mode_migrates_once_to_auto_fastest() {
+        // Legacy pre-v0.5.0 state (no `settings_version`, saved hidden `Cpu`) migrates to AutoFastest.
+        let legacy: PersistedGuiState =
+            serde_json::from_str(r#"{"compute":{"compute_mode":"Cpu"}}"#).unwrap();
+        assert_eq!(legacy.settings_version, 0);
+        let mut app = TlStackApp::new_for_test();
+        app.restore_persisted(legacy);
+        assert_eq!(app.compute.compute_mode, ComputeMode::AutoFastest);
+
+        // Once saved at `CURRENT_SETTINGS_VERSION`, an explicit `Cpu` choice is preserved.
+        app.compute.compute_mode = ComputeMode::Cpu;
+        let saved = app.to_persisted_state();
+        assert_eq!(saved.settings_version, CURRENT_SETTINGS_VERSION);
+        let mut restored = TlStackApp::new_for_test();
+        restored.restore_persisted(saved);
+        assert_eq!(restored.compute.compute_mode, ComputeMode::Cpu);
     }
 }

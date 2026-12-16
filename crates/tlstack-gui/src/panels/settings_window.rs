@@ -13,10 +13,19 @@ impl TlStackApp {
         if !self.show_settings {
             return;
         }
-        let gpu_info = self
-            .cached_gpu_info
-            .get_or_insert_with(gpu_device_info)
-            .clone();
+        // Probe GPU adapter info asynchronously on a background thread so opening
+        // Program Settings never blocks the UI thread or initializes shaders in CPU mode.
+        if self.cached_gpu_info.is_none() && !self.gpu_probe_started {
+            self.gpu_probe_started = true;
+            let tx = self.tx.clone();
+            let ctx_clone = ctx.clone();
+            std::thread::spawn(move || {
+                let info = gpu_device_info();
+                let _ = tx.send(WorkerMsg::GpuInfoProbed(info));
+                ctx_clone.request_repaint();
+            });
+        }
+        let gpu_info = self.cached_gpu_info.clone();
         let mut open = self.show_settings;
         let mut close_clicked = false;
         let total_cores = ComputeSettings::available_cores();
@@ -43,19 +52,21 @@ impl TlStackApp {
                 if self.compute.compute_mode != prev_mode {
                     self.textures_dirty = true;
                 }
-                let gpu_status = if gpu_info.available {
-                    format!("Detected GPU: {} ({})", gpu_info.name, gpu_info.backend)
-                } else {
-                    match &gpu_info.error {
-                        Some(err) => format!("GPU unavailable ({err}) — CPU fallback active"),
-                        None => "GPU unavailable — CPU fallback active".to_string(),
-                    }
+                let (gpu_status, gpu_color) = match &gpu_info {
+                    None => ("Detecting GPU…".to_string(), p.faint),
+                    Some(info) if info.available => (
+                        format!("Detected GPU: {} ({})", info.name, info.backend),
+                        p.muted,
+                    ),
+                    Some(info) => (
+                        match &info.error {
+                            Some(err) => format!("GPU unavailable ({err}) — CPU fallback active"),
+                            None => "GPU unavailable — CPU fallback active".to_string(),
+                        },
+                        p.warn,
+                    ),
                 };
-                ui.label(
-                    RichText::new(gpu_status)
-                        .small()
-                        .color(if gpu_info.available { p.muted } else { p.warn }),
-                );
+                ui.label(RichText::new(gpu_status).small().color(gpu_color));
                 ui.label(
                     RichText::new(
                         "Auto keeps interactive proxies (<= 2 MP) on CPU for instant slider response and accelerates full-res Refresh & Batch Export on GPU.",

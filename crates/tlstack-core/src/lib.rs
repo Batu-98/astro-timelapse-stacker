@@ -39,8 +39,9 @@ pub use calibration::{
 };
 pub use compute::{ComputeMode, ComputeSettings, PerformanceProfile};
 pub use gpu::{
-    apply_develop_and_masks_with_compute, gpu_device_info, set_force_gpu_failure_for_test,
-    stack_window_with_compute, ComputeRunInfo, GpuDeviceInfo, AUTO_GPU_MIN_PIXELS,
+    apply_develop_and_masks_with_compute, gpu_device_info, lock_gpu_test,
+    set_force_gpu_failure_for_test, stack_window_with_compute, with_forced_gpu_failure_for_test,
+    ComputeRunInfo, GpuDeviceInfo, AUTO_GPU_MIN_PIXELS,
 };
 pub use develop::{
     apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,

@@ -287,6 +287,15 @@ flowchart LR
      - (B) Faz 6 sonrasında yalnızca astro-modlu / H-alpha duyarlı kameralar için **varsayılan kapalı ve açıkça etiketli ("Astro-Modded Cameras")** opsiyonel mod olarak (yerleşik hafif Messier/Sharpless/Barnard bölge kataloğuyla) eklemek.
 2. **Adobe `.XMP` Yazma Desteği:**
    - Faz 3'te yalnızca güvenli `.XMP` **okuma** uygulanacak. Stack çıktısına ait ayarları Adobe `.XMP` olarak dışa aktarma ihtiyacı (ör. ayrı bir export klasörüne yeni `.xmp` üretme, asla kaynak RAW `.xmp`'sinin üzerine yazmama şartıyla) kullanıcı talebine göre Faz 4+ sonrası tekrar değerlendirilecek.
+3. **Faz 5 GPU Backend — PR #12 Code Review Maddeleri (Tümü Kapatıldı):**
+   - GPU hatasında CPU fallback'in bozuk veri üzerinde çalışmaması (`img.data` yalnızca error scope temiz dönünce güncelleniyor).
+   - Stack şeritlerinde LocalMesh tepe noktası örnek sütunlar arasına düşünce kaynak satır sınırının eksik hesaplanmaması (homografi köşeleri + mesh düğümlerinin `dy` aralığı; `gpu_stack_mesh_peak_between_sample_columns_matches_cpu_across_strips` testi).
+   - **#1 Stack şerit tampon limiti (`gpu.rs`):** `packed_u16_total * 2` ve çıktı şeridi `max_storage_buffer_binding_size` / `max_buffer_size` sınırına göre dinamik yarılanır (`strip_h >= 1`), yine sığmıyorsa temiz CPU fallback döner.
+   - **#2 Settings ilk açılışında UI donması (`gpu.rs`, `settings_window.rs`, `worker.rs`):** `gpu_device_info()` artık shader derlemeden yalnızca `adapter.get_info()` sorgular ve GUI `Program Settings` açılışında arka plan iş parçacığında `"Detecting GPU…"` ile asenkron çalışır.
+   - **#3 Proxy `DetailBase` önbelleği (`actions.rs`):** İnteraktif proxy önizlemeleri (`<= 1600 px`) `ComputeMode::Gpu` modunda da önbellekli CPU `DetailBase` yolunda kalır; tam çözünürlüklü `Refresh` ve `Batch Export` GPU'yu kullanır.
+   - **#4 Kısmi fallback raporu (`pipeline.rs`):** `RunReport.compute_backend_used` artık çalışma ortasında CPU'ya düşen aşama sayısını (`"GPU (...) (N stage(s) fell back to CPU)"`) açıkça raporlar.
+   - **#5 `AutoFastest` migrasyonu (`state/mod.rs`, `app.rs`, `actions.rs`):** `PersistedGuiState.settings_version` (`0 -> 1`) ile v0.5.0 öncesi kayıtlı gizli `Cpu` değeri bir defaya mahsus `AutoFastest`'e yükseltilir; `v1` sonrası kullanıcının açık `Cpu` tercihi korunur (otomatik testli).
+   - **#6 `FORCE_GPU_FAILURE` paralel test yarışı (`gpu.rs`, `integration_tests.rs`, `actions.rs`):** Paylaşımlı `lock_gpu_test()` ve panic-safe `with_forced_gpu_failure_for_test(...)` ile tüm GPU testleri süreç genelinde senkronize edilir.
 
 ---
 

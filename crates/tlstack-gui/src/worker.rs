@@ -29,6 +29,7 @@ pub(crate) enum WorkerMsg {
     },
     QueueDone(Result<QueueSummary, String>),
     DemoGenerated(Result<PathBuf, String>),
+    GpuInfoProbed(GpuDeviceInfo),
     Error(String),
 }
 
@@ -382,6 +383,9 @@ impl TlStackApp {
                 }
                 WorkerMsg::DemoGenerated(Err(e)) => {
                     self.notify(ToastKind::Error, format!("Demo generation failed: {e}"));
+                }
+                WorkerMsg::GpuInfoProbed(info) => {
+                    self.cached_gpu_info = Some(info);
                 }
                 WorkerMsg::Error(e) => {
                     self.is_loading_frame = false;
