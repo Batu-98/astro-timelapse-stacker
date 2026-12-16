@@ -149,6 +149,24 @@ pub(crate) struct TlStackApp {
     pub(crate) curve_channel: crate::panels::sidebar::develop::CurveChannel,
     /// Develop settings and keyframes as last loaded from / saved to the sidecar.
     pub(crate) sidecar_baseline: Sidecar,
+    /// Mask layer being edited in the Photo Adjustments card.
+    pub(crate) selected_layer: Option<usize>,
+    /// Alpha planes of the mask layers for the preview, with the key they were built for.
+    pub(crate) layer_planes: Option<(u64, Arc<MaskPlanes>)>,
+    /// Earlier / undone states of the layer list (brush strokes and structural changes).
+    pub(crate) layer_undo: Vec<MaskStack>,
+    pub(crate) layer_redo: Vec<MaskStack>,
+    /// Layer brush radius as a fraction of the image's short edge.
+    pub(crate) layer_brush_radius: f32,
+    pub(crate) layer_brush_flow: f32,
+    pub(crate) layer_brush_erase: bool,
+    /// Radial handle being dragged.
+    pub(crate) layer_drag: Option<LayerHandle>,
+    /// Last point of the brush stroke in progress (sensor-normalised).
+    pub(crate) layer_stroke_last: Option<(f32, f32)>,
+    /// Tint the area covered by the selected layer.
+    pub(crate) show_layer_overlay: bool,
+    pub(crate) layer_overlay_tex: Option<(u64, egui::TextureHandle)>,
 }
 
 impl Drop for TlStackApp {
@@ -272,6 +290,17 @@ impl TlStackApp {
             develop_bases: [None, None],
             curve_channel: Default::default(),
             sidecar_baseline: Sidecar::default(),
+            selected_layer: None,
+            layer_planes: None,
+            layer_undo: Vec::new(),
+            layer_redo: Vec::new(),
+            layer_brush_radius: 0.06,
+            layer_brush_flow: 0.6,
+            layer_brush_erase: false,
+            layer_drag: None,
+            layer_stroke_last: None,
+            show_layer_overlay: true,
+            layer_overlay_tex: None,
         }
     }
 

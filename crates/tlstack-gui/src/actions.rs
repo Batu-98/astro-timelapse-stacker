@@ -26,6 +26,7 @@ impl TlStackApp {
         cfg.compute = self.compute;
         // Keyframes are per sequence and not part of a preset: hand them to the run directly.
         cfg.keyframes = self.cfg.keyframes.clone();
+        cfg.masks = self.cfg.masks.clone();
         if self.meteor_align_to_ref && self.meteor_use_current_ref {
             if let Some(ref mut mcfg) = cfg.meteor_export {
                 let active_ref = if self
@@ -81,6 +82,7 @@ impl TlStackApp {
         // The develop look and its keyframes belong to the sequence, not to a stacking preset.
         let keep_develop = self.cfg.develop.clone();
         let keep_keyframes = self.cfg.keyframes.clone();
+        let keep_masks = self.cfg.masks.clone();
         self.selected_preset_name = if p.name.trim().is_empty() {
             "Custom".to_string()
         } else {
@@ -92,6 +94,7 @@ impl TlStackApp {
         self.cfg.watermark = keep_watermark;
         self.cfg.develop = keep_develop;
         self.cfg.keyframes = keep_keyframes;
+        self.cfg.masks = keep_masks;
         self.mode_choice = match p.stack_mode {
             PresetStackMode::KappaSigma => StackModeChoice::KappaSigma,
             PresetStackMode::Mean => StackModeChoice::Mean,
@@ -867,6 +870,7 @@ impl TlStackApp {
                         Ok(Some(side)) => {
                             cfg.develop = side.develop;
                             cfg.keyframes = side.keyframes;
+                            cfg.masks = side.masks;
                         }
                         Ok(None) => {}
                         Err(e) => self.notify(
@@ -1252,29 +1256,102 @@ impl TlStackApp {
     /// local tools need are built once per image and reused while sliders are dragged. The
     /// develop stage commutes with rotation and mirroring, so it can run on the oriented
     /// proxy and still match the export (which develops before orienting).
-    fn developed(&mut self, img: &LinearImage, base_slot: Option<(usize, u64)>) -> Option<LinearImage> {
-        if !self.cfg.develop.is_active() {
+    fn developed(
+        &mut self,
+        img: &LinearImage,
+        base_slot: Option<(usize, u64)>,
+        orientation: Orientation,
+    ) -> Option<LinearImage> {
+        let (develop_on, masks_on) = (self.cfg.develop.is_active(), self.cfg.masks.is_active());
+        if !develop_on && !masks_on {
             return None;
         }
-        let develop = self.cfg.develop.clone();
-        let base = match base_slot {
-            Some((slot, key)) if develop.needs_detail() => {
-                let hit = self.develop_bases[slot]
-                    .as_ref()
-                    .filter(|(k, b)| *k == key && b.matches(img))
-                    .map(|(_, b)| Arc::clone(b));
-                Some(hit.unwrap_or_else(|| {
-                    let built = Arc::new(self.compute.run_in_pool(|| DetailBase::build(img, DetailNeeds::ALL)));
-                    self.develop_bases[slot] = Some((key, Arc::clone(&built)));
-                    built
-                }))
-            }
-            _ => None,
-        };
         let mut out = img.clone();
-        self.compute
-            .run_in_pool(|| apply_develop(&mut out, &develop, base.as_deref()));
+        if develop_on {
+            let develop = self.cfg.develop.clone();
+            let base = match base_slot {
+                Some((slot, key)) if develop.needs_detail() => {
+                    let hit = self.develop_bases[slot]
+                        .as_ref()
+                        .filter(|(k, b)| *k == key && b.matches(img))
+                        .map(|(_, b)| Arc::clone(b));
+                    Some(hit.unwrap_or_else(|| {
+                        let built = Arc::new(self.compute.run_in_pool(|| DetailBase::build(img, DetailNeeds::ALL)));
+                        self.develop_bases[slot] = Some((key, Arc::clone(&built)));
+                        built
+                    }))
+                }
+                _ => None,
+            };
+            self.compute
+                .run_in_pool(|| apply_develop(&mut out, &develop, base.as_deref()));
+        }
+        if masks_on {
+            // Layers are defined on the sensor frame: `img` may already be turned.
+            let (sw, sh) = if orientation.rotation_quarter_turns % 2 == 1 {
+                (img.height, img.width)
+            } else {
+                (img.width, img.height)
+            };
+            let planes = self.layer_planes_for(sw, sh, base_slot.is_some());
+            let stack = self.cfg.masks.clone();
+            self.compute
+                .run_in_pool(|| planes.apply(&mut out, &stack, orientation));
+        }
         Some(out)
+    }
+
+    /// The sky mask as mask layers see it: `None` (all sky) in All-Sky mode.
+    pub(crate) fn layer_sky_mask(&self) -> Option<&SkyMask> {
+        self.astro_mask()
+    }
+
+    /// Content hash of the sky mask in effect, cached until the mask is edited.
+    pub(crate) fn sky_mask_key(&mut self) -> Option<u64> {
+        if self.mask_tex_dirty {
+            self.astro_mask_key = None;
+        }
+        let mask = self
+            .sky_mask
+            .as_ref()
+            .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky)?;
+        Some(*self.astro_mask_key.get_or_insert_with(|| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (mask.width, mask.height).hash(&mut h);
+            for a in &mask.alpha {
+                h.write_u32(a.to_bits());
+            }
+            h.finish()
+        }))
+    }
+
+    /// Alpha planes of the mask layers for a `w` x `h` sensor frame. They depend on where
+    /// the layers are, not on what they do, so slider drags reuse them; `keep` stores the
+    /// result (proxy previews) or leaves the cache alone (full-resolution Refresh).
+    fn layer_planes_for(&mut self, w: u32, h: u32, keep: bool) -> Arc<MaskPlanes> {
+        let uses_sky = self
+            .cfg
+            .masks
+            .layers
+            .iter()
+            .any(|l| l.enabled && matches!(l.shape, MaskShape::Sky | MaskShape::Foreground));
+        let sky_key = if uses_sky { self.sky_mask_key() } else { None };
+        let key = hash_stage_key(&(self.cfg.masks.geometry_key(), w, h, uses_sky, sky_key));
+        if let Some((k, planes)) = &self.layer_planes {
+            if *k == key && planes.matches(&self.cfg.masks, w, h) {
+                return Arc::clone(planes);
+            }
+        }
+        let sky = if uses_sky { self.layer_sky_mask() } else { None };
+        let built = Arc::new(
+            self.compute
+                .run_in_pool(|| MaskPlanes::build(&self.cfg.masks, w, h, sky)),
+        );
+        if keep {
+            self.layer_planes = Some((key, Arc::clone(&built)));
+        }
+        built
     }
 
     /// File name of the frame under the scrubber, as keyframes address it.
@@ -1364,6 +1441,7 @@ impl TlStackApp {
         Sidecar {
             develop: self.cfg.develop.clone(),
             keyframes: self.cfg.keyframes.clone(),
+            masks: self.cfg.masks.clone(),
         }
     }
 
@@ -1391,11 +1469,14 @@ impl TlStackApp {
                 if new_folder || side != self.sidecar_baseline {
                     self.cfg.develop = side.develop.clone();
                     self.cfg.keyframes = side.keyframes.clone();
+                    self.cfg.masks = side.masks.clone();
+                    self.reset_layer_session();
                     self.notify(
                         ToastKind::Info,
                         format!(
-                            "Loaded adjustments from {SIDECAR_FILE_NAME} ({} keyframes)",
-                            side.keyframes.keyframes.len()
+                            "Loaded adjustments from {SIDECAR_FILE_NAME} ({} keyframes, {} mask layers)",
+                            side.keyframes.keyframes.len(),
+                            side.masks.layers.len()
                         ),
                     );
                 }
@@ -1403,14 +1484,19 @@ impl TlStackApp {
             }
             Ok(None) => {
                 if new_folder {
+                    // Keyframes and mask layers belong to the sequence that was open before.
                     self.cfg.keyframes.keyframes.clear();
+                    self.cfg.masks.layers.clear();
+                    self.reset_layer_session();
                     self.sidecar_baseline = self.current_sidecar();
                 }
             }
             Err(e) => {
                 if new_folder {
-                    // Never carry another sequence's keyframes over an unreadable sidecar.
+                    // Never carry another sequence's keyframes or layers over an unreadable sidecar.
                     self.cfg.keyframes.keyframes.clear();
+                    self.cfg.masks.layers.clear();
+                    self.reset_layer_session();
                     self.sidecar_baseline = self.current_sidecar();
                 }
                 self.notify(
@@ -1491,7 +1577,7 @@ impl TlStackApp {
             let mask = self.astro_mask();
             self.compute
                 .run_in_pool(|| apply_astro(&mut img, mask, &astro, &mut AstroState::default()));
-            if let Some(dev) = self.developed(&img, None) {
+            if let Some(dev) = self.developed(&img, None, Orientation::IDENTITY) {
                 img = dev;
             }
             if !self.cfg.orientation.is_identity() {
@@ -1509,7 +1595,7 @@ impl TlStackApp {
                 self.cfg.astro.cache_key(),
                 self.astro_mask_key,
             ));
-            match self.developed(&proxy, Some((1, key))) {
+            match self.developed(&proxy, Some((1, key)), self.cfg.orientation) {
                 Some(img) => img.to_srgb_u8_preview(max_dim, self.preview_exposure),
                 None => proxy.to_srgb_u8_preview(max_dim, self.preview_exposure),
             }
@@ -1540,7 +1626,7 @@ impl TlStackApp {
             };
             let target = oriented_owned.as_ref().unwrap_or(source);
             let cap = max_tex_side.max(64);
-            match self.developed(target, None) {
+            match self.developed(target, None, self.cfg.orientation) {
                 Some(img) => img.to_srgb_u8_preview(cap, self.preview_exposure),
                 None => target.to_srgb_u8_preview(cap, self.preview_exposure),
             }
@@ -1557,7 +1643,7 @@ impl TlStackApp {
             let key = hash_stage_key(&(stage, image_gen, max_dim, self.cfg.orientation));
             // One slot per pane, so the two previews do not evict each other's planes.
             let slot = usize::from(stage == StageId::StackedProxy);
-            match self.developed(&proxy, Some((slot, key))) {
+            match self.developed(&proxy, Some((slot, key)), self.cfg.orientation) {
                 Some(img) => img.to_srgb_u8_preview(max_dim, self.preview_exposure),
                 None => proxy.to_srgb_u8_preview(max_dim, self.preview_exposure),
             }
@@ -1608,7 +1694,11 @@ impl TlStackApp {
             self.astro_mask_key = None;
             // The astro stage only works on the sky, so an edited mask changes the stacked
             // preview too: redraw it (debounced, so a brush stroke stays smooth).
-            if self.cfg.astro.is_active() && self.stacked_preview.is_some() && !stacked_redrawn {
+            let layers_follow_sky = self.cfg.masks.is_active()
+                && self.cfg.masks.layers.iter().any(|l| {
+                    l.is_active() && matches!(l.shape, MaskShape::Sky | MaskShape::Foreground)
+                });
+            if (self.cfg.astro.is_active() && self.stacked_preview.is_some() && !stacked_redrawn) || layers_follow_sky {
                 self.schedule_preview_refresh();
             }
             if let Some(mask) = &self.sky_mask {
@@ -2070,6 +2160,232 @@ mod tests {
         app.load_input_dir(broken.clone());
         assert!(app.cfg.keyframes.keyframes.is_empty());
         assert_eq!(std::fs::read(sidecar_path_for_dir(&broken)).unwrap(), b"<tlstack><develop");
+    }
+
+    /// Radial, brush and foreground layers placed off-centre, so a wrong orientation shows.
+    fn off_centre_layers(app: &mut TlStackApp, w: u32, h: u32) {
+        let mut brush = BrushMask::for_frame(w, h);
+        brush.stroke((0.1, 0.85), (0.35, 0.6), 0.06, 0.9, false);
+        app.cfg.masks.add(MaskShape::Radial(RadialMask {
+            cx: 0.8,
+            cy: 0.25,
+            rx: 0.3,
+            ry: 0.12,
+            angle_deg: 30.0,
+        }));
+        app.cfg.masks.add(MaskShape::Brush(brush));
+        app.cfg.masks.add(MaskShape::Foreground);
+        app.cfg.masks.layers[0].adjust.exposure = 1.0;
+        app.cfg.masks.layers[1].adjust.temperature = 50.0;
+        app.cfg.masks.layers[1].adjust.saturation = 40.0;
+        app.cfg.masks.layers[2].adjust.exposure = -1.0;
+        app.cfg.masks.layers[2].feather = 8.0;
+    }
+
+    #[test]
+    fn mask_layers_show_in_the_preview_exactly_where_the_export_puts_them() {
+        let mut app = TlStackApp::new_for_test();
+        app.preview_exposure = 0.0;
+        let img = starry_image();
+        app.stacked_preview_gen = 1;
+        let plain = app.build_stacked_preview_rgb(&img, 4096, None);
+
+        // Layers alone, global adjustments off and neutral: still applied.
+        off_centre_layers(&mut app, img.width, img.height);
+        let mut sky = SkyMask::empty(img.width, img.height);
+        sky.alpha[..(img.width * 90) as usize].fill(1.0);
+        app.sky_mask = Some(sky.clone());
+        app.mask_tex_dirty = true;
+        assert!(!app.cfg.develop.is_active());
+        let shown = app.build_stacked_preview_rgb(&img, 4096, None);
+        assert!(shown.2 != plain.2, "layers must show without any global adjustment");
+        assert!(app.layer_planes.is_some());
+
+        // The export stage: sensor orientation, planes built for the frame.
+        let mut export = img.clone();
+        tlstack_core::apply_masks(&mut export, &app.cfg.masks, Some(&sky));
+        assert!(shown.2 == export.to_srgb_u8_preview(4096, 0.0).2);
+        // The run is handed the same layers.
+        assert_eq!(app.build_effective_config().masks, app.cfg.masks);
+
+        // Turned and mirrored previews show each layer where the export puts it.
+        let close = |a: &[u8], b: &[u8]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 1);
+        for step in 0..4 {
+            app.cfg.orientation.rotate_cw();
+            if step == 2 {
+                app.cfg.orientation.toggle_flip_h();
+            }
+            let want = app.cfg.orientation.apply_to_image(&export).to_srgb_u8_preview(4096, 0.0);
+            let turned = app.build_stacked_preview_rgb(&img, 4096, None);
+            assert_eq!((turned.0, turned.1), (want.0, want.1));
+            assert!(close(&turned.2, &want.2), "preview and export disagree in {}", app.cfg.orientation.summary());
+            // The current-frame pane and the full-resolution Refresh agree as well.
+            let current = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+            assert!(close(&current.2, &want.2));
+            app.preview_full_res = true;
+            assert!(close(&app.build_stacked_preview_rgb(&img, 4096, None).2, &want.2));
+            assert!(close(&app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None).2, &want.2));
+            app.preview_full_res = false;
+        }
+        app.cfg.orientation = Orientation::IDENTITY;
+
+        // Repainting the sky mask moves the Foreground layer (its planes are rebuilt).
+        let before_paint = app.build_stacked_preview_rgb(&img, 4096, None);
+        if let Some(m) = &mut app.sky_mask {
+            m.alpha.fill(1.0);
+        }
+        app.mask_tex_dirty = true;
+        let after_paint = app.build_stacked_preview_rgb(&img, 4096, None);
+        assert!(after_paint.2 != before_paint.2, "the foreground layer must follow the sky mask");
+        // All Sky ignores the painted mask: same result as a mask that is sky everywhere.
+        if let Some(m) = &mut app.sky_mask {
+            m.alpha.fill(0.0);
+        }
+        app.mask_tex_dirty = true;
+        app.cfg.stack.ground_mode = GroundMode::AllSky;
+        assert!(app.build_stacked_preview_rgb(&img, 4096, None).2 == after_paint.2);
+
+        // Master switch off: the undeveloped preview again, layers kept.
+        app.cfg.masks.enabled = false;
+        assert!(app.build_stacked_preview_rgb(&img, 4096, None).2 == plain.2);
+        assert_eq!(app.cfg.masks.layers.len(), 3);
+    }
+
+    #[test]
+    fn layer_slider_and_brush_edits_redraw_the_proxy_quickly() {
+        let mut app = TlStackApp::new_for_test();
+        app.compute.proxy_max_dim = 1600;
+        let img = proxy_sized_image();
+        off_centre_layers(&mut app, img.width, img.height);
+        app.cfg.develop.enabled = true;
+        app.cfg.develop.contrast = 20.0;
+        let _ = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+        let planes_before = app.layer_planes.as_ref().map(|(k, _)| *k);
+
+        // Adjusting a layer reuses the planes: only the per-pixel pass runs.
+        let mut best = f64::MAX;
+        for step in 0..10 {
+            app.cfg.masks.layers[0].adjust.exposure = 0.1 * step as f32;
+            app.cfg.masks.layers[1].opacity = 0.5 + 0.04 * step as f32;
+            let t = std::time::Instant::now();
+            let _ = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_eq!(app.layer_planes.as_ref().map(|(k, _)| *k), planes_before, "sliders must not rebuild planes");
+        eprintln!("layer slider redraw (1600 px, develop + 3 layers): best {best:.1} ms");
+
+        // A brush stroke changes the geometry: planes are rebuilt, still interactive.
+        let mut best_paint = f64::MAX;
+        for step in 0..6 {
+            if let MaskShape::Brush(b) = &mut app.cfg.masks.layers[1].shape {
+                b.stamp(0.3 + 0.05 * step as f32, 0.4, 0.05, 0.6, false);
+            }
+            let t = std::time::Instant::now();
+            let _ = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+            best_paint = best_paint.min(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        assert_ne!(app.layer_planes.as_ref().map(|(k, _)| *k), planes_before);
+        eprintln!("layer brush redraw (1600 px, planes rebuilt): best {best_paint:.1} ms");
+        if !cfg!(debug_assertions) {
+            assert!(best < 40.0, "layer slider redraw took {best:.1} ms");
+            assert!(best_paint < 120.0, "brush redraw took {best_paint:.1} ms");
+        }
+    }
+
+    #[test]
+    fn mask_layers_live_in_the_sidecar_and_never_in_presets() {
+        let dir = temp_frames_dir("layers_sidecar", &["a1.png", "a2.png"]);
+        let mut app = TlStackApp::new_for_test();
+        app.load_input_dir(dir.clone());
+        off_centre_layers(&mut app, 300, 200);
+        app.cfg.masks.layers[0].name = "Zodiacal glow layer".into();
+        assert!(app.sidecar_is_unsaved());
+        app.save_sidecar();
+        assert!(!app.sidecar_is_unsaved());
+        let source = std::fs::read(dir.join("a1.png")).unwrap();
+        assert_eq!(source, b"x", "frames are never written");
+
+        // A stacking preset or a reset keeps the layers; presets do not store them.
+        let layers = app.cfg.masks.clone();
+        app.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+        assert_eq!(app.cfg.masks, layers);
+        assert!(!app.preset_is_modified());
+        let stored = serde_json::to_string(&app.to_stack_preset()).unwrap();
+        assert!(!stored.contains("Zodiacal glow layer"), "layers must not leak into presets");
+
+        // Opening the folder in a fresh session brings every layer back, brush included.
+        let mut fresh = TlStackApp::new_for_test();
+        fresh.cfg.masks.add(MaskShape::Sky);
+        fresh.selected_layer = Some(0);
+        fresh.load_input_dir(dir.clone());
+        assert_eq!(fresh.cfg.masks, layers);
+        assert!(fresh.selected_layer.is_none() && fresh.layer_undo.is_empty());
+        // Queueing the folder from another session uses its own layers.
+        let mut other = TlStackApp::new_for_test();
+        other.add_folders_to_queue(vec![dir.clone()]);
+        assert_eq!(other.batch_queue[0].cfg.masks, layers);
+
+        // Another folder starts without this sequence's layers; a broken sidecar too.
+        let plain = temp_frames_dir("layers_plain", &["b1.png"]);
+        fresh.load_input_dir(plain);
+        assert!(fresh.cfg.masks.layers.is_empty());
+        app.load_input_dir(dir.clone());
+        let broken = temp_frames_dir("layers_broken", &["c1.png"]);
+        std::fs::write(sidecar_path_for_dir(&broken), b"<tlstack><masks").unwrap();
+        app.load_input_dir(broken);
+        assert!(app.cfg.masks.layers.is_empty());
+    }
+
+    #[test]
+    fn brush_strokes_undo_and_redo_without_touching_other_layers() {
+        let mut app = TlStackApp::new_for_test();
+        app.add_layer(LayerKind::Radial);
+        app.add_layer(LayerKind::Brush);
+        let empty = app.cfg.masks.clone();
+        let paint = |app: &mut TlStackApp, x: f32| {
+            app.push_layers_undo();
+            if let MaskShape::Brush(b) = &mut app.cfg.masks.layers[1].shape {
+                b.stroke((x, 0.2), (x, 0.8), 0.05, 1.0, false);
+            }
+        };
+        paint(&mut app, 0.3);
+        let one = app.cfg.masks.clone();
+        paint(&mut app, 0.7);
+        let two = app.cfg.masks.clone();
+        assert!(one != empty && two != one);
+        app.undo_layers();
+        assert_eq!(app.cfg.masks, one);
+        app.undo_layers();
+        assert_eq!(app.cfg.masks, empty);
+        app.redo_layers();
+        app.redo_layers();
+        assert_eq!(app.cfg.masks, two);
+        // A new stroke after an undo drops the redo branch.
+        app.undo_layers();
+        paint(&mut app, 0.5);
+        assert!(app.layer_redo.is_empty());
+        app.redo_layers();
+        assert!(app.cfg.masks != two && app.cfg.masks != one);
+    }
+
+    #[test]
+    fn star_shape_setting_reaches_preset_state_and_the_astro_preview() {
+        let mut app = TlStackApp::new_for_test();
+        app.cfg.astro.star_shape_enabled = true;
+        app.cfg.astro.star_shape_strength = 0.6;
+        app.cfg.astro.star_shape_threshold = 0.2;
+        assert!(app.cfg.astro.is_active());
+        assert!(app.preset_is_modified());
+        let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+        let saved: PersistedGuiState = serde_json::from_str(&json).unwrap();
+        let mut restored = TlStackApp::new_for_test();
+        restored.restore_persisted(saved);
+        assert_eq!(restored.cfg.astro, app.cfg.astro);
+        assert_eq!(restored.build_effective_config().astro, app.cfg.astro);
+        // The setting is part of the astro proxy key, so the preview cannot go stale.
+        let key = app.cfg.astro.cache_key();
+        app.cfg.astro.star_shape_threshold = 0.3;
+        assert_ne!(app.cfg.astro.cache_key(), key);
     }
 
     #[test]

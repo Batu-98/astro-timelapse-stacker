@@ -119,6 +119,7 @@ impl TlStackApp {
             self.on_develop_edited(&before);
         }
 
+        self.mask_layers_block(ui);
         self.holy_grail_block(ui);
         self.sidecar_block(ui);
     }
@@ -190,7 +191,7 @@ impl TlStackApp {
             if ui
                 .add_enabled(has_dir, egui::Button::new(crate::ui::icons::label(ph::FLOPPY_DISK, "Save sidecar")))
                 .on_hover_text(format!(
-                    "Write these adjustments, curves and keyframes to {SIDECAR_FILE_NAME} in the photo folder. The photos themselves are never changed; the file is loaded automatically next time"
+                    "Write these adjustments, curves, keyframes and mask layers to {SIDECAR_FILE_NAME} in the photo folder. The photos themselves are never changed; the file is loaded automatically next time"
                 ))
                 .clicked()
             {

@@ -71,9 +71,17 @@ struct DevelopArgs {
     #[arg(long)]
     import_xmp: bool,
 
-    /// Write the develop settings and keyframes in effect to `sequence.tlstack.xml` in the input folder
+    /// Write the develop settings, keyframes and mask layers in effect to `sequence.tlstack.xml` in the input folder
     #[arg(long)]
     save_sidecar: bool,
+
+    /// Enable star shape correction (round elongated stars) with this strength 0.0..1.0
+    #[arg(long)]
+    star_shape: Option<f32>,
+
+    /// Ellipticity (1 - short/long axis) from which a star is corrected, 0.05..0.6 [default: 0.15]
+    #[arg(long)]
+    star_shape_threshold: Option<f32>,
 }
 
 impl DevelopArgs {
@@ -794,6 +802,13 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                 active_preset.astro.star_saturation_enabled = true;
                 active_preset.astro.star_saturation = v.clamp(0.0, 4.0);
             }
+            if let Some(v) = dev.star_shape {
+                active_preset.astro.star_shape_enabled = true;
+                active_preset.astro.star_shape_strength = v.clamp(0.0, 1.0);
+            }
+            if let Some(v) = dev.star_shape_threshold {
+                active_preset.astro.star_shape_threshold = v.clamp(0.05, 0.6);
+            }
             if let Some(v) = star_reduction {
                 active_preset.astro.star_reduction_enabled = true;
                 active_preset.astro.star_reduction_strength = v.clamp(0.0, 1.0);
@@ -879,13 +894,16 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             if let Some(path) = sidecar_file {
                 let side = Sidecar::load(&path)?;
                 println!(
-                    "Sidecar:  {} (develop {}, {} keyframe(s))",
+                    "Sidecar:  {} (develop {}, {} keyframe(s), {} mask layer(s){})",
                     path.display(),
                     if side.develop.enabled { "on" } else { "off" },
-                    side.keyframes.keyframes.len()
+                    side.keyframes.keyframes.len(),
+                    side.masks.layers.len(),
+                    if side.masks.enabled { "" } else { ", masks off" }
                 );
                 cfg.develop = side.develop;
                 cfg.keyframes = side.keyframes;
+                cfg.masks = side.masks;
             }
             if dev.import_xmp {
                 match import_xmp_sequence(&frames, &cfg.develop)? {
@@ -915,6 +933,7 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                 let side = Sidecar {
                     develop: cfg.develop.clone(),
                     keyframes: cfg.keyframes.clone(),
+                    masks: cfg.masks.clone(),
                 };
                 println!("Saved sidecar to {}", side.save_for_dir(&input)?.display());
             }
@@ -1020,8 +1039,8 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                     t.flicker_measure_secs, t.astro_secs
                 );
             }
-            if t.develop_secs > 0.0 {
-                println!("         develop={:.2}s", t.develop_secs);
+            if t.develop_secs > 0.0 || t.masks_secs > 0.0 {
+                println!("         develop={:.2}s, masks={:.2}s", t.develop_secs, t.masks_secs);
             }
             if report.exif_compensated_frames > 0 {
                 println!(

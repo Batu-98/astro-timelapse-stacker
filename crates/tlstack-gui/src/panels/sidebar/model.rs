@@ -98,6 +98,7 @@ impl TlStackApp {
                 let parts: Vec<&str> = [
                     (self.cfg.flicker.is_active(), "Anti-flicker"),
                     (a.star_saturation_enabled, "Saturation"),
+                    (a.star_shape_enabled, "Shape"),
                     (a.star_reduction_enabled, "Reduction"),
                     (a.color_calibration_enabled, "Colour"),
                     (a.chroma_denoise_enabled, "Denoise"),
@@ -116,6 +117,10 @@ impl TlStackApp {
                 let mut parts: Vec<String> = Vec::new();
                 if self.cfg.develop.is_active() {
                     parts.push("On".into());
+                }
+                let layers = self.cfg.masks.layers.len();
+                if layers > 0 && self.cfg.masks.enabled {
+                    parts.push(format!("{layers} masks"));
                 }
                 if keys > 0 {
                     parts.push(format!("{keys} keyframes"));
@@ -204,6 +209,10 @@ impl TlStackApp {
         if self.open_section == Some(Section::Mask) && s != Some(Section::Mask) {
             self.tool = CanvasTool::Pan;
         }
+        // The layer tool belongs to the Photo Adjustments card in the same way.
+        if s != Some(Section::Develop) && self.tool == CanvasTool::EditLayer {
+            self.tool = CanvasTool::Pan;
+        }
         self.open_section = s;
     }
 
@@ -288,6 +297,36 @@ mod tests {
         a.cfg.keyframes.exif_compensation = true;
         a.cfg.keyframes.set(Keyframe { frame: "a.tif".into(), ..Default::default() });
         assert_eq!(a.section_summary(Section::Develop), "On · 1 keyframes · Holy Grail");
+        a.add_layer(LayerKind::Sky);
+        a.add_layer(LayerKind::Radial);
+        assert_eq!(a.section_summary(Section::Develop), "On · 2 masks · 1 keyframes · Holy Grail");
+        a.cfg.masks.enabled = false;
+        assert_eq!(a.section_summary(Section::Develop), "On · 1 keyframes · Holy Grail");
+    }
+
+    #[test]
+    fn layer_tool_follows_the_selected_layer_and_the_open_card() {
+        let mut a = TlStackApp::new_for_test();
+        a.set_open_section(Some(Section::Develop));
+        a.add_layer(LayerKind::Radial);
+        assert!(a.tool == CanvasTool::EditLayer && a.selected_layer == Some(0));
+        a.add_layer(LayerKind::Foreground);
+        assert!(a.tool == CanvasTool::Pan, "sky and foreground layers have nothing to drag");
+        a.add_layer(LayerKind::Brush);
+        assert!(a.tool == CanvasTool::EditLayer && a.selected_layer == Some(2));
+        // Leaving the card gives the canvas back to panning.
+        a.set_open_section(Some(Section::Output));
+        assert!(a.tool == CanvasTool::Pan);
+        // Undo walks back through the three additions, redo forward again.
+        a.undo_layers();
+        a.undo_layers();
+        assert_eq!(a.cfg.masks.layers.len(), 1);
+        a.redo_layers();
+        assert_eq!(a.cfg.masks.layers.len(), 2);
+        a.undo_layers();
+        a.undo_layers();
+        a.undo_layers();
+        assert!(a.cfg.masks.layers.is_empty() && a.selected_layer.is_none());
     }
 
     #[test]
@@ -333,6 +372,13 @@ mod tests {
         a.cfg.develop.curves.red = CurvePoints(vec![[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]]);
         let captured = Keyframe::capture("a.tif", &a.cfg.develop);
         a.cfg.keyframes.set(captured);
+        a.cfg.astro.star_shape_enabled = true;
+        // One layer of every kind, each selected in turn below.
+        for kind in [LayerKind::Radial, LayerKind::Brush, LayerKind::Sky, LayerKind::Foreground] {
+            a.add_layer(kind);
+        }
+        a.cfg.masks.layers[0].adjust.exposure = 0.5;
+        let masks_before = a.cfg.masks.clone();
         let develop_before = a.cfg.develop.clone();
 
         let ctx = egui::Context::default();
@@ -346,6 +392,14 @@ mod tests {
         assert_eq!(a.optics_override, OpticsOverride::default());
         assert_eq!(a.cfg.develop, develop_before);
         assert_eq!(a.cfg.keyframes.keyframes.len(), 1);
+        // The layer editor of every mask type lays out too, and drawing it changes nothing.
+        for idx in 0..4 {
+            a.selected_layer = Some(idx);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| a.mask_layers_block(ui));
+            });
+        }
+        assert_eq!(a.cfg.masks, masks_before);
     }
 
     #[test]

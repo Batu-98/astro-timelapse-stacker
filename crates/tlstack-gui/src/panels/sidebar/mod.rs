@@ -3,6 +3,7 @@ use crate::prelude::*;
 mod align;
 mod astro;
 pub(crate) mod develop;
+pub(crate) mod layers;
 mod card;
 mod mask;
 mod model;

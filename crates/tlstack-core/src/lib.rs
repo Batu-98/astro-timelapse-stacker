@@ -18,6 +18,7 @@ pub mod pipeline;
 pub mod preset;
 pub mod sidecar;
 pub mod stack;
+pub mod star_shape;
 pub mod stars;
 pub mod synthetic;
 pub mod sysinfo;
@@ -40,6 +41,7 @@ pub use develop::{
     apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,
 };
 pub use error::{Result, TlError};
+pub use star_shape::mean_star_ellipticity;
 pub use masks::{
     apply_masks, BrushMask, LocalAdjust, MaskLayer, MaskPlanes, MaskShape, MaskStack, RadialMask,
 };
