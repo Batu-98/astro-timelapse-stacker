@@ -1,4 +1,5 @@
 pub(crate) mod icons;
+pub(crate) mod scrubber;
 pub(crate) mod theme;
 pub(crate) mod toast;
 pub(crate) mod widgets;
