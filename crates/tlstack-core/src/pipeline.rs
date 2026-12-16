@@ -24,19 +24,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// How start/end boundary frames are handled when `window_size > 1`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EdgeHandling {
     /// Only emit full windows of size `N`: yields `(M - N) / stride + 1` frames with uniform noise level.
+    #[default]
     FullWindowsOnly,
     /// Emit an output frame centered on every stride step `0, stride, 2*stride, ...` by clamping the
     /// window at sequence boundaries (keeps exact 1:1 frame count when `stride == 1`).
     KeepFrameCount,
-}
-
-impl Default for EdgeHandling {
-    fn default() -> Self {
-        Self::FullWindowsOnly
-    }
 }
 
 /// Optional direct FFmpeg video export settings.
@@ -294,6 +289,7 @@ pub fn build_calibration_masters(
 
 /// Stream-process an entire timelapse sequence using a bounded Ring Buffer of size `window_size`.
 /// Every input frame is decoded, calibrated, demosaiced, and star-detected **at most once**.
+#[allow(clippy::too_many_arguments)]
 pub fn process_sequence(
     input_frames: &[PathBuf],
     output_dir: &Path,
@@ -355,6 +351,7 @@ pub fn process_sequence(
 }
 
 /// Stream-process a timelapse sequence using pre-built/cached `MasterDark` and `MasterFlat`.
+#[allow(clippy::too_many_arguments)]
 pub fn process_sequence_with_masters(
     input_frames: &[PathBuf],
     output_dir: &Path,
@@ -454,7 +451,7 @@ pub fn process_sequence_with_masters(
         tf_cache.retain(|&(a, b), _| a >= win_start && b >= win_start);
 
         // Load any missing frames in `[win_start, win_end)`
-        for frame_idx in win_start..win_end {
+        for (frame_idx, path) in input_frames.iter().enumerate().take(win_end).skip(win_start) {
             if ring.iter().any(|c| c.index == frame_idx) {
                 continue;
             }
@@ -464,7 +461,6 @@ pub fn process_sequence_with_masters(
                 }
             }
 
-            let path = &input_frames[frame_idx];
             let (image, dc_secs, dm_secs) =
                 decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg)?;
             timings.decode_calibrate_secs += dc_secs;
@@ -599,11 +595,9 @@ pub fn process_sequence_with_masters(
         }
         timings.align_secs += t_align.elapsed().as_secs_f64();
 
-        let avg_inliers = if win_neighbors > 0 {
-            win_inliers_sum / win_neighbors
-        } else {
-            ref_frame.stars.len()
-        };
+        let avg_inliers = win_inliers_sum
+            .checked_div(win_neighbors)
+            .unwrap_or(ref_frame.stars.len());
         let avg_rms = if win_neighbors > 0 {
             win_rms_sum / win_neighbors as f32
         } else {
@@ -799,11 +793,10 @@ pub fn process_sequence_with_masters(
                 let lo = fidx.saturating_sub(1);
                 let hi = (fidx + 1).min(input_frames.len() - 1);
                 ring.retain(|c| c.index >= lo && c.index <= hi);
-                for need_idx in lo..=hi {
+                for (need_idx, path) in input_frames.iter().enumerate().take(hi + 1).skip(lo) {
                     if ring.iter().any(|c| c.index == need_idx) {
                         continue;
                     }
-                    let path = &input_frames[need_idx];
                     let (image, dc_secs, dm_secs) =
                         decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg)?;
                     timings.decode_calibrate_secs += dc_secs;
@@ -983,13 +976,13 @@ pub fn preview_single_window_with_masters(
     let mut center_img_opt = Some(center_img);
 
     let mut loaded: Vec<(LinearImage, Vec<Star>)> = Vec::with_capacity(end - start);
-    for idx in start..end {
+    for (idx, frame_path) in input_frames.iter().enumerate().take(end).skip(start) {
         let img = if idx == center {
             center_img_opt
                 .take()
                 .expect("center frame visited once in window")
         } else {
-            let im = decode_and_calibrate_frame(&input_frames[idx], master_dark, master_flat, cfg)?;
+            let im = decode_and_calibrate_frame(frame_path, master_dark, master_flat, cfg)?;
             if im.width != w || im.height != h {
                 return Err(TlError::DimensionMismatch {
                     expected_w: w,
@@ -1058,11 +1051,7 @@ pub fn preview_single_window_with_masters(
         reference_image,
         stacked_image: stacked,
         reference_stars,
-        avg_inliers: if neighbors > 0 {
-            sum_inliers / neighbors
-        } else {
-            0
-        },
+        avg_inliers: sum_inliers.checked_div(neighbors).unwrap_or(0),
         avg_rms_px: if neighbors > 0 {
             sum_rms / neighbors as f32
         } else {

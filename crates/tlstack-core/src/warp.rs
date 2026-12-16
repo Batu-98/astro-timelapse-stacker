@@ -29,10 +29,9 @@ pub fn sample_catmull_rom(img: &LinearImage, x: f32, y: f32) -> Option<[f32; 3]>
         let w_usize = w as usize;
         let x0 = (ix - 1) as usize;
         let y0 = (iy - 1) as usize;
-        for dy in 0..4usize {
+        for (dy, &ky) in wy.iter().enumerate() {
             let row_start = ((y0 + dy) * w_usize + x0) * 3;
             let taps = &img.data[row_start..row_start + 12];
-            let ky = wy[dy];
             let rr = taps[0] as f32 * wx[0]
                 + taps[3] as f32 * wx[1]
                 + taps[6] as f32 * wx[2]

@@ -1,5 +1,13 @@
 use crate::prelude::*;
 
+type CachedMasters = (
+    Option<Arc<MasterDark>>,
+    Option<Arc<MasterFlat>>,
+    Vec<PathBuf>,
+    Vec<PathBuf>,
+);
+type BuiltMasters = (Option<Arc<MasterDark>>, Option<Arc<MasterFlat>>);
+
 impl TlStackApp {
     pub(crate) fn current_fit_img_scale(&self, ctx: &egui::Context) -> Option<f32> {
         let img = self.current_image.as_ref()?;
@@ -518,15 +526,7 @@ impl TlStackApp {
         }
     }
 
-    pub(crate) fn resolve_cached_masters(
-        &self,
-        input_color: InputColorSpace,
-    ) -> (
-        Option<Arc<MasterDark>>,
-        Option<Arc<MasterFlat>>,
-        Vec<PathBuf>,
-        Vec<PathBuf>,
-    ) {
+    pub(crate) fn resolve_cached_masters(&self, input_color: InputColorSpace) -> CachedMasters {
         let dark_cached = if self.dark_frames.is_empty() {
             None
         } else if self.cached_dark_key.as_ref()
@@ -560,7 +560,7 @@ impl TlStackApp {
         flats: &[PathBuf],
         input_color: InputColorSpace,
         tx: &mpsc::Sender<WorkerMsg>,
-    ) -> tlstack_core::Result<(Option<Arc<MasterDark>>, Option<Arc<MasterFlat>>)> {
+    ) -> tlstack_core::Result<BuiltMasters> {
         let mut built_any = false;
         let dark = match (dark_cached, darks.is_empty()) {
             (Some(d), false) => Some(d),

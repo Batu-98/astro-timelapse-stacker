@@ -349,6 +349,7 @@ pub fn align_stars(
 /// Fit a regularized, smooth 2D displacement grid using iterative Gaussian RBF boosting
 /// on the post-homography star residuals, with spatial-neighbor vector consistency filtering
 /// so false star matches can never distort the wide-angle lens mesh.
+#[allow(clippy::too_many_arguments)]
 fn fit_local_mesh(
     h: &Matrix3<f64>,
     ref_stars: &[Star],
@@ -518,7 +519,7 @@ fn match_triangles(ref_stars: &[Star], src_stars: &[Star]) -> Vec<(usize, usize)
             scored.push((best_v, ri, best_si));
         }
     }
-    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     scored.into_iter().take(60).map(|(_, r, s)| (r, s)).collect()
 }
 
@@ -648,7 +649,9 @@ fn fit_similarity_2pt(
 /// Normalized Direct Linear Transform (Hartley DLT) for 3x3 projective homography.
 /// Accumulates the 9x9 normal matrix A^T A on the stack (zero heap allocation, exact for n >= 4)
 /// and extracts the unit eigenvector corresponding to the smallest eigenvalue.
-fn fit_homography_dlt(pairs: &[((f64, f64), (f64, f64))]) -> Option<Matrix3<f64>> {
+type PointPair = ((f64, f64), (f64, f64));
+
+fn fit_homography_dlt(pairs: &[PointPair]) -> Option<Matrix3<f64>> {
     let n = pairs.len();
     if n < 4 {
         return None;

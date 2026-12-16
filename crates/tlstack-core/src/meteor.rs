@@ -14,33 +14,23 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 
 /// Detection sensitivity preset controlling SNR hysteresis and minimum streak length.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MeteorSensitivity {
     Low,
+    #[default]
     Medium,
     High,
 }
 
-impl Default for MeteorSensitivity {
-    fn default() -> Self {
-        Self::Medium
-    }
-}
-
 /// Output coordinate space for extracted meteor trail layers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MeteorCoordMode {
     /// Keep each meteor in its original captured sensor frame coordinates.
+    #[default]
     Original,
     /// Warp every meteor layer to align with the star field of a single reference frame (Radiant composite).
     /// When `ref_frame_index` is `None`, the sequence middle frame is used automatically.
     AlignedToReference { ref_frame_index: Option<usize> },
-}
-
-impl Default for MeteorCoordMode {
-    fn default() -> Self {
-        Self::Original
-    }
 }
 
 /// Configuration for the bonus Meteor Trail Layered TIFF export.
@@ -621,7 +611,7 @@ fn compute_residual_map(
         .for_each(|(dy, row_out)| {
             let y_start = dy * (scale as usize);
             let y_end = ((dy + 1) * (scale as usize)).min(h_usize);
-            for dx in 0..(ds_w as usize) {
+            for (dx, out_cell) in row_out.iter_mut().enumerate().take(ds_w as usize) {
                 let x_start = dx * (scale as usize);
                 let x_end = ((dx + 1) * (scale as usize)).min(w_usize);
                 let mut block_max = 0.0f32;
@@ -656,7 +646,7 @@ fn compute_residual_map(
                         }
                     }
                 }
-                row_out[dx] = block_max;
+                *out_cell = block_max;
             }
         });
 
@@ -1263,7 +1253,8 @@ fn build_anchor_transforms(
     };
 
     // Shared cache of adjacent homographies `(a -> b) => Option<(H, rms_px)>` across all target frames
-    let mut adj_cache: HashMap<(usize, usize), Option<(Matrix3<f64>, f32)>> = HashMap::new();
+    type AdjHomographyCache = HashMap<(usize, usize), Option<(Matrix3<f64>, f32)>>;
+    let mut adj_cache: AdjHomographyCache = HashMap::new();
     let mut get_adj_homography = |a: usize, b: usize| -> Option<(Matrix3<f64>, f32)> {
         if let Some(&cached) = adj_cache.get(&(a, b)) {
             return cached;

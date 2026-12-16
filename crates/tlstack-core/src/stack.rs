@@ -23,20 +23,15 @@ impl Default for StackMode {
 }
 
 /// How the foreground (ground) region is handled when a Sky Mask is active.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GroundMode {
     /// Stack unaligned frames over the same sliding window (reduces ground noise by sqrt(N) while preserving light changes).
+    #[default]
     WindowStack,
     /// Keep the exact center reference frame for the ground (ideal when foreground trees/grass sway in wind).
     ReferenceOnly,
     /// Ignore sky mask and align/stack the entire image as sky.
     AllSky,
-}
-
-impl Default for GroundMode {
-    fn default() -> Self {
-        Self::WindowStack
-    }
 }
 
 /// Parameters controlling tiled stacking and horizon blending.

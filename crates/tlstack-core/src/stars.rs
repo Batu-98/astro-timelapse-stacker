@@ -63,19 +63,19 @@ pub fn detect_stars(
     const INV: f32 = 1.0 / 65535.0;
     luma.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let base = y * w * 3;
-        for x in 0..w {
+        for (x, pixel) in row.iter_mut().enumerate().take(w) {
             let i = base + x * 3;
             let r = image.data[i] as f32 * INV;
             let g = image.data[i + 1] as f32 * INV;
             let b = image.data[i + 2] as f32 * INV;
-            row[x] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            *pixel = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         }
     });
 
     // 2. Coarse-grid local background (cell size ~32..64 px)
-    let cell = ((w.min(h) / 24).clamp(16, 64)) as usize;
-    let gx = (w + cell - 1) / cell;
-    let gy = (h + cell - 1) / cell;
+    let cell = (w.min(h) / 24).clamp(16, 64);
+    let gx = w.div_ceil(cell);
+    let gy = h.div_ceil(cell);
     let mut bg_grid = vec![0.0f32; gx * gy];
 
     bg_grid
@@ -128,8 +128,8 @@ pub fn detect_stars(
 
     // 3. Subtract local background in-place to avoid a duplicate full-frame f32 allocation
     luma.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            row[x] -= sample_bg(x, y);
+        for (x, pixel) in row.iter_mut().enumerate().take(w) {
+            *pixel -= sample_bg(x, y);
         }
     });
     let sub = luma;

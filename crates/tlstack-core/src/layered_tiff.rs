@@ -183,10 +183,7 @@ fn write_layered_tiff_sources(
             }
             LayerSource::Sparse(s) => {
                 for sp in &s.spans {
-                    let span_end = sp
-                        .x_rel
-                        .checked_add(sp.pixels.len() as u32)
-                        .unwrap_or(u32::MAX);
+                    let span_end = sp.x_rel.saturating_add(sp.pixels.len() as u32);
                     if sp.y_rel >= height || span_end > width {
                         return Err(TlError::ImageEncode {
                             path: path.to_path_buf(),
@@ -620,7 +617,7 @@ fn build_tag_37724_payload(path: &Path, layers: &[LayerSource<'_>]) -> Result<Ve
             .collect();
         extra.push(ascii_name.len() as u8);
         extra.extend_from_slice(&ascii_name);
-        while (1 + ascii_name.len() + (extra.len() - 8 - 1 - ascii_name.len())) % 4 != 0 {
+        while !(extra.len() - 8).is_multiple_of(4) {
             extra.push(0u8);
         }
 

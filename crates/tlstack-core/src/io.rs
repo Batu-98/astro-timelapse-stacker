@@ -220,18 +220,13 @@ fn natural_cmp_str(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// How standard non-RAW inputs (TIFF/PNG/JPEG) should be linearized on load.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InputColorSpace {
     /// Assume sRGB gamma for standard TIFF/PNG/JPEG and convert to linear (recommended for camera/Lightroom exports).
+    #[default]
     Srgb,
     /// Input TIFF/PNG is already linear (no inverse gamma applied).
     Linear,
-}
-
-impl Default for InputColorSpace {
-    fn default() -> Self {
-        Self::Srgb
-    }
 }
 
 /// Decode any supported RAW or standard image file into a `DecodedFrame`.
@@ -451,7 +446,7 @@ fn compute_cam_to_srgb(raw: &rawler::RawImage) -> [[f32; 3]; 3] {
     // Standard XYZ (D65) -> linear sRGB matrix
     const XYZ_TO_SRGB: [[f32; 3]; 3] = [
         [3.2404542, -1.5371385, -0.4985314],
-        [-0.9692660, 1.8760108, 0.0415560],
+        [-0.969_266, 1.876_010_8, 0.041_556],
         [0.0556434, -0.2040259, 1.0572252],
     ];
 
@@ -726,20 +721,15 @@ impl OutputFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputGamma {
     /// Standard sRGB transfer curve (recommended for Lightroom, Premiere, web).
+    #[default]
     Srgb,
     /// Rec.709 video transfer curve (recommended for DaVinci Resolve / video grading).
     Rec709,
     /// Pure linear 16-bit (for astro post-processing / PixInsight / ACES).
     Linear,
-}
-
-impl Default for OutputGamma {
-    fn default() -> Self {
-        Self::Srgb
-    }
 }
 
 #[inline]
@@ -1045,8 +1035,8 @@ impl FfmpegVideoWriter {
             .par_chunks_exact_mut(row_bytes)
             .zip(image.data.par_chunks_exact(row_samples))
             .for_each(|(dst_row, src_row)| {
-                for (dst, &v) in dst_row.chunks_exact_mut(2).zip(src_row.iter()) {
-                    dst.copy_from_slice(&lut[v as usize].to_le_bytes());
+                for (dst, &v) in dst_row.as_chunks_mut::<2>().0.iter_mut().zip(src_row.iter()) {
+                    *dst = lut[v as usize].to_le_bytes();
                 }
             });
         let write_res = {

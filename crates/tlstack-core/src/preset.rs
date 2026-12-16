@@ -9,17 +9,12 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Flat representation of `StackMode` for safe TOML serialization without sub-tables.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PresetStackMode {
+    #[default]
     KappaSigma,
     Mean,
     Median,
-}
-
-impl Default for PresetStackMode {
-    fn default() -> Self {
-        Self::KappaSigma
-    }
 }
 
 /// Flat, human-editable TOML preset storing all `StackConfig` & video export settings.

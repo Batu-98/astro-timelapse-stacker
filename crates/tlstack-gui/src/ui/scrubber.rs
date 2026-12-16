@@ -151,6 +151,6 @@ mod tests {
 
     #[test]
     fn no_excluded_no_runs() {
-        assert!(excluded_runs(&vec![false; 50], 300).is_empty());
+        assert!(excluded_runs(&[false; 50], 300).is_empty());
     }
 }

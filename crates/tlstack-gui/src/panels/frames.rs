@@ -48,11 +48,16 @@ impl TlStackApp {
 
                 ui.horizontal(|ui| {
                     let can_edit = !self.is_batch_running;
+                    let has_filter = !self.frame_filter.is_empty();
+                    let reserve = if has_filter { 120.0 } else { 92.0 };
                     ui.add(
                         egui::TextEdit::singleline(&mut self.frame_filter)
                             .hint_text(format!("{}  Filter", ph::MAGNIFYING_GLASS))
-                            .desired_width(ui.available_width() - 92.0),
+                            .desired_width((ui.available_width() - reserve).max(40.0)),
                     );
+                    if has_filter && icon_button(ui, ph::X, "Clear filter", false).clicked() {
+                        self.frame_filter.clear();
+                    }
                     ui.add_enabled_ui(can_edit, |ui| {
                         let all_on = self.frame_enabled.iter().all(|&e| e);
                         if icon_button(

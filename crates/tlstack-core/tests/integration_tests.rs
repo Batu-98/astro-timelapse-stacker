@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 use tlstack_core::align::{align_stars, AlignConfig, StarTransform};
 use tlstack_core::calibration::{build_master_dark, build_master_flat, calibrate_rgb};
 use tlstack_core::image_buf::{float_to_u16, DecodedFrame, LinearImage, SkyMask};
@@ -1333,7 +1335,7 @@ fn test_output_lut_matches_scalar_transfer_and_zero_copy_linear_tiff() {
 
     // 3. Solid-color JPEG8 (zero DCT high-frequency error) matches scalar 8-bit transfer
     let mut solid = LinearImage::new_zeroed(32, 32);
-    for chunk in solid.data.chunks_exact_mut(3) {
+    for chunk in solid.data.as_chunks_mut::<3>().0 {
         chunk[0] = 16000;
         chunk[1] = 24000;
         chunk[2] = 32000;
