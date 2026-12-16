@@ -33,7 +33,13 @@ impl TlStackApp {
 
     fn after_layers_restored(&mut self) {
         let n = self.cfg.masks.layers.len();
-        self.selected_layer = self.selected_layer.filter(|i| *i < n).or(n.checked_sub(1));
+        let keep_tool = self.tool;
+        self.select_layer(self.selected_layer.filter(|i| *i < n).or(n.checked_sub(1)));
+        // Keep panning if the user was panning; never leave the layer tool on a layer
+        // that has nothing to drag.
+        if keep_tool != CanvasTool::EditLayer && self.tool == CanvasTool::EditLayer {
+            self.tool = keep_tool;
+        }
         self.on_layers_edited();
     }
 

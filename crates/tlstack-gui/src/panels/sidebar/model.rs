@@ -318,7 +318,12 @@ mod tests {
         a.set_open_section(Some(Section::Output));
         assert!(a.tool == CanvasTool::Pan);
         // Undo walks back through the three additions, redo forward again.
+        a.set_open_section(Some(Section::Develop));
+        a.select_layer(Some(2));
+        assert!(a.tool == CanvasTool::EditLayer);
+        // Undoing the brush layer selects the foreground layer: nothing to drag there.
         a.undo_layers();
+        assert!(a.selected_layer == Some(1) && a.tool == CanvasTool::Pan);
         a.undo_layers();
         assert_eq!(a.cfg.masks.layers.len(), 1);
         a.redo_layers();
