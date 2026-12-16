@@ -2487,6 +2487,16 @@ fn test_faz2_anti_flicker_removes_jitter_and_keeps_sunset_ramp() {
         slope(&after)
     );
 
+    // All-sky mode ignores a leftover painted mask in the brightness measurement too, exactly
+    // as the stack does: with and without the mask the output is byte-identical.
+    night_cfg.stack.ground_mode = tlstack_core::stack::GroundMode::AllSky;
+    let with_mask = process_sequence(&night_paths, &tmp.join("allsky_mask"), Some(&syn.ground_truth_mask), &[], &[], &night_cfg, None, |_| {})
+        .unwrap();
+    let without = process_sequence(&night_paths, &tmp.join("allsky_plain"), None, &[], &[], &night_cfg, None, |_| {}).unwrap();
+    for (a, b) in with_mask.output_paths.iter().zip(&without.output_paths) {
+        assert!(std::fs::read(a).unwrap() == std::fs::read(b).unwrap(), "all-sky output depends on the mask");
+    }
+
     // Strength 0 is the same as off.
     cfg.window_size = 1;
     cfg.flicker.strength = 0.0;

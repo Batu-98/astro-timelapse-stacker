@@ -1298,6 +1298,7 @@ impl TlStackApp {
     }
 
     pub(crate) fn rebuild_textures_if_needed(&mut self, ctx: &egui::Context) {
+        let stacked_redrawn = self.textures_dirty;
         if self.textures_dirty {
             self.textures_dirty = false;
             let max_tex_side = (ctx.input(|i| i.max_texture_side) as u32).clamp(600, 16384);
@@ -1334,6 +1335,11 @@ impl TlStackApp {
         if self.mask_tex_dirty {
             self.mask_tex_dirty = false;
             self.astro_mask_key = None;
+            // The astro stage only works on the sky, so an edited mask changes the stacked
+            // preview too: redraw it (debounced, so a brush stroke stays smooth).
+            if self.cfg.astro.is_active() && self.stacked_preview.is_some() && !stacked_redrawn {
+                self.schedule_preview_refresh();
+            }
             if let Some(mask) = &self.sky_mask {
                 let mut rgba = vec![0u8; (mask.width as usize) * (mask.height as usize) * 4];
                 for (i, &a) in mask.alpha.iter().enumerate() {

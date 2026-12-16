@@ -206,7 +206,15 @@ fn read_raw_meta(path: &Path) -> Result<FrameMeta> {
     let lens = md
         .lens
         .as_ref()
-        .and_then(|l| clean(&format!("{} {}", l.lens_make, l.lens_model)))
+        .and_then(|l| {
+            // Many lens models already start with the maker's name.
+            let (make, model) = (l.lens_make.trim(), l.lens_model.trim());
+            if make.is_empty() || model.to_ascii_uppercase().starts_with(&make.to_ascii_uppercase()) {
+                clean(model)
+            } else {
+                clean(&format!("{make} {model}"))
+            }
+        })
         .or_else(|| exif.lens_model.as_deref().and_then(clean));
     Ok(FrameMeta {
         make: clean(&md.make),

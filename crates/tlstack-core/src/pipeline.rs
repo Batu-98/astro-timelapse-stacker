@@ -531,9 +531,10 @@ pub fn process_sequence_with_masters(
     let flicker_gains: Option<Vec<f32>> =
         if cfg.flicker.is_active() && !is_meteor_only && input_frames.len() >= 3 {
             let t_fl = Instant::now();
+            // Same rule as the stack itself: in all-sky mode a leftover painted mask is ignored.
             let gains = measure_flicker_gains(
                 input_frames,
-                sky_mask,
+                sky_mask.filter(|_| cfg.stack.ground_mode != GroundMode::AllSky),
                 cfg,
                 worker_pool.as_ref(),
                 cancel.as_ref(),

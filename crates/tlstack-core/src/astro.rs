@@ -148,6 +148,11 @@ struct AstroStar {
     search: i32,
 }
 
+/// Measure every star once (in parallel); the result is shared by the tools that follow.
+fn measure_stars(img: &LinearImage, stars: &[AstroStar], rmax: f32) -> Vec<Option<StarShape>> {
+    stars.par_iter().map(|s| measure_star(img, s, rmax)).collect()
+}
+
 fn measure_star(img: &LinearImage, astro_star: &AstroStar, rmax: f32) -> Option<StarShape> {
     let (w, h) = (img.width as i32, img.height as i32);
     let star = &astro_star.star;
@@ -328,20 +333,24 @@ pub fn apply_astro(
     }
     let stars = detect_astro_stars(img, mask);
     let rmax = max_star_radius(img.width, img.height);
+    // Centre and width of each star, measured once. Colour calibration and chroma denoise
+    // do not move or resize stars, so the first three tools share it; saturation measures
+    // again because star reduction has changed the widths by then.
+    let shapes = measure_stars(img, &stars, rmax);
 
     if cfg.color_calibration_enabled {
-        let estimate = estimate_star_white_balance(img, &stars, rmax);
+        let estimate = estimate_star_white_balance(img, &stars, &shapes);
         let gain = state.advance_color_gain(estimate);
         apply_channel_gain(img, gain);
     }
     state.frames_seen += 1;
 
     if cfg.chroma_denoise_enabled && cfg.chroma_denoise_strength > 1e-3 {
-        let protect = build_star_mask(img, &stars, rmax, cfg.star_mask_feather);
+        let protect = build_star_mask(img, &shapes, cfg.star_mask_feather);
         chroma_denoise(img, &protect, cfg.chroma_denoise_strength.clamp(0.0, 1.0));
     }
     if cfg.star_reduction_enabled && cfg.star_reduction_strength > 1e-3 {
-        reduce_stars(img, &stars, rmax, cfg.star_reduction_strength.clamp(0.0, 1.0));
+        reduce_stars(img, &stars, &shapes, rmax, cfg.star_reduction_strength.clamp(0.0, 1.0));
     }
     if cfg.star_saturation_enabled && (cfg.star_saturation - 1.0).abs() > 1e-3 {
         saturate_stars(img, &stars, rmax, cfg.star_saturation.clamp(0.0, 4.0), cfg.star_mask_feather);
@@ -377,14 +386,24 @@ impl AstroState {
 /// and atmospheric extinction tint everything alike. The median star colour (background
 /// subtracted, unsaturated stars only) therefore measures the overall cast. Gains are
 /// normalised so luminance is unchanged.
-fn estimate_star_white_balance(img: &LinearImage, stars: &[AstroStar], rmax: f32) -> Option<[f32; 3]> {
+fn estimate_star_white_balance(
+    img: &LinearImage,
+    stars: &[AstroStar],
+    shapes: &[Option<StarShape>],
+) -> Option<[f32; 3]> {
+    let (w, h) = (img.width as i32, img.height as i32);
     let mut log_rg = Vec::new();
     let mut log_bg = Vec::new();
-    for star in stars.iter().filter(|s| s.star.snr >= 8.0) {
-        let Some(shape) = measure_star(img, star, rmax) else {
+    for (star, shape) in stars.iter().zip(shapes) {
+        let Some(shape) = shape.filter(|_| star.star.snr >= 8.0) else {
             continue;
         };
         let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
+        // Re-centring can leave a star within two pixels of the border; its 5x5 window
+        // would not fit, so it is not used for the colour estimate.
+        if ix < 2 || iy < 2 || ix >= w - 2 || iy >= h - 2 {
+            continue;
+        }
         let mut flux = [0.0f32; 3];
         let mut clipped = false;
         for dy in -2..=2 {
@@ -432,16 +451,13 @@ fn apply_channel_gain(img: &mut LinearImage, gain: [f32; 3]) {
 }
 
 /// One-byte soft star mask (`255` = star) used to protect stars from chroma denoise.
-fn build_star_mask(img: &LinearImage, stars: &[AstroStar], rmax: f32, feather_ref_px: f32) -> Vec<u8> {
+fn build_star_mask(img: &LinearImage, shapes: &[Option<StarShape>], feather_ref_px: f32) -> Vec<u8> {
     let (w, h) = (img.width as usize, img.height as usize);
     let feather = ScaledRadius::from_px_at_ref(feather_ref_px.max(0.0), ScaledRadius::DEFAULT_REF_DIM)
         .px_for(img.width, img.height)
         .max(1.0);
     let mut mask = vec![0u8; w * h];
-    for star in stars {
-        let Some(shape) = measure_star(img, star, rmax) else {
-            continue;
-        };
+    for shape in shapes.iter().flatten() {
         let core = 2.0 * shape.hwhm + 1.0;
         let outer = core + feather;
         let r = outer.ceil() as i32;
@@ -472,17 +488,25 @@ fn build_star_mask(img: &LinearImage, stars: &[AstroStar], rmax: f32, feather_re
 /// stays put (the core keeps its peak), the mapping returns to identity at the edge `R`, and
 /// because it is monotonic every new value lies between the old value and the sky further
 /// out. A star profile therefore narrows without ever dipping below its surroundings.
-fn reduce_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, strength: f32) {
+fn reduce_stars(
+    img: &mut LinearImage,
+    stars: &[AstroStar],
+    shapes: &[Option<StarShape>],
+    rmax: f32,
+    strength: f32,
+) {
     // Faint stars first so that where two stars overlap the brighter one has the last word.
-    let mut order: Vec<&AstroStar> = stars.iter().filter(|s| snr_weight(s.star.snr) > 0.0).collect();
-    order.sort_unstable_by(|a, b| a.star.flux.total_cmp(&b.star.flux));
+    let mut order: Vec<(&AstroStar, StarShape)> = stars
+        .iter()
+        .zip(shapes)
+        .filter(|(s, _)| snr_weight(s.star.snr) > 0.0)
+        .filter_map(|(s, shape)| shape.map(|shape| (s, shape)))
+        .collect();
+    order.sort_unstable_by(|a, b| a.0.star.flux.total_cmp(&b.0.star.flux));
 
     let (w, h) = (img.width as i32, img.height as i32);
     let mut patch: Vec<[f32; 3]> = Vec::new();
-    for star in order {
-        let Some(shape) = measure_star(img, star, rmax) else {
-            continue;
-        };
+    for (star, shape) in order {
         let k = MAX_REDUCTION_K * strength * snr_weight(star.star.snr);
         let radius = (3.0 * shape.hwhm + 2.0).clamp(4.0, rmax);
         let r = radius.ceil() as i32;
@@ -530,12 +554,15 @@ fn saturate_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, saturat
         .px_for(img.width, img.height)
         .max(1.0);
     let (w, h) = (img.width as i32, img.height as i32);
-    let mut order: Vec<&AstroStar> = stars.iter().filter(|s| snr_weight(s.star.snr) > 0.0).collect();
-    order.sort_unstable_by(|a, b| a.star.flux.total_cmp(&b.star.flux));
-    for star in order {
-        let Some(shape) = measure_star(img, star, rmax) else {
-            continue;
-        };
+    let shapes = measure_stars(img, stars, rmax);
+    let mut order: Vec<(&AstroStar, StarShape)> = stars
+        .iter()
+        .zip(&shapes)
+        .filter(|(s, _)| snr_weight(s.star.snr) > 0.0)
+        .filter_map(|(s, shape)| shape.map(|shape| (s, shape)))
+        .collect();
+    order.sort_unstable_by(|a, b| a.0.star.flux.total_cmp(&b.0.star.flux));
+    for (star, shape) in order {
         let core = 2.0 * shape.hwhm + 1.0;
         let outer = core + feather;
         let r = outer.ceil() as i32;
@@ -1007,6 +1034,40 @@ mod tests {
         let (c1, c2) = (change(1), change(2));
         // Mean change per sample stays far below the noise amplitude (0.02 peak to peak).
         assert!(c1 < 0.0005 && c2 < 0.0005, "faint-star edits too strong: {c1} / {c2}");
+    }
+
+    #[test]
+    fn a_star_recentred_onto_the_border_does_not_break_colour_calibration() {
+        // A star listed a few pixels inside the frame whose light actually peaks right at the
+        // edge: re-centring moves it to within two pixels of the border on every side in turn.
+        let (w, h) = (200u32, 160u32);
+        for (lx, ly, tx, ty) in [
+            (194.0, 80.0, 198.6, 80.0),
+            (5.0, 80.0, 0.4, 80.0),
+            (100.0, 154.0, 100.0, 158.6),
+            (100.0, 5.0, 100.0, 0.4),
+        ] {
+            let mut img = LinearImage::new_zeroed(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let d2 = (x as f32 - tx).powi(2) + (y as f32 - ty).powi(2);
+                    let v = 0.05 + 0.5 * (-d2 / (2.0 * 1.2 * 1.2)).exp();
+                    img.set_rgb_f32(x, y, [v, v * 0.9, v * 0.8]);
+                }
+            }
+            let star = AstroStar {
+                star: Star { x: lx, y: ly, flux: 1.0, peak: 0.5, snr: 50.0 },
+                search: 2,
+            };
+            let rmax = max_star_radius(w, h);
+            let shapes = measure_stars(&img, &[star], rmax);
+            // Must not panic, whatever it decides about the star.
+            let _ = estimate_star_white_balance(&img, &[star], &shapes);
+            let mut out = img.clone();
+            let _ = build_star_mask(&out, &shapes, 3.0);
+            reduce_stars(&mut out, &[star], &shapes, rmax, 1.0);
+            saturate_stars(&mut out, &[star], rmax, 2.0, 3.0);
+        }
     }
 
     #[test]
