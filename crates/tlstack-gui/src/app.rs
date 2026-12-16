@@ -37,6 +37,12 @@ pub(crate) struct TlStackApp {
     pub(crate) video_codec: VideoCodec,
     pub(crate) video_fps: u32,
     pub(crate) video_filename: String,
+    pub(crate) video_resolution: VideoResolution,
+    pub(crate) video_aspect: VideoAspect,
+    pub(crate) video_fit_mode: VideoFitMode,
+    pub(crate) video_quality: VideoQuality,
+    pub(crate) video_custom_w: u32,
+    pub(crate) video_custom_h: u32,
     pub(crate) enable_meteor_tiff: bool,
     pub(crate) meteor_sensitivity: MeteorSensitivity,
     pub(crate) meteor_align_to_ref: bool,
@@ -167,6 +173,10 @@ pub(crate) struct TlStackApp {
     /// Tint the area covered by the selected layer.
     pub(crate) show_layer_overlay: bool,
     pub(crate) layer_overlay_tex: Option<(u64, egui::TextureHandle)>,
+    /// Lazily queried GPU compute adapter info shown in Program Settings (never polled per frame).
+    pub(crate) cached_gpu_info: Option<GpuDeviceInfo>,
+    /// True once a background thread has been spawned to probe GPU adapter info.
+    pub(crate) gpu_probe_started: bool,
 }
 
 impl Drop for TlStackApp {
@@ -216,6 +226,12 @@ impl TlStackApp {
             video_codec: VideoCodec::H264Mp4,
             video_fps: 24,
             video_filename: "timelapse_stacked.mp4".to_string(),
+            video_resolution: VideoResolution::Original,
+            video_aspect: VideoAspect::Original,
+            video_fit_mode: VideoFitMode::Crop,
+            video_quality: VideoQuality::High,
+            video_custom_w: 3840,
+            video_custom_h: 2160,
             enable_meteor_tiff: false,
             meteor_sensitivity: MeteorSensitivity::Medium,
             meteor_align_to_ref: false,
@@ -301,6 +317,8 @@ impl TlStackApp {
             layer_stroke_last: None,
             show_layer_overlay: true,
             layer_overlay_tex: None,
+            cached_gpu_info: None,
+            gpu_probe_started: false,
         }
     }
 
@@ -356,6 +374,14 @@ impl TlStackApp {
         }
         self.theme = saved.theme;
         self.compute = saved.compute;
+        // One-time v0.5.0 migration: pre-v0.5.0 versions persisted the hidden default
+        // `ComputeMode::Cpu`; upgrade those once to `AutoFastest` while respecting any
+        // explicit `Cpu` choice saved on `settings_version >= 1`.
+        if saved.settings_version < CURRENT_SETTINGS_VERSION
+            && self.compute.compute_mode == ComputeMode::Cpu
+        {
+            self.compute.compute_mode = ComputeMode::AutoFastest;
+        }
         self.stage_cache
             .set_budget_mb(self.compute.effective_cache_budget_mb());
         self.auto_preview = saved.auto_preview;

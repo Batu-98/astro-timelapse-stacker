@@ -3,9 +3,15 @@ use crate::prelude::*;
 mod recent;
 pub(crate) use recent::*;
 
+/// Schema version of `PersistedGuiState` used for one-time setting migrations.
+/// - `0`: pre-v0.5.0 state (where hidden `compute_mode` defaulted to `Cpu`).
+/// - `1`: v0.5.0+ state (`AutoFastest` default; explicit `Cpu` choices are preserved).
+pub(crate) const CURRENT_SETTINGS_VERSION: u32 = 1;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct PersistedGuiState {
+    pub(crate) settings_version: u32,
     pub(crate) preset: StackPreset,
     pub(crate) preview_exposure: f32,
     pub(crate) show_stars_overlay: bool,
@@ -37,6 +43,7 @@ pub(crate) struct PersistedGuiState {
 impl Default for PersistedGuiState {
     fn default() -> Self {
         Self {
+            settings_version: 0,
             preset: StackPreset::default(),
             preview_exposure: 0.0,
             show_stars_overlay: false,
@@ -118,5 +125,6 @@ mod tests {
         assert_eq!(s.theme, ThemeChoice::System);
         assert_eq!(s.preview_exposure, 0.5);
         assert!(!s.show_mask_overlay);
+        assert_eq!(s.settings_version, 0);
     }
 }

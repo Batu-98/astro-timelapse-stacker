@@ -25,13 +25,13 @@ impl PerformanceProfile {
     }
 }
 
-/// Compute backend selection. GPU backend is added in Faz 5 (`v0.5.0`);
-/// until then all modes execute on the CPU backend.
+/// Compute backend selection (`CPU`, `GPU`, or `AutoFastest` which keeps interactive proxies
+/// `<= 2 MP` on CPU and accelerates full-resolution Refresh & Batch Export on GPU).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ComputeMode {
-    #[default]
     Cpu,
     Gpu,
+    #[default]
     AutoFastest,
 }
 
@@ -46,7 +46,7 @@ pub struct ComputeSettings {
     pub cache_budget_mb: usize,
     /// Maximum longest-edge pixel dimension for interactive Proxy previews (`600..=1600`).
     pub proxy_max_dim: u32,
-    /// Compute backend mode (UI hides GPU options until the GPU backend is available).
+    /// Compute backend mode (`CPU`, `GPU`, or `AutoFastest`).
     pub compute_mode: ComputeMode,
 }
 
@@ -57,7 +57,7 @@ impl Default for ComputeSettings {
             manual_threads: None,
             cache_budget_mb: 256,
             proxy_max_dim: 1400,
-            compute_mode: ComputeMode::Cpu,
+            compute_mode: ComputeMode::AutoFastest,
         }
     }
 }

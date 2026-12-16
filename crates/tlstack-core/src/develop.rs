@@ -225,7 +225,7 @@ impl DevelopConfig {
         };
     }
 
-    fn has_point_ops(&self) -> bool {
+    pub(crate) fn has_point_ops(&self) -> bool {
         [
             self.temperature,
             self.tint,
@@ -241,7 +241,7 @@ impl DevelopConfig {
             || !self.curves.is_identity()
     }
 
-    fn has_colour_ops(&self) -> bool {
+    pub(crate) fn has_colour_ops(&self) -> bool {
         self.vibrance.abs() > EPS || self.saturation.abs() > EPS
     }
 

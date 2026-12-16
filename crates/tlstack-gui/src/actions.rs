@@ -69,6 +69,10 @@ impl TlStackApp {
         preset.video_codec = self.video_codec;
         preset.video_fps = self.video_fps;
         preset.video_filename = self.video_filename.clone();
+        preset.video_resolution = self.video_resolution;
+        preset.video_aspect = self.video_aspect;
+        preset.video_fit_mode = self.video_fit_mode;
+        preset.video_quality = self.video_quality;
         preset.enable_meteor_tiff = self.enable_meteor_tiff;
         preset.meteor_sensitivity = self.meteor_sensitivity;
         preset.meteor_align_to_ref = self.meteor_align_to_ref;
@@ -107,6 +111,14 @@ impl TlStackApp {
         self.video_codec = p.video_codec;
         self.video_fps = p.video_fps.clamp(1, 120);
         self.video_filename = p.video_filename.clone();
+        self.video_resolution = p.video_resolution;
+        self.video_aspect = p.video_aspect;
+        self.video_fit_mode = p.video_fit_mode;
+        self.video_quality = p.video_quality;
+        if let VideoResolution::Custom { width, height } = p.video_resolution {
+            self.video_custom_w = width.clamp(64, 16384);
+            self.video_custom_h = height.clamp(64, 16384);
+        }
         self.enable_meteor_tiff = p.enable_meteor_tiff;
         self.meteor_sensitivity = p.meteor_sensitivity;
         self.meteor_align_to_ref = p.meteor_align_to_ref;
@@ -286,6 +298,7 @@ impl TlStackApp {
 
     pub(crate) fn to_persisted_state(&self) -> PersistedGuiState {
         PersistedGuiState {
+            settings_version: CURRENT_SETTINGS_VERSION,
             preset: self.to_stack_preset(),
             preview_exposure: self.preview_exposure,
             show_stars_overlay: self.show_stars_overlay,
@@ -1267,37 +1280,75 @@ impl TlStackApp {
             return None;
         }
         let mut out = img.clone();
-        if develop_on {
-            let develop = self.cfg.develop.clone();
-            let base = match base_slot {
-                Some((slot, key)) if develop.needs_detail() => {
-                    let hit = self.develop_bases[slot]
-                        .as_ref()
-                        .filter(|(k, b)| *k == key && b.matches(img))
-                        .map(|(_, b)| Arc::clone(b));
-                    Some(hit.unwrap_or_else(|| {
-                        let built = Arc::new(self.compute.run_in_pool(|| DetailBase::build(img, DetailNeeds::ALL)));
-                        self.develop_bases[slot] = Some((key, Arc::clone(&built)));
-                        built
-                    }))
-                }
-                _ => None,
+        // Full-res Refresh (`base_slot.is_none()`) uses the fused GPU Develop+Masks backend
+        // (with safe CPU fallback & warning Toast on error). Interactive Proxy drags
+        // (`base_slot.is_some()`, <= 1600 px) always keep the cached CPU `DetailBase` path
+        // so slider drags stay ~10-20 ms even when `ComputeMode::Gpu` is selected.
+        if base_slot.is_none() {
+            let develop = if develop_on {
+                self.cfg.develop.clone()
+            } else {
+                DevelopConfig::default()
             };
-            self.compute
-                .run_in_pool(|| apply_develop(&mut out, &develop, base.as_deref()));
+            let planes_opt = if masks_on {
+                let (sw, sh) = if orientation.rotation_quarter_turns % 2 == 1 {
+                    (img.height, img.width)
+                } else {
+                    (img.width, img.height)
+                };
+                Some(self.layer_planes_for(sw, sh, base_slot.is_some()))
+            } else {
+                None
+            };
+            let stack = self.cfg.masks.clone();
+            let mode = self.compute.compute_mode;
+            let info = self.compute.run_in_pool(|| {
+                let mask_arg = planes_opt
+                    .as_deref()
+                    .map(|p| (&stack, p, orientation));
+                apply_develop_and_masks_with_compute(&mut out, &develop, None, mask_arg, mode)
+            });
+            if let Some(warn) = info.fallback_warning {
+                self.notify(ToastKind::Warning, warn);
+            }
+            return Some(out);
         }
-        if masks_on {
+
+        let develop = develop_on.then(|| self.cfg.develop.clone());
+        let base = match (&develop, base_slot) {
+            (Some(dev), Some((slot, key))) if dev.needs_detail() => {
+                let hit = self.develop_bases[slot]
+                    .as_ref()
+                    .filter(|(k, b)| *k == key && b.matches(img))
+                    .map(|(_, b)| Arc::clone(b));
+                Some(hit.unwrap_or_else(|| {
+                    let built = Arc::new(self.compute.run_in_pool(|| DetailBase::build(img, DetailNeeds::ALL)));
+                    self.develop_bases[slot] = Some((key, Arc::clone(&built)));
+                    built
+                }))
+            }
+            _ => None,
+        };
+        let planes = if masks_on {
             // Layers are defined on the sensor frame: `img` may already be turned.
             let (sw, sh) = if orientation.rotation_quarter_turns % 2 == 1 {
                 (img.height, img.width)
             } else {
                 (img.width, img.height)
             };
-            let planes = self.layer_planes_for(sw, sh, base_slot.is_some());
-            let stack = self.cfg.masks.clone();
-            self.compute
-                .run_in_pool(|| planes.apply(&mut out, &stack, orientation));
-        }
+            Some(self.layer_planes_for(sw, sh, base_slot.is_some()))
+        } else {
+            None
+        };
+        let stack = masks_on.then(|| self.cfg.masks.clone());
+        self.compute.run_in_pool(|| {
+            if let Some(dev) = &develop {
+                apply_develop(&mut out, dev, base.as_deref());
+            }
+            if let (Some(p), Some(s)) = (&planes, &stack) {
+                p.apply(&mut out, s, orientation);
+            }
+        });
         Some(out)
     }
 
@@ -1856,6 +1907,8 @@ mod tests {
                 alignment_failures: 0,
                 elapsed_secs: 0.0,
                 passthrough: false,
+                compute_backend_used: "CPU".to_string(),
+                gpu_fallback_warning: None,
             }),
         };
         app.tx.send(preview(10)).unwrap();
@@ -2544,6 +2597,8 @@ mod tests {
                     alignment_failures: 3,
                     elapsed_secs: 1.0,
                     passthrough: false,
+                    compute_backend_used: "CPU".to_string(),
+                    gpu_fallback_warning: None,
                 }),
             })
             .unwrap();
@@ -2682,5 +2737,112 @@ mod tests {
         let (rw, rh, _) = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, Some(&wm));
         assert!(rh > rw, "90° CW rotation must swap proxy dimensions");
         assert!(app.stage_cache.stats().hits > hits_before_rot);
+    }
+
+    #[test]
+    fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
+        let mut app = TlStackApp::new_for_test();
+        app.compute.compute_mode = ComputeMode::Gpu;
+        app.cfg.develop.enabled = true;
+        app.cfg.develop.exposure = 0.5;
+        let img = LinearImage::new_zeroed(64, 48);
+        let tag = hash_stage_key(&(7u64, 0usize));
+
+        // 1. Forced GPU failure during full-resolution Refresh falls back to CPU & shows Warning Toast.
+        app.refresh_preview_now();
+        let (w, h, _) = tlstack_core::with_forced_gpu_failure_for_test(|| {
+            app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 4096, None)
+        });
+        assert_eq!((w, h), (64, 48));
+        let refresh_toast = app
+            .toasts
+            .visible()
+            .iter()
+            .find(|t| t.text.contains("GPU unavailable — running on CPU"))
+            .expect("expected GPU fallback warning toast on Refresh");
+        assert!(refresh_toast.kind == ToastKind::Warning);
+
+        // 2. PreviewDone carrying a GPU fallback warning surfaces it as a Warning Toast.
+        let mut app2 = TlStackApp::new_for_test();
+        app2.is_previewing = true;
+        let tiny = || LinearImage::new_zeroed(4, 4);
+        app2.tx
+            .send(WorkerMsg::PreviewDone {
+                session_id: app2.session_id,
+                result: Ok(PreviewResult {
+                    reference_image: tiny(),
+                    stacked_image: tiny(),
+                    reference_stars: Vec::new(),
+                    avg_inliers: 25,
+                    avg_rms_px: 0.3,
+                    alignment_failures: 0,
+                    elapsed_secs: 0.2,
+                    passthrough: false,
+                    compute_backend_used: "CPU (fallback)".to_string(),
+                    gpu_fallback_warning: Some("GPU unavailable — running on CPU (test)".into()),
+                }),
+            })
+            .unwrap();
+        app2.poll_messages(&egui::Context::default());
+        let prev_toast = app2
+            .toasts
+            .visible()
+            .iter()
+            .find(|t| t.text.contains("GPU unavailable — running on CPU"))
+            .expect("expected GPU fallback warning toast on PreviewDone");
+        assert!(prev_toast.kind == ToastKind::Warning);
+
+        // 3. BatchDone carrying a GPU fallback warning surfaces it as a Warning Toast.
+        let mut app3 = TlStackApp::new_for_test();
+        app3.is_batch_running = true;
+        app3.tx
+            .send(WorkerMsg::BatchDone {
+                output_dir: PathBuf::new(),
+                result: Ok(RunReport {
+                    input_frames: 5,
+                    output_frames: 3,
+                    elapsed_secs: 1.5,
+                    avg_matched_stars: 40.0,
+                    avg_rms_error_px: 0.4,
+                    alignment_failures: 0,
+                    stage_timings: tlstack_core::StageTimings::default(),
+                    peak_rss_mb: None,
+                    output_paths: Vec::new(),
+                    meteor_report: None,
+                    passthrough_frames: 0,
+                    exif_compensated_frames: 0,
+                    unmatched_keyframes: Vec::new(),
+                    compute_backend_used: "CPU (fallback)".to_string(),
+                    gpu_fallback_warning: Some("GPU unavailable — running on CPU (batch)".into()),
+                }),
+            })
+            .unwrap();
+        app3.poll_messages(&egui::Context::default());
+        let batch_toast = app3
+            .toasts
+            .visible()
+            .iter()
+            .find(|t| t.text.contains("GPU unavailable — running on CPU"))
+            .expect("expected GPU fallback warning toast on BatchDone");
+        assert!(batch_toast.kind == ToastKind::Warning);
+    }
+
+    #[test]
+    fn legacy_persisted_cpu_mode_migrates_once_to_auto_fastest() {
+        // Legacy pre-v0.5.0 state (no `settings_version`, saved hidden `Cpu`) migrates to AutoFastest.
+        let legacy: PersistedGuiState =
+            serde_json::from_str(r#"{"compute":{"compute_mode":"Cpu"}}"#).unwrap();
+        assert_eq!(legacy.settings_version, 0);
+        let mut app = TlStackApp::new_for_test();
+        app.restore_persisted(legacy);
+        assert_eq!(app.compute.compute_mode, ComputeMode::AutoFastest);
+
+        // Once saved at `CURRENT_SETTINGS_VERSION`, an explicit `Cpu` choice is preserved.
+        app.compute.compute_mode = ComputeMode::Cpu;
+        let saved = app.to_persisted_state();
+        assert_eq!(saved.settings_version, CURRENT_SETTINGS_VERSION);
+        let mut restored = TlStackApp::new_for_test();
+        restored.restore_persisted(saved);
+        assert_eq!(restored.compute.compute_mode, ComputeMode::Cpu);
     }
 }

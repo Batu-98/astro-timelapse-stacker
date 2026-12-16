@@ -29,6 +29,7 @@ pub(crate) enum WorkerMsg {
     },
     QueueDone(Result<QueueSummary, String>),
     DemoGenerated(Result<PathBuf, String>),
+    GpuInfoProbed(GpuDeviceInfo),
     Error(String),
 }
 
@@ -162,6 +163,9 @@ impl TlStackApp {
                         )
                     };
                     self.notify(kind, self.preview_stats.clone());
+                    if let Some(warn) = res.gpu_fallback_warning {
+                        self.notify(ToastKind::Warning, warn);
+                    }
                 }
                 WorkerMsg::PreviewDone {
                     session_id,
@@ -274,6 +278,9 @@ impl TlStackApp {
                     actions.push(ToastAction::NewSession);
                     self.status_line.clear();
                     self.notify_with(kind, summary, actions);
+                    if let Some(warn) = report.gpu_fallback_warning {
+                        self.notify(ToastKind::Warning, warn);
+                    }
                 }
                 WorkerMsg::BatchDone {
                     output_dir: _,
@@ -376,6 +383,9 @@ impl TlStackApp {
                 }
                 WorkerMsg::DemoGenerated(Err(e)) => {
                     self.notify(ToastKind::Error, format!("Demo generation failed: {e}"));
+                }
+                WorkerMsg::GpuInfoProbed(info) => {
+                    self.cached_gpu_info = Some(info);
                 }
                 WorkerMsg::Error(e) => {
                     self.is_loading_frame = false;

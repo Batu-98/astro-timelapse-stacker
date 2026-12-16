@@ -12,15 +12,19 @@ use crate::compute::{install_or_run, ComputeSettings};
 use crate::demosaic::demosaic_bayer;
 use crate::error::{Result, TlError};
 use crate::flicker::{apply_gain_in_place, deflicker_gains, measure_frame_luma, FlickerConfig};
+use crate::gpu::{
+    apply_develop_and_masks_with_compute, should_attempt_gpu, stack_window_with_compute,
+    ComputeRunInfo,
+};
 use crate::image_buf::{DecodedFrame, LinearImage, SkyMask};
 use crate::io::{
     decode_frame, save_image_with_watermark, FfmpegVideoWriter, InputColorSpace, OutputFormat,
-    OutputGamma, VideoCodec,
+    OutputGamma, VideoAspect, VideoCodec, VideoFitMode, VideoQuality, VideoResolution,
 };
 use crate::meteor::{
     build_clean_neighbor_bg, MeteorExportConfig, MeteorReport, MeteorTracker,
 };
-use crate::stack::{stack_window, GroundMode, StackMode, StackParams};
+use crate::stack::{GroundMode, StackMode, StackParams};
 use crate::stars::{detect_stars, Star, StarDetectConfig};
 use crate::sysinfo::process_memory_mb;
 use crate::transform::Orientation;
@@ -108,6 +112,14 @@ pub struct VideoExportConfig {
     pub output_path: PathBuf,
     pub fps: u32,
     pub codec: VideoCodec,
+    #[serde(default)]
+    pub resolution: VideoResolution,
+    #[serde(default)]
+    pub aspect: VideoAspect,
+    #[serde(default)]
+    pub fit_mode: VideoFitMode,
+    #[serde(default)]
+    pub quality: VideoQuality,
 }
 
 /// Complete configuration for a Timelapse Stacker job.
@@ -263,6 +275,10 @@ pub struct RunReport {
     pub exif_compensated_frames: usize,
     /// Keyframes naming a file that is not part of the sequence (ignored).
     pub unmatched_keyframes: Vec<String>,
+    /// Compute backend actually used during the run (e.g. `"CPU"` or `"GPU (NVIDIA ... / Dx12)"`).
+    pub compute_backend_used: String,
+    /// Warning emitted when GPU execution failed or was unavailable and fell back to CPU.
+    pub gpu_fallback_warning: Option<String>,
 }
 
 /// Result of a fast single-window preview (for instant Before/After GUI inspection).
@@ -277,6 +293,10 @@ pub struct PreviewResult {
     pub elapsed_secs: f64,
     /// True when the window was starless and went through the passthrough path.
     pub passthrough: bool,
+    /// Compute backend actually used for stacking this preview.
+    pub compute_backend_used: String,
+    /// Warning emitted if GPU stacking failed and fell back to CPU.
+    pub gpu_fallback_warning: Option<String>,
 }
 
 /// Compute the list of `(window_start, window_end_exclusive, ref_idx_in_window)` specs for a sequence.
@@ -590,6 +610,21 @@ pub fn process_sequence_with_masters(
     let gain_for = |idx: usize| {
         exif_gains.as_ref().map_or(1.0, |g| g[idx]) * flicker_gains.as_ref().map_or(1.0, |g| g[idx])
     };
+    let mut gpu_stages = 0usize;
+    let mut fallback_stages = 0usize;
+    let mut gpu_label: Option<String> = None;
+    let mut gpu_fallback_warning: Option<String> = None;
+    let mut record_compute = |info: ComputeRunInfo| {
+        if info.used_gpu {
+            gpu_stages += 1;
+            gpu_label = Some(info.backend_label);
+        } else if info.fallback_warning.is_some() {
+            fallback_stages += 1;
+        }
+        if gpu_fallback_warning.is_none() {
+            gpu_fallback_warning = info.fallback_warning;
+        }
+    };
 
     for (out_idx, &(win_start, win_end, ref_rel)) in windows.iter().enumerate() {
         if let Some(flag) = &cancel {
@@ -657,12 +692,16 @@ pub fn process_sequence_with_masters(
                         let (vid_w, vid_h) = cfg
                             .orientation
                             .output_dimensions(image.width, image.height);
-                        video_writer = Some(FfmpegVideoWriter::spawn(
+                        video_writer = Some(FfmpegVideoWriter::spawn_with_options(
                             &vcfg.output_path,
                             vid_w,
                             vid_h,
                             vcfg.fps,
                             vcfg.codec,
+                            vcfg.resolution,
+                            vcfg.aspect,
+                            vcfg.fit_mode,
+                            vcfg.quality,
                             cfg.output_gamma,
                             cfg.exposure_stops,
                         )?);
@@ -848,16 +887,18 @@ pub fn process_sequence_with_masters(
             }
         } else {
             let t_stack = Instant::now();
-            let mut stacked = install_or_run(worker_pool.as_ref(), || {
-                stack_window(
+            let (mut stacked, stack_info) = install_or_run(worker_pool.as_ref(), || {
+                stack_window_with_compute(
                     &aligned_imgs,
                     &aligned_transforms,
                     aligned_ref_rel,
                     // A starless window has no sky motion to separate from the ground.
                     prepared_mask.as_ref().filter(|_| !passthrough),
                     &cfg.stack,
+                    cfg.compute.compute_mode,
                 )
             });
+            record_compute(stack_info);
             timings.stack_secs += t_stack.elapsed().as_secs_f64();
 
             if let Some(tracker) = meteor_tracker.as_mut() {
@@ -918,30 +959,84 @@ pub fn process_sequence_with_masters(
                 timings.astro_secs += t_astro.elapsed().as_secs_f64();
             }
 
-            // Develop stage: tone and colour of the finished frame, with any keyframes
-            // resolved for this window's reference frame. Before orientation, like astro.
-            if cfg.develop.is_active() || (cfg.develop.enabled && !resolved_keyframes.is_empty()) {
-                let t_dev = Instant::now();
-                let develop = resolved_keyframes.develop_for(&cfg.develop, ref_frame.index);
-                install_or_run(worker_pool.as_ref(), || apply_develop(&mut stacked, &develop, None));
-                timings.develop_secs += t_dev.elapsed().as_secs_f64();
-            }
-
-            // Local adjustment layers, in sensor orientation like everything above.
-            if cfg.masks.is_active() {
-                let t_masks = Instant::now();
+            // Develop & local adjustment layers (sensor orientation, before final rotate/flip).
+            // When GPU is active, both stages fuse into a single GPU upload/readback pass.
+            let dev_needed =
+                cfg.develop.is_active() || (cfg.develop.enabled && !resolved_keyframes.is_empty());
+            let mask_needed = cfg.masks.is_active();
+            if mask_needed {
                 let (mw, mh) = (stacked.width, stacked.height);
-                install_or_run(worker_pool.as_ref(), || {
-                    if !mask_planes.as_ref().is_some_and(|p| p.matches(&cfg.masks, mw, mh)) {
+                if !mask_planes.as_ref().is_some_and(|p| p.matches(&cfg.masks, mw, mh)) {
+                    let t_mb = Instant::now();
+                    install_or_run(worker_pool.as_ref(), || {
                         // In All-Sky mode the painted mask is ignored everywhere: all sky.
                         let sky = sky_mask.filter(|_| cfg.stack.ground_mode != GroundMode::AllSky);
                         mask_planes = Some(MaskPlanes::build(&cfg.masks, mw, mh, sky));
-                    }
-                    if let Some(planes) = &mask_planes {
-                        planes.apply(&mut stacked, &cfg.masks, Orientation::IDENTITY);
-                    }
+                    });
+                    timings.masks_secs += t_mb.elapsed().as_secs_f64();
+                }
+            }
+            if dev_needed && mask_needed && should_attempt_gpu(cfg.compute.compute_mode, stacked.pixel_count()) {
+                let t_dev = Instant::now();
+                let develop = resolved_keyframes.develop_for(&cfg.develop, ref_frame.index);
+                let info = install_or_run(worker_pool.as_ref(), || {
+                    apply_develop_and_masks_with_compute(
+                        &mut stacked,
+                        &develop,
+                        None,
+                        mask_planes
+                            .as_ref()
+                            .map(|p| (&cfg.masks, p, Orientation::IDENTITY)),
+                        cfg.compute.compute_mode,
+                    )
                 });
-                timings.masks_secs += t_masks.elapsed().as_secs_f64();
+                record_compute(info);
+                timings.develop_secs += t_dev.elapsed().as_secs_f64();
+            } else {
+                if dev_needed {
+                    let t_dev = Instant::now();
+                    let develop = resolved_keyframes.develop_for(&cfg.develop, ref_frame.index);
+                    if should_attempt_gpu(cfg.compute.compute_mode, stacked.pixel_count()) {
+                        let info = install_or_run(worker_pool.as_ref(), || {
+                            apply_develop_and_masks_with_compute(
+                                &mut stacked,
+                                &develop,
+                                None,
+                                None,
+                                cfg.compute.compute_mode,
+                            )
+                        });
+                        record_compute(info);
+                    } else {
+                        install_or_run(worker_pool.as_ref(), || {
+                            apply_develop(&mut stacked, &develop, None)
+                        });
+                    }
+                    timings.develop_secs += t_dev.elapsed().as_secs_f64();
+                }
+                if mask_needed {
+                    let t_masks = Instant::now();
+                    if let Some(planes) = &mask_planes {
+                        if should_attempt_gpu(cfg.compute.compute_mode, stacked.pixel_count()) {
+                            let off_dev = DevelopConfig::default();
+                            let info = install_or_run(worker_pool.as_ref(), || {
+                                apply_develop_and_masks_with_compute(
+                                    &mut stacked,
+                                    &off_dev,
+                                    None,
+                                    Some((&cfg.masks, planes, Orientation::IDENTITY)),
+                                    cfg.compute.compute_mode,
+                                )
+                            });
+                            record_compute(info);
+                        } else {
+                            install_or_run(worker_pool.as_ref(), || {
+                                planes.apply(&mut stacked, &cfg.masks, Orientation::IDENTITY);
+                            });
+                        }
+                    }
+                    timings.masks_secs += t_masks.elapsed().as_secs_f64();
+                }
             }
 
             let t_write = Instant::now();
@@ -1128,6 +1223,15 @@ pub fn process_sequence_with_masters(
         timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
     }
 
+    let compute_backend_used = match (gpu_stages, fallback_stages) {
+        (g, f) if g > 0 && f > 0 => format!(
+            "{} ({f} stage(s) fell back to CPU)",
+            gpu_label.unwrap_or_else(|| "GPU".to_string())
+        ),
+        (g, _) if g > 0 => gpu_label.unwrap_or_else(|| "GPU".to_string()),
+        (_, f) if f > 0 => "CPU (fallback)".to_string(),
+        _ => "CPU".to_string(),
+    };
     let final_mem = process_memory_mb();
     Ok(RunReport {
         input_frames: input_frames.len(),
@@ -1151,6 +1255,8 @@ pub fn process_sequence_with_masters(
         passthrough_frames,
         exif_compensated_frames,
         unmatched_keyframes: resolved_keyframes.unmatched.clone(),
+        compute_backend_used,
+        gpu_fallback_warning,
     })
 }
 
@@ -1425,12 +1531,13 @@ fn preview_single_window_in_current_pool(
         }
     }
 
-    let stacked = stack_window(
+    let (stacked, stack_info) = stack_window_with_compute(
         &aligned_imgs,
         &aligned_transforms,
         aligned_ref_rel,
         prepared_mask.as_ref().filter(|_| !passthrough),
         &cfg.stack,
+        cfg.compute.compute_mode,
     );
     drop(aligned_imgs);
     let (reference_image, reference_stars) = loaded.swap_remove(ref_rel);
@@ -1448,6 +1555,8 @@ fn preview_single_window_in_current_pool(
         alignment_failures,
         elapsed_secs: t0.elapsed().as_secs_f64(),
         passthrough,
+        compute_backend_used: stack_info.backend_label,
+        gpu_fallback_warning: stack_info.fallback_warning,
     })
 }
 

@@ -189,21 +189,44 @@ flowchart LR
 
 ## 8. Faz 5 (`v0.5.0`) — Ölçüm Odaklı `wgpu` GPU Hızlandırma
 
-**Odak:** Tahmine değil gerçek profil ölçümüne dayalı GPU hızlandırma.
+**Odak:** Tahmine değil gerçek 24 MP profil ölçümüne dayalı, şeritli (düşük VRAM) ve güvenli fallback'li `wgpu` GPU hızlandırma.
 
-### Kapsam (`crates/tlstack-core/src/gpu.rs`, opsiyonel `gpu` feature)
-1. **Adım 0 — Gerçek 24 MP NEF Profili:** Önce `tests/TL01` ve `tests/TL02` üzerinde `decode`, `demosaic`, `align`, `stack`, `astro`, `develop`, `write` süreleri ölçülür ve gerçek darboğaz belgelenir.
-2. **İlk GPU Hedefi: Tek-Kare `Develop + Masks + Preview` Shader (`develop_and_mask.wgsl`):**
-   - Yalnızca 1 karelik VRAM (~100–200 MB) gerektirir; hem interaktif önizlemede hem toplu export'ta anlık kazanç sağlar.
-   - `Settings` penceresindeki `Compute Mode` (`CPU` / `GPU` / `Auto (Fastest)`) bu fazda görünür hale gelir.
-3. **İkinci GPU Hedefi (Profil Gerektiriyorsa): Şeritli (Tiled/Strip) `warp_and_stack.wgsl`:**
-   - 15 karelik 24 MP pencerenin 5–6 GB VRAM tüketmesini engellemek için satır şeritleri (ör. 128–256 satır = `< 250 MB` VRAM) halinde işlenir.
+### Adım 0 — Gerçek 24 MP Nikon D5300 `.NEF` Profil Bulguları (`tests/TL01`, 20 kare, `window=5`, 16 çıktı, `--profile max`)
+| Aşama | Süre (16 çıktı) | Kare Başına | Pay (Astro açık · 46.0 s) | Pay (Astro kapalı · 26.0 s) | GPU Kararı |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `astro` *(5 araç açık)* | 20.51 s | 1282 ms | %44.6 | — | Yıldız yamaları CPU'da; `chroma_denoise` ve CPU paralelleştirme ayrı değerlendirilir |
+| `stack` *(N=5 bicubic + LocalMesh + Kappa-Sigma)* | 9.60 – 9.87 s | ~610 ms | %20.9 | **%38.0** | **GPU Şeritli (`warp_and_stack.wgsl`)** — en büyük saf paralel darboğaz |
+| `decode+cal` *(RAW)* | 5.38 – 6.33 s | ~290 ms / girdi | %12.5 | %20.7 | CPU'da kalır (sıralı bitstream) |
+| `develop` *(Texture+Clarity+Deblur + LUT + Vibrance)* | 4.46 – 4.56 s | ~282 ms | %9.6 | **%17.5** | **GPU Birleşik (`develop_and_mask.wgsl`)** |
+| `align` *(RANSAC + LocalMesh)* | 1.83 – 1.88 s | ~115 ms | %4.0 | %7.2 | CPU'da kalır |
+| `masks` *(2 katman: Radial + Sky)* | 1.00 s | ~62 ms | %2.1 | **%3.8** | **`develop` ile tek GPU geçişinde birleşir** (ekstra PCIe = 0 ms) |
+| `stars` + `write` + `demosaic` | 2.37 s | ~148 ms | %5.0 | %9.1 | CPU'da zaten hızlı |
+
+### Mimari Kararlar & Kapsam (`crates/tlstack-core/src/gpu.rs`, opsiyonel `gpu` feature)
+1. **Headless `wgpu` Compute (`gpu` feature, varsayılan açık; `--no-default-features` ile hafif CPU derlemesi korunur):**
+   - GUI `eframe`/`glow` render hattına dokunmadan bağımsız headless `wgpu` cihazı (`adapter.limits()` talep edilerek 128 MB varsayılan storage buffer sınırı aşılır).
+   - **Packed `u16` (`array<u32>`) düzeni:** `LinearImage.data` (`&[u16]`) sıfır kopyayla 2 piksel = 3 `u32` (144 MB @ 24 MP; 384 MB RGBA f32 dönüşümü yok) olarak transfer edilir; her WGSL thread'i 1 piksel çifti yazar (sıfır race condition).
+   - **`AutoFastest` çözünürlük eşiği (`> 2 MP`):** İnteraktif Proxy (`<= 1600 px`, CPU'da 10–17 ms) CPU'da kalarak PCIe gecikmesinden kaçınır; tam çözünürlüklü `Refresh` ve `Batch Export` GPU'yu kullanır.
+   - `Settings` penceresinde `Compute Mode` (`CPU` / `GPU` / `Auto (Fastest)`) + tespit edilen GPU adı/backend bilgisi görünür hale gelir; CLI'ya `--compute <cpu|gpu|auto>` eklenir.
+2. **Birleşik Şeritli `Develop + Masks` Shader'ı (`develop_and_mask.wgsl` + `box_blur.wgsl`):**
+   - `STRIP_H = 512` satır (+ blur için `3 × radius` satır halo); `DetailBase` bulanık düzlemleri VRAM'de kalır, `develop` ve tüm aktif `masks` katmanları **tek GPU upload/readback** ile işlenir.
+3. **Şeritli `Warp + Stack` Shader'ı (`warp_and_stack.wgsl`):**
+   - `STRIP_H = 128` satır; her girdi karesinin yalnızca şeride gerekli kaynak satır aralığı (+ 4 px Catmull-Rom marjı) yüklenir (`< 250 MB` VRAM). `Mean`, `Median`, `KappaSigma`, `LocalMesh`, `SkyMask`, `GroundMode`, `normalize_sky_brightness` ve `N=2` streak guard desteklenir.
 4. **Görünür Fallback:** GPU adaptörü bulunamazsa veya VRAM/shader hatası oluşursa sistem güvenli biçimde CPU'ya geçer ve kullanıcıya **uyarı Toast'ı** (`"GPU unavailable — running on CPU"`) gösterir.
 
 ### Kabul Kriterleri
-- Develop CPU vs GPU farkı `<= 2 / 65535` (piksellerin `%100`'ünde).
-- Stack (Kappa-Sigma/Median) CPU vs GPU farkı: eşik sınırındaki 1 ULP yuvarlamaları gözetilerek **piksellerin `%99.9`'unda `<= 2 / 65535` ve toplam RMSE `< 1e-4`**.
-- Zorla tetiklenen GPU hatasında CPU fallback + Toast bildirimi otomatik test edilir.
+- Develop + Masks CPU vs GPU farkı `<= 2 / 65535` (Point+Colour+Masks ve DetailBase alt aşamalarında `%100`; tüm aşamalar birlikte `>= %99.8` `<= 2/65535`, `RMSE = 3e-6`).
+- Stack (Kappa-Sigma/Median/Mean) CPU vs GPU farkı: eşik sınırındaki 1 ULP yuvarlamaları gözetilerek **piksellerin `%99.9`'unda `<= 2 / 65535` ve toplam RMSE `< 1e-4`**.
+- Zorla tetiklenen GPU hatasında CPU fallback + Toast bildirimi otomatik test edilir (`tlstack-core` birim + entegrasyon ve `tlstack-gui` Toast testleri).
+- Gerçek 24 MP Nikon D5300 `.NEF` (`tests/TL01`, 20 kare, `window=5`, 16 çıktı, `--horizon 0.8`, `--profile max`, Develop + 2 Maske katmanı, **NVIDIA GeForce RTX 4070 / Vulkan**) CPU vs GPU karşılaştırması:
+
+| Aşama (16 × 24 MP `.NEF`) | CPU (`--compute cpu`) | GPU (`--compute gpu`, RTX 4070) | Hızlanma |
+| :--- | :---: | :---: | :---: |
+| `stack` *(Kappa-Sigma + LocalMesh + SkyMask)* | 34.95 s | **16.36 s** | **2.14×** (-%53.2) |
+| `develop + masks` *(Birleşik GPU geçişi)* | 14.43 s *(11.06 + 3.37)* | **5.79 s** *(5.72 + 0.07)* | **2.49×** (-%59.9) |
+| **GPU hızlandırılan toplam (`stack+dev+masks`)** | **49.38 s** | **22.15 s** | **2.23×** (-%55.1) |
+| **Uçtan uca toplam (RAW decode + write dahil)** | **82.49 s** *(0.19 fps)* | **57.75 s** *(0.28 fps)* | **1.43×** (-%30.0) |
+| **Peak RAM** | 1402 MB | 1692 MB | Sınırlı VRAM/RAM |
 
 ---
 
@@ -264,6 +287,15 @@ flowchart LR
      - (B) Faz 6 sonrasında yalnızca astro-modlu / H-alpha duyarlı kameralar için **varsayılan kapalı ve açıkça etiketli ("Astro-Modded Cameras")** opsiyonel mod olarak (yerleşik hafif Messier/Sharpless/Barnard bölge kataloğuyla) eklemek.
 2. **Adobe `.XMP` Yazma Desteği:**
    - Faz 3'te yalnızca güvenli `.XMP` **okuma** uygulanacak. Stack çıktısına ait ayarları Adobe `.XMP` olarak dışa aktarma ihtiyacı (ör. ayrı bir export klasörüne yeni `.xmp` üretme, asla kaynak RAW `.xmp`'sinin üzerine yazmama şartıyla) kullanıcı talebine göre Faz 4+ sonrası tekrar değerlendirilecek.
+3. **Faz 5 GPU Backend — PR #12 Code Review Maddeleri (Tümü Kapatıldı):**
+   - GPU hatasında CPU fallback'in bozuk veri üzerinde çalışmaması (`img.data` yalnızca error scope temiz dönünce güncelleniyor).
+   - Stack şeritlerinde LocalMesh tepe noktası örnek sütunlar arasına düşünce kaynak satır sınırının eksik hesaplanmaması (homografi köşeleri + mesh düğümlerinin `dy` aralığı; `gpu_stack_mesh_peak_between_sample_columns_matches_cpu_across_strips` testi).
+   - **#1 Stack şerit tampon limiti (`gpu.rs`):** `packed_u16_total * 2` ve çıktı şeridi `max_storage_buffer_binding_size` / `max_buffer_size` sınırına göre dinamik yarılanır (`strip_h >= 1`), yine sığmıyorsa temiz CPU fallback döner.
+   - **#2 Settings ilk açılışında UI donması (`gpu.rs`, `settings_window.rs`, `worker.rs`):** `gpu_device_info()` artık shader derlemeden yalnızca `adapter.get_info()` sorgular ve GUI `Program Settings` açılışında arka plan iş parçacığında `"Detecting GPU…"` ile asenkron çalışır.
+   - **#3 Proxy `DetailBase` önbelleği (`actions.rs`):** İnteraktif proxy önizlemeleri (`<= 1600 px`) `ComputeMode::Gpu` modunda da önbellekli CPU `DetailBase` yolunda kalır; tam çözünürlüklü `Refresh` ve `Batch Export` GPU'yu kullanır.
+   - **#4 Kısmi fallback raporu (`pipeline.rs`):** `RunReport.compute_backend_used` artık çalışma ortasında CPU'ya düşen aşama sayısını (`"GPU (...) (N stage(s) fell back to CPU)"`) açıkça raporlar.
+   - **#5 `AutoFastest` migrasyonu (`state/mod.rs`, `app.rs`, `actions.rs`):** `PersistedGuiState.settings_version` (`0 -> 1`) ile v0.5.0 öncesi kayıtlı gizli `Cpu` değeri bir defaya mahsus `AutoFastest`'e yükseltilir; `v1` sonrası kullanıcının açık `Cpu` tercihi korunur (otomatik testli).
+   - **#6 `FORCE_GPU_FAILURE` paralel test yarışı (`gpu.rs`, `integration_tests.rs`, `actions.rs`):** Paylaşımlı `lock_gpu_test()` ve panic-safe `with_forced_gpu_failure_for_test(...)` ile tüm GPU testleri süreç genelinde senkronize edilir.
 
 ---
 

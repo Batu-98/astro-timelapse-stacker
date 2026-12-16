@@ -8,6 +8,7 @@ pub mod error;
 pub mod develop;
 pub mod exif;
 pub mod flicker;
+pub mod gpu;
 pub mod image_buf;
 pub mod keyframes;
 pub mod io;
@@ -37,6 +38,11 @@ pub use calibration::{
     build_master_flat_from_paths, MasterDark, MasterFlat,
 };
 pub use compute::{ComputeMode, ComputeSettings, PerformanceProfile};
+pub use gpu::{
+    apply_develop_and_masks_with_compute, gpu_device_info, lock_gpu_test,
+    set_force_gpu_failure_for_test, stack_window_with_compute, with_forced_gpu_failure_for_test,
+    ComputeRunInfo, GpuDeviceInfo, AUTO_GPU_MIN_PIXELS,
+};
 pub use develop::{
     apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,
 };
@@ -56,8 +62,9 @@ pub use exif::{
 pub use flicker::{deflicker_gains, measure_frame_luma, smooth_luma_series, FlickerConfig};
 pub use image_buf::{BayerImage, CfaPattern, DecodedFrame, LinearImage, SkyMask};
 pub use io::{
-    decode_frame, discover_frames_in_dir, save_image, save_image_with_watermark,
-    FfmpegVideoWriter, InputColorSpace, OutputFormat, OutputGamma, VideoCodec,
+    build_video_filter_graph, decode_frame, discover_frames_in_dir, resolve_video_dimensions,
+    save_image, save_image_with_watermark, FfmpegVideoWriter, InputColorSpace, OutputFormat,
+    OutputGamma, VideoAspect, VideoCodec, VideoFitMode, VideoQuality, VideoResolution,
 };
 pub use layered_tiff::{
     write_layered_tiff, write_layered_tiff_sparse, LayeredTiffLayer, SparseLayeredTiffLayer,

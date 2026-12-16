@@ -6,10 +6,11 @@ use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig}
 use tlstack_core::{
     decode_frame, discover_frames_in_dir, load_watermark_preset, process_sequence,
     count_exif_steps, import_xmp_sequence, read_frame_meta, read_sequence_meta, relative_ev,
-    resolve_optics, save_image, DevelopConfig, EdgeHandling, FrameMeta, Sidecar,
+    resolve_optics, save_image, ComputeMode, DevelopConfig, EdgeHandling, FrameMeta, Sidecar,
     GroundMode, InputColorSpace, OpticsOverride, PassthroughMode, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity,
     Orientation, OutputFormat, OutputGamma, PerformanceProfile, PresetStackMode, SkyMask,
-    StackPreset, VideoCodec, VideoExportConfig, WatermarkAnchor,
+    StackPreset, VideoAspect, VideoCodec, VideoExportConfig, VideoFitMode, VideoQuality,
+    VideoResolution, WatermarkAnchor,
 };
 
 /// Develop stage options of `stack`. Any `--dev-*` value switches the stage on.
@@ -233,6 +234,22 @@ enum Commands {
         #[arg(long, value_enum)]
         codec: Option<CodecArg>,
 
+        /// Target video resolution: original, 4k, 1440p, 1080p, or WxH (e.g. 3840x2160)
+        #[arg(long)]
+        video_resolution: Option<String>,
+
+        /// Target video aspect ratio: original, 16:9, 9:16, or 4:5
+        #[arg(long)]
+        video_aspect: Option<String>,
+
+        /// How frames fit when video aspect differs from source: crop or fit (default: crop)
+        #[arg(long, value_enum)]
+        video_fit: Option<VideoFitArg>,
+
+        /// Video encoding quality tier: balanced, high, or archival (default: high)
+        #[arg(long, value_enum)]
+        video_quality: Option<VideoQualityArg>,
+
         /// Skip writing individual image sequence files (useful with --video or --meteor-tiff)
         #[arg(long)]
         no_sequence: bool,
@@ -296,6 +313,10 @@ enum Commands {
         /// Optional manual worker thread count override
         #[arg(long)]
         threads: Option<usize>,
+
+        /// Compute backend for stacking & develop/masks (cpu, gpu, or auto; default: auto)
+        #[arg(long, value_enum)]
+        compute: Option<ComputeArg>,
 
         /// Treat starless (daylight / cloudy) windows as alignment failures instead of passing them through
         #[arg(long)]
@@ -432,6 +453,19 @@ enum CodecArg {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum VideoFitArg {
+    Crop,
+    Fit,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum VideoQualityArg {
+    Balanced,
+    High,
+    Archival,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum MeteorSensitivityArg {
     Low,
     Medium,
@@ -449,6 +483,13 @@ enum ProfileArg {
     Eco,
     Balanced,
     Max,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ComputeArg {
+    Cpu,
+    Gpu,
+    Auto,
 }
 
 fn main() -> ExitCode {
@@ -591,6 +632,10 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             video,
             fps,
             codec,
+            video_resolution,
+            video_aspect,
+            video_fit,
+            video_quality,
             no_sequence,
             meteor_tiff,
             meteor_sensitivity,
@@ -607,6 +652,7 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             watermark_anchor,
             profile,
             threads,
+            compute,
             no_passthrough,
             passthrough_mode,
             min_stars,
@@ -728,6 +774,34 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                     CodecArg::Prores => VideoCodec::ProRes422Hq,
                 };
             }
+            if let Some(ref res_str) = video_resolution {
+                active_preset.video_resolution =
+                    VideoResolution::parse_str(res_str).ok_or_else(|| {
+                        tlstack_core::TlError::InvalidConfig(format!(
+                            "Invalid --video-resolution '{res_str}' (use original, 4k, 1440p, 1080p, or WxH)"
+                        ))
+                    })?;
+            }
+            if let Some(ref asp_str) = video_aspect {
+                active_preset.video_aspect = VideoAspect::parse_str(asp_str).ok_or_else(|| {
+                    tlstack_core::TlError::InvalidConfig(format!(
+                        "Invalid --video-aspect '{asp_str}' (use original, 16:9, 9:16, or 4:5)"
+                    ))
+                })?;
+            }
+            if let Some(vf) = video_fit {
+                active_preset.video_fit_mode = match vf {
+                    VideoFitArg::Crop => VideoFitMode::Crop,
+                    VideoFitArg::Fit => VideoFitMode::Fit,
+                };
+            }
+            if let Some(vq) = video_quality {
+                active_preset.video_quality = match vq {
+                    VideoQualityArg::Balanced => VideoQuality::Balanced,
+                    VideoQualityArg::High => VideoQuality::High,
+                    VideoQualityArg::Archival => VideoQuality::Archival,
+                };
+            }
             if let Some(ref vpath) = video {
                 active_preset.enable_video = true;
                 if let Some(fname) = vpath.file_name().and_then(|s| s.to_str()) {
@@ -842,11 +916,22 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             if let Some(t) = threads {
                 cfg.compute.manual_threads = Some(t.max(1));
             }
+            if let Some(c) = compute {
+                cfg.compute.compute_mode = match c {
+                    ComputeArg::Cpu => ComputeMode::Cpu,
+                    ComputeArg::Gpu => ComputeMode::Gpu,
+                    ComputeArg::Auto => ComputeMode::AutoFastest,
+                };
+            }
             if let Some(vpath) = video {
                 cfg.video_export = Some(VideoExportConfig {
                     output_path: vpath,
                     fps: active_preset.video_fps.max(1),
                     codec: active_preset.video_codec,
+                    resolution: active_preset.video_resolution,
+                    aspect: active_preset.video_aspect,
+                    fit_mode: active_preset.video_fit_mode,
+                    quality: active_preset.video_quality,
                 });
             }
             if let Some(mpath) = meteor_tiff {
@@ -1012,10 +1097,11 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                 .map(|mb| format!(" | peak RAM={:.0} MB", mb))
                 .unwrap_or_default();
             println!(
-                "Finished {} output frames in {:.2}s ({:.2} frames/s) | avg stars={:.1}, avg RMS={:.2}px | skipped={}{}",
+                "Finished {} output frames in {:.2}s ({:.2} frames/s) | backend={} | avg stars={:.1}, avg RMS={:.2}px | skipped={}{}",
                 report.output_frames,
                 report.elapsed_secs,
                 report.output_frames as f64 / report.elapsed_secs.max(1e-6),
+                report.compute_backend_used,
                 report.avg_matched_stars,
                 report.avg_rms_error_px,
                 report.alignment_failures,
@@ -1074,6 +1160,9 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                         mr.scanned_frames
                     );
                 }
+            }
+            if let Some(warn) = &report.gpu_fallback_warning {
+                eprintln!("Warning: {warn}");
             }
             if report.alignment_failures > 0 {
                 eprintln!(

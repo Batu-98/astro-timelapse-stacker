@@ -1,6 +1,6 @@
 //! Program Settings modal window opened from the top menu bar.
-//! Controls CPU performance profile, manual thread override, and Proxy StageCache limits.
-//! (GPU backend options are intentionally hidden until Faz 5 / v0.5.0.)
+//! Controls Compute Backend (CPU / GPU / Auto), CPU performance profile, manual thread override,
+//! and Proxy StageCache limits.
 
 use crate::prelude::*;
 use crate::ui::icons::ph;
@@ -13,6 +13,19 @@ impl TlStackApp {
         if !self.show_settings {
             return;
         }
+        // Probe GPU adapter info asynchronously on a background thread so opening
+        // Program Settings never blocks the UI thread or initializes shaders in CPU mode.
+        if self.cached_gpu_info.is_none() && !self.gpu_probe_started {
+            self.gpu_probe_started = true;
+            let tx = self.tx.clone();
+            let ctx_clone = ctx.clone();
+            std::thread::spawn(move || {
+                let info = gpu_device_info();
+                let _ = tx.send(WorkerMsg::GpuInfoProbed(info));
+                ctx_clone.request_repaint();
+            });
+        }
+        let gpu_info = self.cached_gpu_info.clone();
         let mut open = self.show_settings;
         let mut close_clicked = false;
         let total_cores = ComputeSettings::available_cores();
@@ -25,6 +38,44 @@ impl TlStackApp {
             .show(ctx, |ui| {
                 let p = palette(ui.visuals());
 
+                sub_header(ui, "Compute Backend");
+                let prev_mode = self.compute.compute_mode;
+                segmented(
+                    ui,
+                    &mut self.compute.compute_mode,
+                    &[
+                        (ComputeMode::Cpu, "CPU"),
+                        (ComputeMode::Gpu, "GPU"),
+                        (ComputeMode::AutoFastest, "Auto (Fastest)"),
+                    ],
+                );
+                if self.compute.compute_mode != prev_mode {
+                    self.textures_dirty = true;
+                }
+                let (gpu_status, gpu_color) = match &gpu_info {
+                    None => ("Detecting GPU…".to_string(), p.faint),
+                    Some(info) if info.available => (
+                        format!("Detected GPU: {} ({})", info.name, info.backend),
+                        p.muted,
+                    ),
+                    Some(info) => (
+                        match &info.error {
+                            Some(err) => format!("GPU unavailable ({err}) — CPU fallback active"),
+                            None => "GPU unavailable — CPU fallback active".to_string(),
+                        },
+                        p.warn,
+                    ),
+                };
+                ui.label(RichText::new(gpu_status).small().color(gpu_color));
+                ui.label(
+                    RichText::new(
+                        "Auto keeps interactive proxies (<= 2 MP) on CPU for instant slider response and accelerates full-res Refresh & Batch Export on GPU.",
+                    )
+                    .small()
+                    .color(p.faint),
+                );
+
+                ui.add_space(6.0);
                 sub_header(ui, "CPU & Threading");
                 ui.label(RichText::new("Performance profile").weak());
                 let prev_profile = self.compute.profile;
