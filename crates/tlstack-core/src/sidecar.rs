@@ -514,7 +514,13 @@ pub fn parse_xmp(text: &str) -> Result<XmpSettings> {
 
 /// Read an `.xmp` sidecar (opened read-only).
 pub fn read_xmp(path: &Path) -> Result<XmpSettings> {
-    parse_xmp(&std::fs::read_to_string(path)?)
+    // Name the file: an import reads one sidecar per frame, and one bad file fails it.
+    let fail = |message: String| TlError::ImageDecode {
+        path: path.to_path_buf(),
+        message,
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| fail(format!("cannot read XMP sidecar: {e}")))?;
+    parse_xmp(&text).map_err(|e| fail(format!("invalid XMP sidecar: {e}")))
 }
 
 /// The `.xmp` belonging to `frame`, if there is one: `IMG_1.xmp` or `IMG_1.NEF.xmp`.
@@ -570,11 +576,13 @@ pub fn import_xmp_sequence(frames: &[PathBuf], base: &DevelopConfig) -> Result<O
     let all_same = found.windows(2).all(|w| keyed(&w[0].1) == keyed(&w[1].1));
     let mut keyframes = Vec::new();
     if !all_same {
-        let on_line = |a: f32, b: f32, c: f32, tol: f32| (b - (a + c) / 2.0).abs() <= tol;
         for (pos, (idx, d)) in found.iter().enumerate() {
             let is_end = pos == 0 || pos + 1 == found.len();
             let keep = is_end || {
-                let (prev, next) = (&found[pos - 1].1, &found[pos + 1].1);
+                let ((prev_idx, prev), (next_idx, next)) = (&found[pos - 1], &found[pos + 1]);
+                // Frames without a sidecar leave gaps, so weight by the real frame distance.
+                let t = (idx - prev_idx) as f32 / (next_idx - prev_idx) as f32;
+                let on_line = |a: f32, b: f32, c: f32, tol: f32| (b - (a + (c - a) * t)).abs() <= tol;
                 !(on_line(prev.exposure, d.exposure, next.exposure, 0.005)
                     && on_line(prev.temperature, d.temperature, next.temperature, 0.1)
                     && on_line(prev.tint, d.tint, next.tint, 0.1)
@@ -885,6 +893,43 @@ mod tests {
         let same = import_xmp_sequence(&frames[4..7], &DevelopConfig::default()).unwrap().unwrap();
         assert_eq!((same.files_read, same.keyframes.len(), same.develop.exposure), (3, 0, 1.0));
         assert_eq!(import_xmp_sequence(&frames[7..], &DevelopConfig::default()).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xmp_import_with_gaps_weights_by_frame_distance_and_names_a_bad_file() {
+        let dir = temp_dir("xmp_sparse");
+        let frames: Vec<PathBuf> = (0..91)
+            .map(|i| {
+                let f = dir.join(format!("IMG_{i:04}.CR3"));
+                std::fs::write(&f, b"raw").unwrap();
+                f
+            })
+            .collect();
+        let write = |i: usize, ev: f32| {
+            let xmp = frames[i].with_extension("xmp");
+            std::fs::write(&xmp, XMP_ATTRIBUTES.replace("\"+0.65\"", &format!("\"{ev:+.2}\""))).unwrap();
+            xmp
+        };
+        // Sidecars on frames 0, 10 and 90 only. 0.5 is the midpoint of the values but far off
+        // the straight line through the frames (0.11 at frame 10): the knee must be kept.
+        write(0, 0.0);
+        write(10, 0.5);
+        write(90, 1.0);
+        let import = import_xmp_sequence(&frames, &DevelopConfig::default()).unwrap().unwrap();
+        let keyed: Vec<(&str, f32)> = import.keyframes.iter().map(|k| (k.frame.as_str(), k.exposure)).collect();
+        assert_eq!(keyed, vec![("IMG_0000.CR3", 0.0), ("IMG_0010.CR3", 0.5), ("IMG_0090.CR3", 1.0)]);
+
+        // On the line by frame distance (10/90 of the way): the middle sidecar is redundant.
+        write(10, 1.0 / 9.0);
+        let import = import_xmp_sequence(&frames, &DevelopConfig::default()).unwrap().unwrap();
+        assert_eq!(import.keyframes.len(), 2);
+
+        // A broken sidecar fails the import and the error says which file it was.
+        let bad = frames[10].with_extension("xmp");
+        std::fs::write(&bad, b"<x:xmpmeta><rdf:RDF></x:xmpmeta>").unwrap();
+        let err = import_xmp_sequence(&frames, &DevelopConfig::default()).unwrap_err().to_string();
+        assert!(err.contains("IMG_0010.xmp"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

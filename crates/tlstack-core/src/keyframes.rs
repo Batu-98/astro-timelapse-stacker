@@ -195,6 +195,10 @@ impl ResolvedKeyframes {
 /// is left to anti-flicker.
 pub const EXIF_STEP_MIN_EV: f32 = 0.2;
 
+/// Largest single step compensated, in stops. Real ramps change by 1/3 to 1 stop at a time;
+/// anything beyond this is a damaged metadata value and must not blow a whole segment out.
+pub const EXIF_STEP_MAX_EV: f32 = 4.0;
+
 /// Per-frame gains that turn metadata exposure steps into ramps.
 ///
 /// `ev` is the relative exposure of each frame (see [`relative_ev`]); frames without
@@ -211,7 +215,8 @@ pub fn exif_step_gains(ev: &[Option<f32>]) -> Vec<f32> {
     let mut filled = Vec::with_capacity(n);
     let mut last = first;
     for v in ev {
-        last = v.unwrap_or(last);
+        // A value that is not a number is no metadata at all.
+        last = v.filter(|x| x.is_finite()).unwrap_or(last);
         filled.push(last);
     }
     let mut segment_start = 0usize;
@@ -220,6 +225,7 @@ pub fn exif_step_gains(ev: &[Option<f32>]) -> Vec<f32> {
         if step.abs() < EXIF_STEP_MIN_EV {
             continue;
         }
+        let step = step.clamp(-EXIF_STEP_MAX_EV, EXIF_STEP_MAX_EV);
         let len = (k - segment_start) as f32;
         for (i, g) in gains.iter_mut().enumerate().take(k).skip(segment_start) {
             *g = 2f32.powf(step * (i - segment_start) as f32 / len);
@@ -315,6 +321,23 @@ mod tests {
             .fold(0.0f32, f32::max);
         assert!(max_jump < 0.06, "largest remaining jump {max_jump} EV (was 1 EV)");
         assert!(brightness.windows(2).all(|w| w[1] >= w[0]));
+    }
+
+    #[test]
+    fn a_damaged_metadata_value_cannot_blow_a_segment_out() {
+        // One frame claims a 20-stop longer exposure, another has no usable number.
+        let mut ev = vec![Some(0.0f32); 30];
+        ev[15] = Some(20.0);
+        ev[20] = Some(f32::NAN);
+        let gains = exif_step_gains(&ev);
+        let limit = 2f32.powf(EXIF_STEP_MAX_EV);
+        assert!(gains.iter().all(|g| g.is_finite() && *g <= limit && *g >= 1.0 / limit), "{gains:?}");
+        assert_eq!(gains[0], 1.0);
+        assert_eq!(gains[29], 1.0);
+        // A real one-stop step is not affected by the limit.
+        let mut ev = vec![Some(0.0f32); 10];
+        ev[5..].fill(Some(1.0));
+        assert!((exif_step_gains(&ev)[4] - 2f32.powf(0.8)).abs() < 1e-4);
     }
 
     #[test]

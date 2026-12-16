@@ -1311,31 +1311,29 @@ fn preview_single_window_in_current_pool(
         .exif_compensation
         .then(|| sequence_exif_gains(input_frames));
     let decode_and_calibrate_frame =
-        |path: &Path, dark: Option<&MasterDark>, flat: Option<&MasterFlat>, cfg: &StackConfig| {
-            decode_and_calibrate_frame(path, dark, flat, cfg).map(|mut img| {
+        |idx: usize, dark: Option<&MasterDark>, flat: Option<&MasterFlat>, cfg: &StackConfig| {
+            decode_and_calibrate_frame(&input_frames[idx], dark, flat, cfg).map(|mut img| {
                 if let Some(gains) = &exif_gains {
-                    if let Some(idx) = input_frames.iter().position(|p| p == path) {
-                        apply_gain_in_place(&mut img, gains[idx]);
-                    }
+                    apply_gain_in_place(&mut img, gains[idx]);
                 }
                 img
             })
         };
 
     // Decode & calibrate center first to learn exact dimensions & prepare feathered mask
-    let center_img = decode_and_calibrate_frame(&input_frames[center], master_dark, master_flat, cfg)?;
+    let center_img = decode_and_calibrate_frame(center, master_dark, master_flat, cfg)?;
     let (w, h) = (center_img.width, center_img.height);
     let prepared_mask = prepare_mask(sky_mask, w, h, cfg);
     let mut center_img_opt = Some(center_img);
 
     let mut loaded: Vec<(LinearImage, Vec<Star>)> = Vec::with_capacity(end - start);
-    for (idx, frame_path) in input_frames.iter().enumerate().take(end).skip(start) {
+    for idx in start..end {
         let img = if idx == center {
             center_img_opt
                 .take()
                 .expect("center frame visited once in window")
         } else {
-            let im = decode_and_calibrate_frame(frame_path, master_dark, master_flat, cfg)?;
+            let im = decode_and_calibrate_frame(idx, master_dark, master_flat, cfg)?;
             if im.width != w || im.height != h {
                 return Err(TlError::DimensionMismatch {
                     expected_w: w,
