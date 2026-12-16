@@ -2027,3 +2027,311 @@ fn test_faz1_orientation_watermark_non_destructive_and_proxy_cache() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Faz 2: daylight (starless) frames mixed with night frames. Starless windows pass through
+/// without being reported as alignment failures; night windows still stack normally.
+#[test]
+fn test_faz2_starless_frames_pass_through_and_night_frames_stack() {
+    use tlstack_core::pipeline::preview_single_window;
+    use tlstack_core::{PassthroughConfig, PassthroughMode};
+
+    let tmp = std::env::temp_dir().join("tlstack_test_faz2_passthrough");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let (w, h) = (240u32, 160u32);
+    let syn = generate_synthetic_sequence(&SyntheticSceneConfig {
+        width: w,
+        height: h,
+        num_frames: 4,
+        num_stars: 90,
+        satellite_frame: None,
+        ..Default::default()
+    });
+
+    // Four daylight frames: a bright gradient with a little deterministic noise and no stars.
+    let mut seed = 0x1234_5678_u32;
+    let mut day = Vec::new();
+    for f in 0..4u32 {
+        let mut img = LinearImage::new_zeroed(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let noise = ((seed >> 16) as f32 / 65535.0 - 0.5) * 0.02;
+                let base = 0.35 + 0.25 * (y as f32 / h as f32) + 0.01 * f as f32;
+                img.set_rgb_f32(x, y, [base + noise, base + noise, base * 1.1 + noise]);
+            }
+        }
+        day.push(img);
+    }
+
+    let mut paths = Vec::new();
+    for (i, img) in day.iter().chain(syn.frames.iter()).enumerate() {
+        let p = in_dir.join(format!("img_{:03}.tif", i + 1));
+        save_image(img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        paths.push(p);
+    }
+
+    let mut cfg = StackConfig::default();
+    cfg.window_size = 3;
+    cfg.stride = 1;
+    cfg.edge_handling = EdgeHandling::KeepFrameCount;
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Linear;
+    cfg.stack.mode = StackMode::Mean;
+    cfg.stack.ground_mode = GroundMode::AllSky;
+    cfg.hot_pixel_sigma = None;
+
+    let load = |p: &std::path::Path| match tlstack_core::io::decode_frame(p, InputColorSpace::Linear)
+        .unwrap()
+    {
+        DecodedFrame::LinearRgb(img) => img,
+        _ => panic!("Expected RGB TIFF"),
+    };
+
+    // Default: reference-only passthrough.
+    let out_ref = tmp.join("out_ref");
+    let report = process_sequence(&paths, &out_ref, None, &[], &[], &cfg, None, |_| {}).unwrap();
+    assert_eq!(report.output_frames, 8);
+    assert_eq!(report.passthrough_frames, 4, "the four daylight windows pass through");
+    assert_eq!(
+        report.alignment_failures, 1,
+        "only the first night window meets a starless neighbour"
+    );
+    for (i, expected) in day.iter().enumerate() {
+        assert!(
+            load(&report.output_paths[i]).data == expected.data,
+            "daylight frame {i} must pass through untouched"
+        );
+    }
+    // A night window in the middle of the night block is a real stack: less noisy than its
+    // reference frame against the clean scene.
+    let night_out = load(&report.output_paths[6]);
+    assert!(
+        night_out.data != syn.frames[2].data,
+        "night frames are stacked, not passed through"
+    );
+    assert!(report.avg_matched_stars > 10.0, "night windows aligned on stars");
+
+    // Preview reports the same decision.
+    let prev_day = preview_single_window(&paths, 1, None, &[], &[], &cfg).unwrap();
+    assert!(prev_day.passthrough);
+    assert_eq!(prev_day.alignment_failures, 0);
+    assert!(prev_day.stacked_image.data == day[1].data);
+    let prev_night = preview_single_window(&paths, 6, None, &[], &[], &cfg).unwrap();
+    assert!(!prev_night.passthrough);
+
+    // Unaligned blend: daylight windows are averaged, which lowers the noise.
+    cfg.passthrough.mode = PassthroughMode::UnalignedBlend;
+    let out_blend = tmp.join("out_blend");
+    let report = process_sequence(&paths, &out_blend, None, &[], &[], &cfg, None, |_| {}).unwrap();
+    assert_eq!(report.passthrough_frames, 4);
+    let blended = load(&report.output_paths[1]);
+    let row_noise = |img: &LinearImage| -> f64 {
+        let mut acc = 0.0f64;
+        for x in 1..w {
+            let d = img.get_rgb_f32(x, 80)[1] as f64 - img.get_rgb_f32(x - 1, 80)[1] as f64;
+            acc += d * d;
+        }
+        (acc / (w - 1) as f64).sqrt()
+    };
+    assert!(
+        row_noise(&blended) < row_noise(&day[1]) * 0.75,
+        "blend must reduce noise: {} vs {}",
+        row_noise(&blended),
+        row_noise(&day[1])
+    );
+
+    // Disabled: old behaviour, every starless neighbour is an alignment failure.
+    cfg.passthrough = PassthroughConfig {
+        enabled: false,
+        ..Default::default()
+    };
+    let out_off = tmp.join("out_off");
+    let report = process_sequence(&paths, &out_off, None, &[], &[], &cfg, None, |_| {}).unwrap();
+    assert_eq!(report.passthrough_frames, 0);
+    assert!(report.alignment_failures >= 6);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Faz 2 acceptance: a linear sunset ramp with +-15 % frame-to-frame flicker. After the
+/// anti-flicker pass the jitter is cut by more than 70 % and the ramp keeps its slope.
+#[test]
+fn test_faz2_anti_flicker_removes_jitter_and_keeps_sunset_ramp() {
+    let tmp = std::env::temp_dir().join("tlstack_test_faz2_flicker");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let (w, h, n) = (96u32, 64u32, 60usize);
+    let mut seed = 0xC0FF_EE11_u32;
+    let mut uniform = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as f32 / (1u32 << 23) as f32 - 1.0
+    };
+    let ramp: Vec<f32> = (0..n).map(|i| 1.0 - 0.6 * i as f32 / (n - 1) as f32).collect();
+    let flicker: Vec<f32> = (0..n).map(|_| 1.0 + 0.15 * uniform()).collect();
+
+    let mut paths = Vec::new();
+    for i in 0..n {
+        let level = ramp[i] * flicker[i];
+        let mut img = LinearImage::new_zeroed(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                // Sky gradient with a darker foreground band.
+                let scene = if y > 48 { 0.08 } else { 0.30 + 0.20 * (y as f32 / 48.0) };
+                let v = scene * level;
+                img.set_rgb_f32(x, y, [v, v * 0.9, v * 0.8]);
+            }
+        }
+        let p = in_dir.join(format!("img_{:03}.tif", i + 1));
+        save_image(&img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        paths.push(p);
+    }
+
+    let mean_luma = |p: &std::path::Path| -> f64 {
+        let img = match tlstack_core::io::decode_frame(p, InputColorSpace::Linear).unwrap() {
+            DecodedFrame::LinearRgb(img) => img,
+            _ => panic!("Expected RGB TIFF"),
+        };
+        img.luminance().iter().map(|&v| v as f64).sum::<f64>() / img.pixel_count() as f64
+    };
+    let rms = |v: &[f64]| (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt();
+    // Brightness relative to the true ramp, in log units, with the constant offset removed.
+    let jitter = |lumas: &[f64], ramp: &[f32]| -> f64 {
+        let logs: Vec<f64> = lumas.iter().zip(ramp).map(|(l, r)| (l / *r as f64).ln()).collect();
+        let mean = logs.iter().sum::<f64>() / logs.len() as f64;
+        rms(&logs.iter().map(|v| v - mean).collect::<Vec<_>>())
+    };
+    let slope = |lumas: &[f64]| -> f64 {
+        let n = lumas.len() as f64;
+        let mx = (n - 1.0) / 2.0;
+        let my = lumas.iter().sum::<f64>() / n;
+        let (mut num, mut den) = (0.0, 0.0);
+        for (i, l) in lumas.iter().enumerate() {
+            num += (i as f64 - mx) * (l - my);
+            den += (i as f64 - mx).powi(2);
+        }
+        num / den / my
+    };
+
+    let mut cfg = StackConfig::default();
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Linear;
+    cfg.hot_pixel_sigma = None;
+    cfg.edge_handling = EdgeHandling::KeepFrameCount;
+
+    for window in [1usize, 3] {
+        cfg.window_size = window;
+        cfg.flicker.enabled = false;
+        let off = process_sequence(&paths, &tmp.join(format!("off{window}")), None, &[], &[], &cfg, None, |_| {})
+            .unwrap();
+        cfg.flicker.enabled = true;
+        let mut stages = Vec::new();
+        let on = process_sequence(&paths, &tmp.join(format!("on{window}")), None, &[], &[], &cfg, None, |p| {
+            stages.push(p.stage)
+        })
+        .unwrap();
+        assert_eq!(on.output_frames, n);
+        assert!(stages.iter().any(|s| s.starts_with("Measuring brightness")));
+
+        let before: Vec<f64> = off.output_paths.iter().map(|p| mean_luma(p)).collect();
+        let after: Vec<f64> = on.output_paths.iter().map(|p| mean_luma(p)).collect();
+        let (j0, j1) = (jitter(&before, &ramp), jitter(&after, &ramp));
+        assert!(j1 < 0.3 * j0, "window {window}: flicker {j0:.4} -> {j1:.4} (need > 70 % reduction)");
+
+        let true_ramp: Vec<f64> = ramp.iter().map(|&r| r as f64).collect();
+        let (s_true, s_after) = (slope(&true_ramp), slope(&after));
+        assert!(
+            (s_after / s_true - 1.0).abs() < 0.05,
+            "window {window}: sunset slope {s_true:.5} -> {s_after:.5}"
+        );
+    }
+
+    // Strength 0 is the same as off.
+    cfg.window_size = 1;
+    cfg.flicker.strength = 0.0;
+    let zero = process_sequence(&paths, &tmp.join("zero"), None, &[], &[], &cfg, None, |_| {}).unwrap();
+    assert_eq!(zero.stage_timings.flicker_measure_secs, 0.0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Faz 2: every new stage is off or image-neutral by default, and the astro stage reaches
+/// the exported file when it is switched on.
+#[test]
+fn test_faz2_defaults_are_image_neutral_and_astro_stage_reaches_export() {
+    let tmp = std::env::temp_dir().join("tlstack_test_faz2_astro_export");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let syn = generate_synthetic_sequence(&SyntheticSceneConfig {
+        width: 320,
+        height: 240,
+        num_frames: 4,
+        num_stars: 120,
+        satellite_frame: None,
+        ..Default::default()
+    });
+    let mut paths = Vec::new();
+    for (i, img) in syn.frames.iter().enumerate() {
+        let p = in_dir.join(format!("img_{:03}.tif", i + 1));
+        save_image(img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        paths.push(p);
+    }
+    let load = |p: &std::path::Path| match tlstack_core::io::decode_frame(p, InputColorSpace::Linear)
+        .unwrap()
+    {
+        DecodedFrame::LinearRgb(img) => img,
+        _ => panic!("Expected RGB TIFF"),
+    };
+
+    let mut cfg = StackConfig::default();
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Linear;
+    assert!(!cfg.flicker.is_active() && !cfg.astro.is_active());
+
+    let base = process_sequence(&paths, &tmp.join("base"), Some(&syn.ground_truth_mask), &[], &[], &cfg, None, |_| {})
+        .unwrap();
+    assert_eq!(base.passthrough_frames, 0);
+    assert_eq!(base.stage_timings.astro_secs, 0.0);
+
+    // Passthrough switched off changes nothing for a starry sequence.
+    let mut no_pass = cfg.clone();
+    no_pass.passthrough.enabled = false;
+    let off = process_sequence(&paths, &tmp.join("nopass"), Some(&syn.ground_truth_mask), &[], &[], &no_pass, None, |_| {})
+        .unwrap();
+    for (a, b) in base.output_paths.iter().zip(&off.output_paths) {
+        assert!(std::fs::read(a).unwrap() == std::fs::read(b).unwrap());
+    }
+
+    // Astro on: the sky changes, the frozen ground does not.
+    let mut astro = cfg.clone();
+    astro.astro.star_reduction_enabled = true;
+    astro.astro.star_reduction_strength = 1.0;
+    astro.astro.star_saturation_enabled = true;
+    astro.astro.star_saturation = 2.0;
+    let on = process_sequence(&paths, &tmp.join("astro"), Some(&syn.ground_truth_mask), &[], &[], &astro, None, |_| {})
+        .unwrap();
+    assert!(on.stage_timings.astro_secs > 0.0);
+    let (plain, processed) = (load(&base.output_paths[0]), load(&on.output_paths[0]));
+    let (mut sky_changed, mut ground_changed) = (0usize, 0usize);
+    for y in 0..240u32 {
+        for x in 0..320u32 {
+            if plain.get_rgb_f32(x, y) != processed.get_rgb_f32(x, y) {
+                if syn.ground_truth_mask.get(x, y) > 0.5 {
+                    sky_changed += 1;
+                } else if y > 230 {
+                    ground_changed += 1;
+                }
+            }
+        }
+    }
+    assert!(sky_changed > 50, "astro stage must reach the exported sky ({sky_changed} px changed)");
+    assert_eq!(ground_changed, 0, "deep foreground must be untouched");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

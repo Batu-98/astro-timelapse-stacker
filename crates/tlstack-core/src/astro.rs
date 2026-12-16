@@ -1,0 +1,1015 @@
+//! Astro stage: star saturation, star reduction, catalog-free star colour calibration and
+//! star-protected chroma denoise. Every option is an independent ON/OFF switch.
+//!
+//! The stage runs on the stacked output frame, in place, before orientation. All spatial sizes
+//! go through [`ScaledRadius`], so a 1600 px proxy and a 6000 px export look the same. The
+//! only full-frame scratch memory is a one-byte star mask and two half-resolution chroma
+//! planes; the star tools work on small per-star patches.
+
+use crate::cache::{downsample_proxy, ScaledRadius, MAX_PROXY_DIM};
+use crate::calibration::fast_median;
+use crate::image_buf::{float_to_u16, LinearImage, SkyMask};
+use crate::stars::{detect_stars, Star, StarDetectConfig};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// Settings of the `Astro Settings` card. Everything is off by default.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AstroConfig {
+    /// Star Masking & Star Saturation.
+    pub star_saturation_enabled: bool,
+    /// Colour saturation multiplier applied to star light only (`1.0` = unchanged).
+    pub star_saturation: f32,
+    /// Soft edge of the star mask, in pixels at a 1600 px short edge.
+    pub star_mask_feather: f32,
+    /// Star Reduction.
+    pub star_reduction_enabled: bool,
+    /// `0.0..=1.0`: how far star halos are pulled in.
+    pub star_reduction_strength: f32,
+    /// Catalog-free star colour calibration.
+    pub color_calibration_enabled: bool,
+    /// Classical chroma denoise.
+    pub chroma_denoise_enabled: bool,
+    /// `0.0..=1.0`.
+    pub chroma_denoise_strength: f32,
+}
+
+impl Default for AstroConfig {
+    fn default() -> Self {
+        Self {
+            star_saturation_enabled: false,
+            star_saturation: 1.5,
+            star_mask_feather: 3.0,
+            star_reduction_enabled: false,
+            star_reduction_strength: 0.5,
+            color_calibration_enabled: false,
+            chroma_denoise_enabled: false,
+            chroma_denoise_strength: 0.5,
+        }
+    }
+}
+
+impl AstroConfig {
+    /// True when at least one option would change the image.
+    pub fn is_active(&self) -> bool {
+        (self.star_saturation_enabled && (self.star_saturation - 1.0).abs() > 1e-3)
+            || (self.star_reduction_enabled && self.star_reduction_strength > 1e-3)
+            || self.color_calibration_enabled
+            || (self.chroma_denoise_enabled && self.chroma_denoise_strength > 1e-3)
+    }
+
+    /// Stable key for proxy caching (`f32` fields hashed by bit pattern).
+    pub fn cache_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            self.star_saturation_enabled,
+            self.star_saturation.to_bits(),
+            self.star_mask_feather.to_bits(),
+            self.star_reduction_enabled,
+            self.star_reduction_strength.to_bits(),
+            self.color_calibration_enabled,
+            self.chroma_denoise_enabled,
+            self.chroma_denoise_strength.to_bits(),
+        )
+            .hash(&mut h);
+        h.finish()
+    }
+}
+
+/// State carried from one output frame to the next so per-frame estimates do not flicker.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AstroState {
+    color_gain: Option<[f32; 3]>,
+    frames_seen: usize,
+}
+
+impl AstroState {
+    /// White-balance gains currently in effect (`None` before the first calibrated frame).
+    pub fn color_gain(&self) -> Option<[f32; 3]> {
+        self.color_gain
+    }
+}
+
+/// Stars used for a colour estimate must number at least this many.
+const MIN_COLOR_STARS: usize = 15;
+/// Share of a new colour estimate blended in per frame.
+const COLOR_SMOOTHING: f32 = 0.15;
+/// Largest radial magnification of the star-reduction warp; below 1.5 the mapping stays
+/// monotonic, which is what rules out a dark ring.
+const MAX_REDUCTION_K: f32 = 0.45;
+
+#[inline]
+fn luma(rgb: [f32; 3]) -> f32 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Measured shape of one star.
+#[derive(Clone, Copy, Debug)]
+struct StarShape {
+    cx: f32,
+    cy: f32,
+    /// Local sky background around the star.
+    bg: [f32; 3],
+    /// Half width at half maximum in pixels.
+    hwhm: f32,
+}
+
+/// Largest star radius considered, proportional to the frame.
+fn max_star_radius(w: u32, h: u32) -> f32 {
+    ScaledRadius::from_px_at_ref(24.0, ScaledRadius::DEFAULT_REF_DIM)
+        .px_for(w, h)
+        .max(8.0)
+}
+
+/// A detected star plus how far its true centre may be from the listed position (stars found
+/// on a downsampled copy are only known to about one proxy pixel).
+#[derive(Clone, Copy, Debug)]
+struct AstroStar {
+    star: Star,
+    search: i32,
+}
+
+fn measure_star(img: &LinearImage, astro_star: &AstroStar, rmax: f32) -> Option<StarShape> {
+    let (w, h) = (img.width as i32, img.height as i32);
+    let star = &astro_star.star;
+    let (mut cx, mut cy) = (star.x, star.y);
+    let (mut ix, mut iy) = (cx.round() as i32, cy.round() as i32);
+    let ring = (rmax.ceil() as i32 + 2).max(5);
+    let margin = ring + astro_star.search + 3;
+    if ix < margin || iy < margin || ix >= w - margin || iy >= h - margin {
+        return None;
+    }
+
+    if astro_star.search > 0 {
+        // Re-centre at full resolution: brightest pixel nearby, then a 5x5 centroid.
+        let s = astro_star.search;
+        let (mut best, mut bx, mut by) = (f32::MIN, ix, iy);
+        for dy in -s..=s {
+            for dx in -s..=s {
+                let v = luma(img.get_rgb_f32((ix + dx) as u32, (iy + dy) as u32));
+                if v > best {
+                    (best, bx, by) = (v, ix + dx, iy + dy);
+                }
+            }
+        }
+        let mut floor = f32::MAX;
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                floor = floor.min(luma(img.get_rgb_f32((bx + dx) as u32, (by + dy) as u32)));
+            }
+        }
+        let (mut sw, mut sx, mut sy) = (0.0f32, 0.0f32, 0.0f32);
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let v = luma(img.get_rgb_f32((bx + dx) as u32, (by + dy) as u32)) - floor;
+                sw += v;
+                sx += v * (bx + dx) as f32;
+                sy += v * (by + dy) as f32;
+            }
+        }
+        if sw > 0.0 {
+            (cx, cy) = (sx / sw, sy / sw);
+        } else {
+            (cx, cy) = (bx as f32, by as f32);
+        }
+        (ix, iy) = (cx.round() as i32, cy.round() as i32);
+    }
+
+    // Background: per-channel median on a ring just outside the largest star radius.
+    let mut samples: [Vec<f32>; 3] = [Vec::with_capacity(24), Vec::with_capacity(24), Vec::with_capacity(24)];
+    for k in 0..24 {
+        let a = k as f32 * std::f32::consts::TAU / 24.0;
+        let px = (cx + a.cos() * ring as f32).round() as i32;
+        let py = (cy + a.sin() * ring as f32).round() as i32;
+        let rgb = img.get_rgb_f32(px.clamp(0, w - 1) as u32, py.clamp(0, h - 1) as u32);
+        for c in 0..3 {
+            samples[c].push(rgb[c]);
+        }
+    }
+    let bg = [
+        fast_median(&mut samples[0]),
+        fast_median(&mut samples[1]),
+        fast_median(&mut samples[2]),
+    ];
+    let bg_l = luma(bg);
+
+    let mut peak = 0.0f32;
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            peak = peak.max(luma(img.get_rgb_f32((ix + dx) as u32, (iy + dy) as u32)));
+        }
+    }
+    let amp = peak - bg_l;
+    if amp <= 1e-4 {
+        return None;
+    }
+
+    // Half width at half maximum, averaged over eight directions.
+    let half = bg_l + 0.5 * amp;
+    let mut sum = 0.0f32;
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+        let (dx, dy) = (a.cos(), a.sin());
+        let mut r = 0.5f32;
+        let mut prev = peak;
+        let mut hit = rmax;
+        while r <= rmax {
+            let v = luma(sample_bilinear(img, cx + dx * r, cy + dy * r));
+            if v < half {
+                // Linear interpolation between the last two samples.
+                let t = if (prev - v).abs() > 1e-9 { (prev - half) / (prev - v) } else { 0.0 };
+                hit = (r - 0.5) + 0.5 * t.clamp(0.0, 1.0);
+                break;
+            }
+            prev = v;
+            r += 0.5;
+        }
+        sum += hit;
+    }
+    let hwhm = (sum / 8.0).max(0.5);
+    if hwhm >= rmax * 0.95 {
+        // Not a star: the moon, a cloud edge, a lamp.
+        return None;
+    }
+    Some(StarShape { cx, cy, bg, hwhm })
+}
+
+#[inline]
+fn sample_bilinear(img: &LinearImage, x: f32, y: f32) -> [f32; 3] {
+    let maxx = (img.width - 1) as f32;
+    let maxy = (img.height - 1) as f32;
+    let x = x.clamp(0.0, maxx);
+    let y = y.clamp(0.0, maxy);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(img.width - 1);
+    let y1 = (y0 + 1).min(img.height - 1);
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let (a, b, c, d) = (
+        img.get_rgb_f32(x0, y0),
+        img.get_rgb_f32(x1, y0),
+        img.get_rgb_f32(x0, y1),
+        img.get_rgb_f32(x1, y1),
+    );
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let top = a[i] + (b[i] - a[i]) * fx;
+        let bot = c[i] + (d[i] - c[i]) * fx;
+        out[i] = top + (bot - top) * fy;
+    }
+    out
+}
+
+/// Dense star list for the astro tools (the alignment list is capped and grid-thinned).
+///
+/// Frames larger than the proxy size are searched on a downsampled copy: the detector only
+/// accepts compact peaks, and at full resolution a bright star is wider than it allows. It
+/// also means the preview proxy and the export pick the same stars.
+fn detect_astro_stars(img: &LinearImage, mask: Option<&SkyMask>) -> Vec<AstroStar> {
+    let cfg = StarDetectConfig {
+        threshold_sigma: 5.0,
+        max_stars: 20_000,
+        min_mask_alpha: 0.7,
+    };
+    if img.width.max(img.height) <= MAX_PROXY_DIM {
+        return detect_stars(img, mask, &cfg)
+            .into_iter()
+            .map(|star| AstroStar { star, search: 0 })
+            .collect();
+    }
+    let proxy = downsample_proxy(img, MAX_PROXY_DIM);
+    let sx = img.width as f32 / proxy.width as f32;
+    let sy = img.height as f32 / proxy.height as f32;
+    let search = sx.max(sy).ceil() as i32 + 1;
+    detect_stars(&proxy, mask, &cfg)
+        .into_iter()
+        .map(|mut star| {
+            star.x = (star.x + 0.5) * sx - 0.5;
+            star.y = (star.y + 0.5) * sy - 0.5;
+            AstroStar { star, search }
+        })
+        .collect()
+}
+
+/// Run every enabled astro option on `img` in place.
+///
+/// `mask` (same orientation as `img`, any resolution) limits star work to the sky.
+/// `state` carries the smoothed colour gains between consecutive output frames; pass a fresh
+/// `AstroState` for a single preview frame.
+pub fn apply_astro(
+    img: &mut LinearImage,
+    mask: Option<&SkyMask>,
+    cfg: &AstroConfig,
+    state: &mut AstroState,
+) {
+    if !cfg.is_active() || img.width < 32 || img.height < 32 {
+        return;
+    }
+    let stars = detect_astro_stars(img, mask);
+    let rmax = max_star_radius(img.width, img.height);
+
+    if cfg.color_calibration_enabled {
+        let estimate = estimate_star_white_balance(img, &stars, rmax);
+        let gain = state.advance_color_gain(estimate);
+        apply_channel_gain(img, gain);
+    }
+    state.frames_seen += 1;
+
+    if cfg.chroma_denoise_enabled && cfg.chroma_denoise_strength > 1e-3 {
+        let protect = build_star_mask(img, &stars, rmax, cfg.star_mask_feather);
+        chroma_denoise(img, &protect, cfg.chroma_denoise_strength.clamp(0.0, 1.0));
+    }
+    if cfg.star_reduction_enabled && cfg.star_reduction_strength > 1e-3 {
+        reduce_stars(img, &stars, rmax, cfg.star_reduction_strength.clamp(0.0, 1.0));
+    }
+    if cfg.star_saturation_enabled && (cfg.star_saturation - 1.0).abs() > 1e-3 {
+        saturate_stars(img, &stars, rmax, cfg.star_saturation.clamp(0.0, 4.0), cfg.star_mask_feather);
+    }
+}
+
+impl AstroState {
+    /// Blend a new per-frame estimate into the running gains. The first frame of a sequence
+    /// adopts its estimate directly; later frames move towards theirs (or back towards
+    /// neutral when a frame has too few stars), so the colour never jumps between frames.
+    fn advance_color_gain(&mut self, estimate: Option<[f32; 3]>) -> [f32; 3] {
+        const NEUTRAL: [f32; 3] = [1.0, 1.0, 1.0];
+        let next = match (self.color_gain, estimate) {
+            (None, Some(e)) if self.frames_seen == 0 => e,
+            (prev, target) => {
+                let prev = prev.unwrap_or(NEUTRAL);
+                let target = target.unwrap_or(NEUTRAL);
+                [
+                    prev[0] + COLOR_SMOOTHING * (target[0] - prev[0]),
+                    prev[1] + COLOR_SMOOTHING * (target[1] - prev[1]),
+                    prev[2] + COLOR_SMOOTHING * (target[2] - prev[2]),
+                ]
+            }
+        };
+        self.color_gain = Some(next);
+        next
+    }
+}
+
+/// White-balance gains that make the median star neutral.
+///
+/// The light of a field of stars averages out close to white, while skyglow, light pollution
+/// and atmospheric extinction tint everything alike. The median star colour (background
+/// subtracted, unsaturated stars only) therefore measures the overall cast. Gains are
+/// normalised so luminance is unchanged.
+fn estimate_star_white_balance(img: &LinearImage, stars: &[AstroStar], rmax: f32) -> Option<[f32; 3]> {
+    let mut log_rg = Vec::new();
+    let mut log_bg = Vec::new();
+    for star in stars.iter().filter(|s| s.star.snr >= 8.0) {
+        let Some(shape) = measure_star(img, star, rmax) else {
+            continue;
+        };
+        let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
+        let mut flux = [0.0f32; 3];
+        let mut clipped = false;
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let rgb = img.get_rgb_f32((ix + dx) as u32, (iy + dy) as u32);
+                if rgb.iter().any(|&v| v > 0.92) {
+                    clipped = true;
+                }
+                for c in 0..3 {
+                    flux[c] += rgb[c] - shape.bg[c];
+                }
+            }
+        }
+        if clipped || flux.iter().any(|&f| f <= 1e-4) {
+            continue;
+        }
+        log_rg.push((flux[0] / flux[1]).ln());
+        log_bg.push((flux[2] / flux[1]).ln());
+    }
+    if log_rg.len() < MIN_COLOR_STARS {
+        return None;
+    }
+    let gr = (-fast_median(&mut log_rg)).exp().clamp(0.5, 2.0);
+    let gb = (-fast_median(&mut log_bg)).exp().clamp(0.5, 2.0);
+    let norm = 1.0 / (0.2126 * gr + 0.7152 + 0.0722 * gb);
+    Some([gr * norm, norm, gb * norm])
+}
+
+fn apply_channel_gain(img: &mut LinearImage, gain: [f32; 3]) {
+    if gain.iter().all(|g| (g - 1.0).abs() < 1e-4) {
+        return;
+    }
+    img.data.par_chunks_mut(3 * 4096).for_each(|chunk| {
+        for px in chunk.chunks_exact_mut(3) {
+            for c in 0..3 {
+                px[c] = (px[c] as f32 * gain[c] + 0.5).min(65535.0) as u16;
+            }
+        }
+    });
+}
+
+/// One-byte soft star mask (`255` = star) used to protect stars from chroma denoise.
+fn build_star_mask(img: &LinearImage, stars: &[AstroStar], rmax: f32, feather_ref_px: f32) -> Vec<u8> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let feather = ScaledRadius::from_px_at_ref(feather_ref_px.max(0.0), ScaledRadius::DEFAULT_REF_DIM)
+        .px_for(img.width, img.height)
+        .max(1.0);
+    let mut mask = vec![0u8; w * h];
+    for star in stars {
+        let Some(shape) = measure_star(img, star, rmax) else {
+            continue;
+        };
+        let core = 2.0 * shape.hwhm + 1.0;
+        let outer = core + feather;
+        let r = outer.ceil() as i32;
+        let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
+        for dy in -r..=r {
+            let y = iy + dy;
+            if y < 0 || y >= h as i32 {
+                continue;
+            }
+            for dx in -r..=r {
+                let x = ix + dx;
+                if x < 0 || x >= w as i32 {
+                    continue;
+                }
+                let d = ((x as f32 - shape.cx).powi(2) + (y as f32 - shape.cy).powi(2)).sqrt();
+                let v = (255.0 * (1.0 - smoothstep(core, outer, d))) as u8;
+                let cell = &mut mask[y as usize * w + x as usize];
+                *cell = (*cell).max(v);
+            }
+        }
+    }
+    mask
+}
+
+/// Pull star halos in with a radial warp around each centroid.
+///
+/// Output pixel at distance `r` reads the source at `r * (1 + k * (1 - (r/R)^2))`: the centre
+/// stays put (the core keeps its peak), the mapping returns to identity at the edge `R`, and
+/// because it is monotonic every new value lies between the old value and the sky further
+/// out. A star profile therefore narrows without ever dipping below its surroundings.
+fn reduce_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, strength: f32) {
+    let k = MAX_REDUCTION_K * strength;
+    // Faint stars first so that where two stars overlap the brighter one has the last word.
+    let mut order: Vec<&AstroStar> = stars.iter().filter(|s| s.star.snr >= 6.0).collect();
+    order.sort_unstable_by(|a, b| a.star.flux.total_cmp(&b.star.flux));
+
+    let (w, h) = (img.width as i32, img.height as i32);
+    let mut patch: Vec<[f32; 3]> = Vec::new();
+    for star in order {
+        let Some(shape) = measure_star(img, star, rmax) else {
+            continue;
+        };
+        let radius = (3.0 * shape.hwhm + 2.0).clamp(4.0, rmax);
+        let r = radius.ceil() as i32;
+        let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
+        if ix - r < 0 || iy - r < 0 || ix + r >= w || iy + r >= h {
+            continue;
+        }
+        let side = (2 * r + 1) as usize;
+        patch.clear();
+        patch.resize(side * side, [0.0; 3]);
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let d = ((ix + dx) as f32 - shape.cx).hypot((iy + dy) as f32 - shape.cy);
+                let dst = (dy + r) as usize * side + (dx + r) as usize;
+                patch[dst] = if d >= radius {
+                    img.get_rgb_f32((ix + dx) as u32, (iy + dy) as u32)
+                } else {
+                    let scale = 1.0 + k * (1.0 - (d / radius).powi(2));
+                    let sx = shape.cx + ((ix + dx) as f32 - shape.cx) * scale;
+                    let sy = shape.cy + ((iy + dy) as f32 - shape.cy) * scale;
+                    sample_bilinear(img, sx, sy)
+                };
+            }
+        }
+        for dy in -r..=r {
+            for dx in -r..=r {
+                let src = patch[(dy + r) as usize * side + (dx + r) as usize];
+                img.set_rgb_f32((ix + dx) as u32, (iy + dy) as u32, src);
+            }
+        }
+    }
+}
+
+/// Raise the colour saturation of star light only: the local sky background is subtracted
+/// first, so the sky around a star keeps its colour.
+fn saturate_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, saturation: f32, feather_ref_px: f32) {
+    let feather = ScaledRadius::from_px_at_ref(feather_ref_px.max(0.0), ScaledRadius::DEFAULT_REF_DIM)
+        .px_for(img.width, img.height)
+        .max(1.0);
+    let (w, h) = (img.width as i32, img.height as i32);
+    let mut order: Vec<&AstroStar> = stars.iter().collect();
+    order.sort_unstable_by(|a, b| a.star.flux.total_cmp(&b.star.flux));
+    for star in order {
+        let Some(shape) = measure_star(img, star, rmax) else {
+            continue;
+        };
+        let core = 2.0 * shape.hwhm + 1.0;
+        let outer = core + feather;
+        let r = outer.ceil() as i32;
+        let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
+        for dy in -r..=r {
+            let y = iy + dy;
+            if y < 0 || y >= h {
+                continue;
+            }
+            for dx in -r..=r {
+                let x = ix + dx;
+                if x < 0 || x >= w {
+                    continue;
+                }
+                let d = (x as f32 - shape.cx).hypot(y as f32 - shape.cy);
+                let weight = 1.0 - smoothstep(core, outer, d);
+                if weight <= 0.0 {
+                    continue;
+                }
+                let rgb = img.get_rgb_f32(x as u32, y as u32);
+                // Clipped cores carry no colour; boosting them would only invent some.
+                if rgb.iter().all(|&v| v > 0.98) {
+                    continue;
+                }
+                let s = [rgb[0] - shape.bg[0], rgb[1] - shape.bg[1], rgb[2] - shape.bg[2]];
+                let y_s = luma(s);
+                if y_s <= 0.0 {
+                    continue;
+                }
+                let amount = 1.0 + (saturation - 1.0) * weight;
+                let mut out = [0.0f32; 3];
+                for c in 0..3 {
+                    out[c] = (shape.bg[c] + y_s + (s[c] - y_s) * amount).max(0.0);
+                }
+                img.set_rgb_f32(x as u32, y as u32, out);
+            }
+        }
+    }
+}
+
+/// Three box-blur passes (a close approximation of a Gaussian) on a single plane.
+fn box_blur3(plane: &mut [f32], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let mut tmp = vec![0.0f32; plane.len()];
+    for _ in 0..3 {
+        // Horizontal: plane -> tmp
+        tmp.par_chunks_mut(w).zip(plane.par_chunks(w)).for_each(|(dst, src)| {
+            blur_line(src, dst, radius);
+        });
+        // Vertical: tmp -> plane, column by column through a small line buffer.
+        let cols: Vec<Vec<f32>> = (0..w)
+            .into_par_iter()
+            .map(|x| {
+                let col: Vec<f32> = (0..h).map(|y| tmp[y * w + x]).collect();
+                let mut out = vec![0.0f32; h];
+                blur_line(&col, &mut out, radius);
+                out
+            })
+            .collect();
+        plane.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            for (x, v) in row.iter_mut().enumerate() {
+                *v = cols[x][y];
+            }
+        });
+    }
+}
+
+/// Running-sum box blur of one line with edge clamping.
+fn blur_line(src: &[f32], dst: &mut [f32], radius: usize) {
+    let n = src.len();
+    let r = radius as isize;
+    let at = |i: isize| src[i.clamp(0, n as isize - 1) as usize];
+    let mut acc: f32 = (-r..=r).map(at).sum();
+    let norm = 1.0 / (2 * radius + 1) as f32;
+    for i in 0..n as isize {
+        dst[i as usize] = acc * norm;
+        acc += at(i + r + 1) - at(i - r);
+    }
+}
+
+/// Chroma-only denoise at half resolution.
+///
+/// Colour differences are taken in a square-root (perceptual) encoding. The blurred chroma
+/// replaces the original only where the two differ by about the noise level; a real colour
+/// edge differs by much more and is left alone. Luminance is not touched, and the star mask
+/// keeps star colour intact.
+fn chroma_denoise(img: &mut LinearImage, protect: &[u8], strength: f32) {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
+    const INV: f32 = 1.0 / 65535.0;
+
+    // Half-resolution chroma planes (Cb = B' - Y', Cr = R' - Y').
+    let mut cb = vec![0.0f32; hw * hh];
+    let mut cr = vec![0.0f32; hw * hh];
+    let data = &img.data;
+    cb.par_chunks_mut(hw)
+        .zip(cr.par_chunks_mut(hw))
+        .enumerate()
+        .for_each(|(hy, (cb_row, cr_row))| {
+            for hx in 0..hw {
+                let mut sum = [0.0f32; 3];
+                let mut n = 0.0f32;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let (x, y) = (hx * 2 + dx, hy * 2 + dy);
+                        if x < w && y < h {
+                            let i = (y * w + x) * 3;
+                            for c in 0..3 {
+                                sum[c] += (data[i + c] as f32 * INV).sqrt();
+                            }
+                            n += 1.0;
+                        }
+                    }
+                }
+                let e = [sum[0] / n, sum[1] / n, sum[2] / n];
+                let y = luma(e);
+                cb_row[hx] = e[2] - y;
+                cr_row[hx] = e[0] - y;
+            }
+        });
+
+    let radius_full = ScaledRadius::from_px_at_ref(3.0 + 9.0 * strength, ScaledRadius::DEFAULT_REF_DIM)
+        .px_for(img.width, img.height);
+    let radius = ((radius_full / 2.0 / 3.0f32.sqrt()).round() as usize).max(1);
+
+    box_blur3(&mut cb, hw, hh, radius);
+    box_blur3(&mut cr, hw, hh, radius);
+
+    // Bilinear upsample of a half-resolution plane.
+    let sample = |plane: &[f32], x: usize, y: usize| -> f32 {
+        let fx = ((x as f32 + 0.5) / 2.0 - 0.5).clamp(0.0, (hw - 1) as f32);
+        let fy = ((y as f32 + 0.5) / 2.0 - 0.5).clamp(0.0, (hh - 1) as f32);
+        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(hw - 1), (y0 + 1).min(hh - 1));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let top = plane[y0 * hw + x0] + (plane[y0 * hw + x1] - plane[y0 * hw + x0]) * tx;
+        let bot = plane[y1 * hw + x0] + (plane[y1 * hw + x1] - plane[y1 * hw + x0]) * tx;
+        top + (bot - top) * ty
+    };
+    let encode = |px: &[u16]| -> ([f32; 3], f32) {
+        let e = [
+            (px[0] as f32 * INV).sqrt(),
+            (px[1] as f32 * INV).sqrt(),
+            (px[2] as f32 * INV).sqrt(),
+        ];
+        (e, luma(e))
+    };
+
+    // Noise level: typical distance between a pixel's chroma and the smoothed chroma.
+    let step = ((w * h) / 20_000).max(1);
+    let (mut dev_b, mut dev_r) = (Vec::with_capacity(20_001), Vec::with_capacity(20_001));
+    for i in (0..w * h).step_by(step) {
+        let (x, y) = (i % w, i / w);
+        let (e, yv) = encode(&img.data[i * 3..i * 3 + 3]);
+        dev_b.push((sample(&cb, x, y) - (e[2] - yv)).abs());
+        dev_r.push((sample(&cr, x, y) - (e[0] - yv)).abs());
+    }
+    let scale = 2.0 + 4.0 * strength;
+    let limit_b = (1.4826 * fast_median(&mut dev_b)).max(1e-5) * scale;
+    let limit_r = (1.4826 * fast_median(&mut dev_r)).max(1e-5) * scale;
+    let mix = strength.sqrt();
+
+    img.data.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let keep = protect[y * w + x] as f32 / 255.0;
+            if keep >= 0.999 {
+                continue;
+            }
+            let px = &mut row[x * 3..x * 3 + 3];
+            let (e, yv) = encode(px);
+            let amount = mix * (1.0 - keep);
+            // Move towards the smoothed chroma, but only by noise-sized steps: a real colour
+            // edge is many noise widths away and stays where it is.
+            let pull = |current: f32, smooth: f32, limit: f32| {
+                let d = smooth - current;
+                current + amount * d / (1.0 + (d / limit).powi(4))
+            };
+            let new_cb = pull(e[2] - yv, sample(&cb, x, y), limit_b);
+            let new_cr = pull(e[0] - yv, sample(&cr, x, y), limit_r);
+            let er = (yv + new_cr).max(0.0);
+            let eb = (yv + new_cb).max(0.0);
+            let eg = ((yv - 0.2126 * er - 0.0722 * eb) / 0.7152).max(0.0);
+            px[0] = float_to_u16(er * er);
+            px[1] = float_to_u16(eg * eg);
+            px[2] = float_to_u16(eb * eb);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Lcg(u32);
+    impl Lcg {
+        fn next(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+            (self.0 >> 8) as f32 / (1u32 << 24) as f32
+        }
+        fn gauss(&mut self) -> f32 {
+            (0..6).map(|_| self.next()).sum::<f32>() - 3.0
+        }
+    }
+
+    /// Flat sky with a grid of Gaussian stars. `scale` multiplies every length.
+    fn star_field(scale: u32, bg: [f32; 3], color: impl Fn(usize) -> [f32; 3], noise: f32) -> LinearImage {
+        star_field_sized(scale, 1.6 * scale as f32, bg, color, noise)
+    }
+
+    fn star_field_sized(
+        scale: u32,
+        sigma: f32,
+        bg: [f32; 3],
+        color: impl Fn(usize) -> [f32; 3],
+        noise: f32,
+    ) -> LinearImage {
+        let (w, h) = (240 * scale, 180 * scale);
+        let mut buf = vec![[0.0f32; 3]; (w * h) as usize];
+        for px in buf.iter_mut() {
+            *px = bg;
+        }
+        let mut idx = 0usize;
+        for gy in 0..5u32 {
+            for gx in 0..7u32 {
+                let cx = (20 + gx * 33) as f32 * scale as f32 + 0.3;
+                let cy = (20 + gy * 33) as f32 * scale as f32 - 0.2;
+                let col = color(idx);
+                let amp = 0.25 + 0.05 * (idx % 5) as f32;
+                let r = (5.0 * sigma).ceil() as i32;
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let (x, y) = (cx.round() as i32 + dx, cy.round() as i32 + dy);
+                        if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+                            continue;
+                        }
+                        let d2 = (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2);
+                        let g = amp * (-d2 / (2.0 * sigma * sigma)).exp();
+                        let p = &mut buf[(y as u32 * w + x as u32) as usize];
+                        for c in 0..3 {
+                            p[c] += g * col[c];
+                        }
+                    }
+                }
+                idx += 1;
+            }
+        }
+        let mut rng = Lcg(77);
+        let mut img = LinearImage::new_zeroed(w, h);
+        for (i, p) in buf.iter().enumerate() {
+            let (x, y) = (i as u32 % w, i as u32 / w);
+            img.set_rgb_f32(
+                x,
+                y,
+                [
+                    p[0] + noise * rng.gauss(),
+                    p[1] + noise * rng.gauss(),
+                    p[2] + noise * rng.gauss(),
+                ],
+            );
+        }
+        img
+    }
+
+    /// Full width at half maximum of the star nearest `(cx, cy)` along the x axis.
+    fn fwhm_x(img: &LinearImage, cx: u32, cy: u32, bg: f32) -> (f32, f32) {
+        let peak = img.get_rgb_f32(cx, cy)[1];
+        let half = bg + 0.5 * (peak - bg);
+        let edge = |dir: i32| -> f32 {
+            let mut x = cx as i32;
+            loop {
+                let next = img.get_rgb_f32((x + dir) as u32, cy)[1];
+                if next < half {
+                    let cur = img.get_rgb_f32(x as u32, cy)[1];
+                    return (x - cx as i32).abs() as f32 + (cur - half) / (cur - next);
+                }
+                x += dir;
+            }
+        };
+        (edge(-1) + edge(1), peak)
+    }
+
+    fn only(f: impl FnOnce(&mut AstroConfig)) -> AstroConfig {
+        let mut cfg = AstroConfig::default();
+        f(&mut cfg);
+        cfg
+    }
+
+    #[test]
+    fn defaults_are_inactive_and_leave_the_image_untouched() {
+        let cfg = AstroConfig::default();
+        assert!(!cfg.is_active());
+        let src = star_field(1, [0.05; 3], |_| [1.0; 3], 0.002);
+        let mut img = src.clone();
+        apply_astro(&mut img, None, &cfg, &mut AstroState::default());
+        assert!(img.data == src.data);
+    }
+
+    #[test]
+    fn star_reduction_narrows_stars_keeps_cores_and_leaves_no_dark_ring() {
+        let bg = 0.05f32;
+        let src = star_field(1, [bg; 3], |_| [1.0; 3], 0.0);
+        let mut img = src.clone();
+        let cfg = only(|c| {
+            c.star_reduction_enabled = true;
+            c.star_reduction_strength = 1.0;
+        });
+        apply_astro(&mut img, None, &cfg, &mut AstroState::default());
+
+        let (cx, cy) = (20 + 3 * 33, 20 + 2 * 33);
+        let (before, peak_before) = fwhm_x(&src, cx, cy, bg);
+        let (after, peak_after) = fwhm_x(&img, cx, cy, bg);
+        assert!(after < before * 0.85, "FWHM {before} -> {after}");
+        assert!(peak_after > peak_before * 0.97, "core {peak_before} -> {peak_after}");
+
+        // No pixel anywhere may fall below the sky background (no undershoot ring).
+        let floor = float_to_u16(bg) - 2;
+        assert!(img.data.iter().all(|&v| v >= floor), "undershoot below the sky level");
+        // And nothing got brighter than it was.
+        assert!(img.data.iter().zip(&src.data).all(|(a, b)| *a <= *b + 2));
+    }
+
+    #[test]
+    fn star_reduction_is_proportional_to_image_size() {
+        let cfg = only(|c| {
+            c.star_reduction_enabled = true;
+            c.star_reduction_strength = 0.8;
+        });
+        // 1200 px wide is searched directly, 2400 px wide through the downsampled copy.
+        let ratio = |scale: u32| {
+            let src = star_field_sized(scale, 0.48 * scale as f32, [0.05; 3], |_| [1.0; 3], 0.0);
+            let mut img = src.clone();
+            apply_astro(&mut img, None, &cfg, &mut AstroState::default());
+            let (cx, cy) = ((20 + 3 * 33) * scale, (20 + 2 * 33) * scale);
+            fwhm_x(&img, cx, cy, 0.05).0 / fwhm_x(&src, cx, cy, 0.05).0
+        };
+        let (small, large) = (ratio(5), ratio(10));
+        assert!(small < 0.9 && (small - large).abs() < 0.06, "1200 px {small} vs 2400 px {large}");
+    }
+
+    #[test]
+    fn star_saturation_boosts_star_colour_without_touching_the_sky() {
+        let bg = [0.06, 0.05, 0.04];
+        let src = star_field(1, bg, |_| [1.0, 0.8, 0.6], 0.0);
+        let mut img = src.clone();
+        let cfg = only(|c| {
+            c.star_saturation_enabled = true;
+            c.star_saturation = 2.0;
+        });
+        apply_astro(&mut img, None, &cfg, &mut AstroState::default());
+
+        let (cx, cy) = (20 + 3 * 33, 20 + 2 * 33);
+        let ratio = |im: &LinearImage| {
+            let p = im.get_rgb_f32(cx + 1, cy);
+            (p[0] - bg[0]) / (p[2] - bg[2])
+        };
+        assert!(ratio(&img) > ratio(&src) * 1.3, "{} -> {}", ratio(&src), ratio(&img));
+        // Star luminance is preserved.
+        let (a, b) = (luma(src.get_rgb_f32(cx + 1, cy)), luma(img.get_rgb_f32(cx + 1, cy)));
+        assert!((a - b).abs() < 0.003, "luma {a} -> {b}");
+        // Sky between stars is bit-identical.
+        for (x, y) in [(36u32, 36u32), (3, 3), (120, 37), (200, 170)] {
+            assert_eq!(img.get_rgb_f32(x, y), src.get_rgb_f32(x, y), "sky pixel ({x},{y}) changed");
+        }
+    }
+
+    #[test]
+    fn colour_calibration_removes_a_cast_and_is_smoothed_over_time() {
+        let cast = [1.35f32, 1.0, 0.7];
+        let tinted = |shift: f32| {
+            star_field(
+                1,
+                [0.05 * cast[0], 0.05, 0.05 * cast[2]],
+                |i| {
+                    // Star colours scattered around white, then tinted by the cast.
+                    let t = (i % 7) as f32 / 6.0 - 0.5;
+                    [(1.0 + 0.3 * t) * (cast[0] + shift), 1.0, (1.0 - 0.3 * t) * cast[2]]
+                },
+                0.001,
+            )
+        };
+        let cfg = only(|c| c.color_calibration_enabled = true);
+        let mut state = AstroState::default();
+        let mut img = tinted(0.0);
+        apply_astro(&mut img, None, &cfg, &mut state);
+        let gain = state.color_gain().expect("enough stars for an estimate");
+        let neutral = [gain[0] * cast[0], gain[1], gain[2] * cast[2]];
+        assert!((neutral[0] / neutral[1] - 1.0).abs() < 0.05, "R/G {neutral:?}");
+        assert!((neutral[2] / neutral[1] - 1.0).abs() < 0.05, "B/G {neutral:?}");
+        assert!((luma(gain) - 1.0).abs() < 1e-3, "luminance-neutral gains");
+
+        // A different estimate on the next frame only moves the gains part of the way.
+        let mut next = tinted(0.4);
+        apply_astro(&mut next, None, &cfg, &mut state);
+        let moved = state.color_gain().unwrap();
+        let step = (moved[0] - gain[0]).abs();
+        assert!(step > 1e-3 && step < 0.08, "smoothed step {step}");
+
+        // Too few stars: gains drift back towards neutral instead of jumping.
+        let mut empty = LinearImage::new_zeroed(240, 180);
+        apply_astro(&mut empty, None, &cfg, &mut state);
+        let relaxed = state.color_gain().unwrap();
+        assert!((relaxed[0] - 1.0).abs() < (moved[0] - 1.0).abs());
+    }
+
+    #[test]
+    fn chroma_denoise_cuts_colour_noise_keeps_luma_and_star_colour() {
+        // Grey sky with strong chroma noise, plus coloured stars.
+        let mut src = star_field(1, [0.10; 3], |_| [1.0, 0.7, 0.4], 0.0);
+        let mut rng = Lcg(5);
+        for px in src.data.chunks_mut(3) {
+            let n = 0.012 * rng.gauss();
+            let m = 0.012 * rng.gauss();
+            // Opposite-signed R/B offsets: colour noise with little luminance noise.
+            px[0] = float_to_u16(px[0] as f32 / 65535.0 + n);
+            px[2] = float_to_u16(px[2] as f32 / 65535.0 + m);
+        }
+        let mut img = src.clone();
+        let cfg = only(|c| {
+            c.chroma_denoise_enabled = true;
+            c.chroma_denoise_strength = 1.0;
+        });
+        apply_astro(&mut img, None, &cfg, &mut AstroState::default());
+
+        // Statistics over a starless patch between stars.
+        let stats = |im: &LinearImage| {
+            let (mut chroma, mut lum) = (Vec::new(), Vec::new());
+            for y in 28..44u32 {
+                for x in 28..44u32 {
+                    let p = im.get_rgb_f32(x, y);
+                    let e = [p[0].sqrt(), p[1].sqrt(), p[2].sqrt()];
+                    chroma.push((e[0] - luma(e)) as f64);
+                    lum.push(luma(e) as f64);
+                }
+            }
+            let sd = |v: &[f64]| {
+                let m = v.iter().sum::<f64>() / v.len() as f64;
+                (v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / v.len() as f64).sqrt()
+            };
+            (sd(&chroma), lum.iter().sum::<f64>() / lum.len() as f64)
+        };
+        let (c0, l0) = stats(&src);
+        let (c1, l1) = stats(&img);
+        assert!(c1 < c0 * 0.5, "chroma noise {c0} -> {c1}");
+        assert!((l1 - l0).abs() < 0.002, "mean luma {l0} -> {l1}");
+
+        // Star colour survives.
+        let (cx, cy) = (20 + 3 * 33, 20 + 2 * 33);
+        let ratio = |im: &LinearImage| {
+            let p = im.get_rgb_f32(cx, cy);
+            (p[0] - 0.10) / (p[2] - 0.10)
+        };
+        assert!(ratio(&img) > ratio(&src) * 0.9, "star colour {} -> {}", ratio(&src), ratio(&img));
+    }
+
+    #[test]
+    fn sky_mask_keeps_star_tools_off_the_ground() {
+        let src = star_field(1, [0.05; 3], |_| [1.0, 0.8, 0.6], 0.0);
+        let mut mask = SkyMask::full_sky(240, 180);
+        for y in 90..180 {
+            for x in 0..240 {
+                mask.alpha[y * 240 + x] = 0.0;
+            }
+        }
+        let cfg = only(|c| {
+            c.star_reduction_enabled = true;
+            c.star_reduction_strength = 1.0;
+            c.star_saturation_enabled = true;
+            c.star_saturation = 2.0;
+        });
+        let mut img = src.clone();
+        apply_astro(&mut img, Some(&mask), &cfg, &mut AstroState::default());
+        let row = |im: &LinearImage, y: usize| im.data[y * 240 * 3..(y + 1) * 240 * 3].to_vec();
+        assert!(row(&img, 20) != row(&src, 20), "sky stars are processed");
+        for y in 110..180 {
+            assert!(row(&img, y) == row(&src, y), "ground row {y} changed");
+        }
+    }
+
+    #[test]
+    fn cache_key_tracks_every_setting() {
+        let base = AstroConfig::default();
+        let keys = [
+            only(|c| c.star_saturation_enabled = true),
+            only(|c| c.star_saturation = 2.0),
+            only(|c| c.star_mask_feather = 5.0),
+            only(|c| c.star_reduction_enabled = true),
+            only(|c| c.star_reduction_strength = 0.9),
+            only(|c| c.color_calibration_enabled = true),
+            only(|c| c.chroma_denoise_enabled = true),
+            only(|c| c.chroma_denoise_strength = 0.9),
+        ]
+        .map(|c| c.cache_key());
+        for k in keys {
+            assert_ne!(k, base.cache_key());
+        }
+    }
+}

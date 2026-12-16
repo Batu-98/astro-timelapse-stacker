@@ -1284,6 +1284,7 @@ mod tests {
                 avg_rms_px: 0.0,
                 alignment_failures: 0,
                 elapsed_secs: 0.0,
+                passthrough: false,
             }),
         };
         app.tx.send(preview(10)).unwrap();
@@ -1426,6 +1427,7 @@ mod tests {
                     avg_rms_px: 0.5,
                     alignment_failures: 3,
                     elapsed_secs: 1.0,
+                    passthrough: false,
                 }),
             })
             .unwrap();
