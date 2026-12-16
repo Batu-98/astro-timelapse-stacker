@@ -428,8 +428,18 @@ impl TlStackApp {
                 }
             }
 
+            self.show_mask_toolbar(ui, rect);
+
             // Floating async status pill (loading frame / stacking preview)
             if self.is_loading_frame || self.is_previewing {
+                // Sit below the mask toolbar when it is showing.
+                let pill_y = if self.open_section == Some(crate::panels::sidebar::Section::Mask)
+                    && self.cfg.stack.ground_mode != GroundMode::AllSky
+                {
+                    62.0
+                } else {
+                    14.0
+                };
                 let msg = if self.is_previewing {
                     format!("Stacking preview (N={})...", self.cfg.window_size)
                 } else {
@@ -437,7 +447,7 @@ impl TlStackApp {
                 };
                 egui::Area::new(egui::Id::new("viewport_busy_pill"))
                     .interactable(false)
-                    .fixed_pos(egui::pos2(rect.center().x - 95.0, rect.top() + 14.0))
+                    .fixed_pos(egui::pos2(rect.center().x - 95.0, rect.top() + pill_y))
                     .show(ctx, |ui| {
                         egui::Frame::NONE
                             .fill(egui::Color32::from_rgba_unmultiplied(15, 20, 32, 225))
