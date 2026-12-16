@@ -21,6 +21,7 @@ pub struct LoadedPresetFile {
     pub preset: StackPreset,
     pub has_orientation: bool,
     pub has_watermark: bool,
+    pub has_develop: bool,
 }
 
 /// Flat representation of `StackMode` for safe TOML serialization without sub-tables.
@@ -328,11 +329,13 @@ impl StackPreset {
             .map_err(|e| TlError::InvalidConfig(format!("Failed to parse preset TOML: {e}")))?;
         let has_orientation = raw.get("orientation").is_some();
         let has_watermark = raw.get("watermark").is_some();
+        let has_develop = raw.get("develop").is_some() || raw.get("exif_compensation").is_some();
         let preset = Self::from_toml_str(&body)?;
         Ok(LoadedPresetFile {
             preset,
             has_orientation,
             has_watermark,
+            has_develop,
         })
     }
 
@@ -346,6 +349,11 @@ impl StackPreset {
         b.orientation = Orientation::IDENTITY;
         a.watermark = WatermarkConfig::default();
         b.watermark = WatermarkConfig::default();
+        // The develop look belongs to a sequence (it lives in the sidecar), like orientation.
+        a.develop = DevelopConfig::default();
+        b.develop = DevelopConfig::default();
+        a.exif_compensation = false;
+        b.exif_compensation = false;
         a == b
     }
 

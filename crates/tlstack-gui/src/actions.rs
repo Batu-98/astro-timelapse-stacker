@@ -24,6 +24,8 @@ impl TlStackApp {
     pub(crate) fn build_effective_config_for_output(&self, out_dir: Option<&std::path::Path>) -> StackConfig {
         let mut cfg = self.to_stack_preset().to_stack_config(out_dir);
         cfg.compute = self.compute;
+        // Keyframes are per sequence and not part of a preset: hand them to the run directly.
+        cfg.keyframes = self.cfg.keyframes.clone();
         if self.meteor_align_to_ref && self.meteor_use_current_ref {
             if let Some(ref mut mcfg) = cfg.meteor_export {
                 let active_ref = if self
@@ -76,6 +78,9 @@ impl TlStackApp {
     pub(crate) fn apply_stack_preset(&mut self, p: &StackPreset) {
         let keep_orientation = self.cfg.orientation;
         let keep_watermark = self.cfg.watermark.clone();
+        // The develop look and its keyframes belong to the sequence, not to a stacking preset.
+        let keep_develop = self.cfg.develop.clone();
+        let keep_keyframes = self.cfg.keyframes.clone();
         self.selected_preset_name = if p.name.trim().is_empty() {
             "Custom".to_string()
         } else {
@@ -85,6 +90,8 @@ impl TlStackApp {
         // Built-in presets and Reset preserve session-local orientation and watermark.
         self.cfg.orientation = keep_orientation;
         self.cfg.watermark = keep_watermark;
+        self.cfg.develop = keep_develop;
+        self.cfg.keyframes = keep_keyframes;
         self.mode_choice = match p.stack_mode {
             PresetStackMode::KappaSigma => StackModeChoice::KappaSigma,
             PresetStackMode::Mean => StackModeChoice::Mean,
@@ -118,6 +125,11 @@ impl TlStackApp {
         if loaded.has_watermark {
             self.cfg.watermark = loaded.preset.watermark.clone();
             self.watermark_cache_path = None;
+            self.textures_dirty = true;
+        }
+        if loaded.has_develop {
+            self.cfg.develop = loaded.preset.develop.clone();
+            self.cfg.keyframes.exif_compensation = loaded.preset.exif_compensation;
             self.textures_dirty = true;
         }
         self.baseline_preset = self.to_stack_preset();
@@ -520,6 +532,8 @@ impl TlStackApp {
                 self.frame_filter.clear();
                 // Header-only read of one file: cheap enough for the UI thread.
                 self.sequence_meta = frames.first().and_then(|p| read_frame_meta(p).ok());
+                let new_folder = self.input_dir.as_ref() != Some(&dir);
+                self.load_sidecar_for(&dir, new_folder);
                 self.input_dir = Some(dir.clone());
                 self.last_input_dir = Some(dir);
                 self.input_frames = frames;
@@ -554,6 +568,7 @@ impl TlStackApp {
             return;
         }
         self.current_frame_idx = idx;
+        self.sync_develop_to_frame();
         self.is_loading_frame = true;
         let session_id = self.session_id;
         let path = self.input_frames[idx].clone();
@@ -846,6 +861,19 @@ impl TlStackApp {
                     let output_dir = dir.join("stacked_out");
                     let mut cfg = preset.to_stack_config(Some(&output_dir));
                     cfg.compute = self.compute;
+                    // A folder with its own sidecar is developed with it; any other folder
+                    // gets the adjustments shown now, without this sequence's keyframes.
+                    match Sidecar::load_for_dir(&dir) {
+                        Ok(Some(side)) => {
+                            cfg.develop = side.develop;
+                            cfg.keyframes = side.keyframes;
+                        }
+                        Ok(None) => {}
+                        Err(e) => self.notify(
+                            ToastKind::Warning,
+                            format!("Ignoring {SIDECAR_FILE_NAME} in {}: {e}", dir.display()),
+                        ),
+                    }
                     if !cfg.write_sequence
                         && cfg.video_export.is_none()
                         && cfg.meteor_export.is_none()
@@ -1218,8 +1246,180 @@ impl TlStackApp {
         )
     }
 
+    /// `img` with the develop stage applied, or `None` when the stage is off or neutral.
+    ///
+    /// `base_slot` names a cache slot and a key identifying `img`: the blurred planes the
+    /// local tools need are built once per image and reused while sliders are dragged. The
+    /// develop stage commutes with rotation and mirroring, so it can run on the oriented
+    /// proxy and still match the export (which develops before orienting).
+    fn developed(&mut self, img: &LinearImage, base_slot: Option<(usize, u64)>) -> Option<LinearImage> {
+        if !self.cfg.develop.is_active() {
+            return None;
+        }
+        let develop = self.cfg.develop.clone();
+        let base = match base_slot {
+            Some((slot, key)) if develop.needs_detail() => {
+                let hit = self.develop_bases[slot]
+                    .as_ref()
+                    .filter(|(k, b)| *k == key && b.matches(img))
+                    .map(|(_, b)| Arc::clone(b));
+                Some(hit.unwrap_or_else(|| {
+                    let built = Arc::new(self.compute.run_in_pool(|| DetailBase::build(img, DetailNeeds::ALL)));
+                    self.develop_bases[slot] = Some((key, Arc::clone(&built)));
+                    built
+                }))
+            }
+            _ => None,
+        };
+        let mut out = img.clone();
+        self.compute
+            .run_in_pool(|| apply_develop(&mut out, &develop, base.as_deref()));
+        Some(out)
+    }
+
+    /// File name of the frame under the scrubber, as keyframes address it.
+    pub(crate) fn current_frame_key(&self) -> Option<String> {
+        self.input_frames.get(self.current_frame_idx).map(|p| frame_key(p))
+    }
+
+    /// With keyframes present, load the values interpolated for the current frame into the
+    /// sliders, so what is shown is what that frame gets on export.
+    pub(crate) fn sync_develop_to_frame(&mut self) {
+        if self.cfg.keyframes.keyframes.is_empty() {
+            return;
+        }
+        let resolved = self.cfg.keyframes.resolve(&self.input_frames);
+        if resolved.is_empty() {
+            return;
+        }
+        let next = resolved.develop_for(&self.cfg.develop, self.current_frame_idx);
+        if next != self.cfg.develop {
+            self.cfg.develop = next;
+            self.textures_dirty = true;
+        }
+    }
+
+    /// Pin the keyframed values of the current settings on the current frame.
+    pub(crate) fn set_keyframe_here(&mut self) {
+        if let Some(name) = self.current_frame_key() {
+            let key = Keyframe::capture(&name, &self.cfg.develop);
+            self.cfg.keyframes.set(key);
+        }
+    }
+
+    /// Called after the card changed `cfg.develop` (`before` is the previous value).
+    pub(crate) fn on_develop_edited(&mut self, before: &DevelopConfig) {
+        // Cheap enough to redraw at once instead of waiting for the debounce.
+        self.preview_full_res = false;
+        self.textures_dirty = true;
+        let d = &self.cfg.develop;
+        let keyed_changed = d.exposure != before.exposure
+            || d.temperature != before.temperature
+            || d.tint != before.tint
+            || d.curves.rgb != before.curves.rgb;
+        if keyed_changed && !self.cfg.keyframes.keyframes.is_empty() {
+            self.set_keyframe_here();
+        }
+    }
+
+    fn current_sidecar(&self) -> Sidecar {
+        Sidecar {
+            develop: self.cfg.develop.clone(),
+            keyframes: self.cfg.keyframes.clone(),
+        }
+    }
+
+    /// True when adjustments or keyframes differ from what the sidecar holds. Values that
+    /// only follow the scrubber between keyframes do not count as a change.
+    pub(crate) fn sidecar_is_unsaved(&self) -> bool {
+        let mut now = self.current_sidecar();
+        let mut saved = self.sidecar_baseline.clone();
+        if !now.keyframes.keyframes.is_empty() {
+            for d in [&mut now.develop, &mut saved.develop] {
+                d.exposure = 0.0;
+                d.temperature = 0.0;
+                d.tint = 0.0;
+                d.curves.rgb = CurvePoints::default();
+            }
+        }
+        now != saved
+    }
+
+    /// Load `sequence.tlstack.xml` from `dir` if it exists. A sidecar wins over whatever is
+    /// set at the moment; without one, a newly opened folder starts with no keyframes.
+    pub(crate) fn load_sidecar_for(&mut self, dir: &Path, new_folder: bool) {
+        match Sidecar::load_for_dir(dir) {
+            Ok(Some(side)) => {
+                if new_folder || side != self.sidecar_baseline {
+                    self.cfg.develop = side.develop.clone();
+                    self.cfg.keyframes = side.keyframes.clone();
+                    self.notify(
+                        ToastKind::Info,
+                        format!(
+                            "Loaded adjustments from {SIDECAR_FILE_NAME} ({} keyframes)",
+                            side.keyframes.keyframes.len()
+                        ),
+                    );
+                }
+                self.sidecar_baseline = side;
+            }
+            Ok(None) => {
+                if new_folder {
+                    self.cfg.keyframes.keyframes.clear();
+                    self.sidecar_baseline = self.current_sidecar();
+                }
+            }
+            Err(e) => self.notify(ToastKind::Warning, format!("Could not read {SIDECAR_FILE_NAME}: {e}")),
+        }
+        self.develop_bases = [None, None];
+        self.textures_dirty = true;
+    }
+
+    /// Write the adjustments and keyframes next to the photos (never into them).
+    pub(crate) fn save_sidecar(&mut self) {
+        let Some(dir) = self.input_dir.clone() else {
+            return;
+        };
+        let side = self.current_sidecar();
+        match side.save_for_dir(&dir) {
+            Ok(path) => {
+                self.sidecar_baseline = side;
+                self.notify(ToastKind::Success, format!("Saved {}", path.display()));
+            }
+            Err(e) => self.notify(ToastKind::Error, format!("Could not save the sidecar: {e}")),
+        }
+    }
+
+    /// Import Lightroom / Camera Raw `.xmp` sidecars found next to the frames (read only).
+    pub(crate) fn import_xmp(&mut self) {
+        match import_xmp_sequence(&self.input_frames, &self.cfg.develop) {
+            Ok(Some(import)) => {
+                self.cfg.develop = import.develop;
+                let keys = import.keyframes.len();
+                if keys > 0 {
+                    self.cfg.keyframes.keyframes = import.keyframes;
+                }
+                self.sync_develop_to_frame();
+                self.textures_dirty = true;
+                self.notify(
+                    ToastKind::Success,
+                    format!(
+                        "Imported {} .xmp file(s), {keys} keyframe(s). White balance is an approximation: check it by eye.",
+                        import.files_read
+                    ),
+                );
+            }
+            Ok(None) => self.notify(
+                ToastKind::Info,
+                "No .xmp files with white balance, exposure or tone curve next to these photos",
+            ),
+            Err(e) => self.notify(ToastKind::Error, format!("XMP import failed: {e}")),
+        }
+    }
+
     /// RGB8 preview of the stacked frame. Stage order matches the export:
-    /// stack -> astro -> orientation -> watermark, on the Proxy or (Refresh) at full resolution.
+    /// stack -> astro -> develop -> orientation -> watermark, on the Proxy or (Refresh) at
+    /// full resolution.
     pub(crate) fn build_stacked_preview_rgb(
         &mut self,
         source: &LinearImage,
@@ -1243,6 +1443,9 @@ impl TlStackApp {
             let mask = self.astro_mask();
             self.compute
                 .run_in_pool(|| apply_astro(&mut img, mask, &astro, &mut AstroState::default()));
+            if let Some(dev) = self.developed(&img, None) {
+                img = dev;
+            }
             if !self.cfg.orientation.is_identity() {
                 img = self.cfg.orientation.apply_to_image(&img);
             }
@@ -1250,7 +1453,18 @@ impl TlStackApp {
         } else {
             let max_dim = self.compute.effective_proxy_max_dim().min(max_tex_side.max(64));
             let proxy = self.stacked_proxy_with_astro(source, max_dim);
-            proxy.to_srgb_u8_preview(max_dim, self.preview_exposure)
+            let key = hash_stage_key(&(
+                StageId::AstroProxy,
+                self.stacked_preview_gen,
+                max_dim,
+                self.cfg.orientation,
+                self.cfg.astro.cache_key(),
+                self.astro_mask_key,
+            ));
+            match self.developed(&proxy, Some((1, key))) {
+                Some(img) => img.to_srgb_u8_preview(max_dim, self.preview_exposure),
+                None => proxy.to_srgb_u8_preview(max_dim, self.preview_exposure),
+            }
         };
         if let Some(wm) = wm_loaded {
             composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg, OutputGamma::Srgb);
@@ -1278,7 +1492,10 @@ impl TlStackApp {
             };
             let target = oriented_owned.as_ref().unwrap_or(source);
             let cap = max_tex_side.max(64);
-            target.to_srgb_u8_preview(cap, self.preview_exposure)
+            match self.developed(target, None) {
+                Some(img) => img.to_srgb_u8_preview(cap, self.preview_exposure),
+                None => target.to_srgb_u8_preview(cap, self.preview_exposure),
+            }
         } else {
             let max_dim = self.compute.effective_proxy_max_dim().min(max_tex_side.max(64));
             let proxy = oriented_proxy(
@@ -1289,7 +1506,13 @@ impl TlStackApp {
                 self.cfg.orientation,
                 source,
             );
-            proxy.to_srgb_u8_preview(max_dim, self.preview_exposure)
+            let key = hash_stage_key(&(stage, image_gen, max_dim, self.cfg.orientation));
+            // One slot per pane, so the two previews do not evict each other's planes.
+            let slot = usize::from(stage == StageId::StackedProxy);
+            match self.developed(&proxy, Some((slot, key))) {
+                Some(img) => img.to_srgb_u8_preview(max_dim, self.preview_exposure),
+                None => proxy.to_srgb_u8_preview(max_dim, self.preview_exposure),
+            }
         };
         if let Some(wm) = wm_loaded {
             composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg, OutputGamma::Srgb);
@@ -1586,6 +1809,194 @@ mod tests {
         app.sky_mask = Some(SkyMask::empty(320, 240));
         app.mask_tex_dirty = true;
         assert!(app.stacked_oriented_proxy().unwrap().data == plain.data);
+    }
+
+    /// 1600 px proxy with a gradient and some structure, like a real preview frame.
+    fn proxy_sized_image() -> LinearImage {
+        let (w, h) = (1600u32, 1067u32);
+        let mut img = LinearImage::new_zeroed(w, h);
+        for (i, px) in img.data.chunks_mut(3).enumerate() {
+            let (x, y) = ((i as u32 % w) as f32, (i as u32 / w) as f32);
+            let v = 0.02 + 0.6 * (x / w as f32) * (y / h as f32) + 0.02 * ((x * 0.37).sin() * (y * 0.29).cos());
+            let v = (v.clamp(0.0, 1.0) * 65535.0) as u16;
+            px[0] = v;
+            px[1] = (v as f32 * 0.9) as u16;
+            px[2] = (v as f32 * 0.8) as u16;
+        }
+        img
+    }
+
+    #[test]
+    fn develop_shows_in_both_previews_and_follows_the_master_switch() {
+        let mut app = TlStackApp::new_for_test();
+        app.preview_exposure = 0.0;
+        let img = starry_image();
+        app.stacked_preview_gen = 1;
+        let plain_cur = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+        let plain_stk = app.build_stacked_preview_rgb(&img, 4096, None);
+
+        app.cfg.develop.enabled = true;
+        app.cfg.develop.exposure = 1.0;
+        app.cfg.develop.clarity = 40.0;
+        app.cfg.develop.curves.rgb = CurvePoints(vec![[0.0, 0.0], [0.4, 0.55], [1.0, 1.0]]);
+        let dev_cur = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+        let dev_stk = app.build_stacked_preview_rgb(&img, 4096, None);
+        let mean = |v: &[u8]| v.iter().map(|b| *b as f64).sum::<f64>() / v.len() as f64;
+        assert!(mean(&dev_cur.2) > mean(&plain_cur.2) * 1.2, "current frame must be developed");
+        assert!(mean(&dev_stk.2) > mean(&plain_stk.2) * 1.2, "stacked frame must be developed");
+        assert!(app.develop_bases[0].is_some() && app.develop_bases[1].is_some());
+
+        // What the preview shows is what the export stage produces.
+        let mut expected = img.clone();
+        apply_develop(&mut expected, &app.cfg.develop, None);
+        assert!(dev_stk.2 == expected.to_srgb_u8_preview(4096, 0.0).2);
+
+        // Develop runs before orientation in the export; the preview may run it after.
+        app.cfg.orientation.rotate_cw();
+        let turned = app.build_stacked_preview_rgb(&img, 4096, None);
+        let want = app.cfg.orientation.apply_to_image(&expected).to_srgb_u8_preview(4096, 0.0);
+        assert_eq!((turned.0, turned.1), (want.0, want.1));
+        assert!(turned.2 == want.2, "develop must commute with orientation");
+        app.cfg.orientation = Orientation::IDENTITY;
+
+        // Full-resolution Refresh shows the same stage.
+        app.preview_full_res = true;
+        assert!(app.build_stacked_preview_rgb(&img, 4096, None).2 == dev_stk.2);
+        assert!(app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None).2 == dev_cur.2);
+        app.preview_full_res = false;
+
+        // Master switch off: exactly the undeveloped preview, values kept.
+        app.cfg.develop.enabled = false;
+        assert!(app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None).2 == plain_cur.2);
+        assert!(app.build_stacked_preview_rgb(&img, 4096, None).2 == plain_stk.2);
+        assert_eq!(app.cfg.develop.exposure, 1.0);
+    }
+
+    /// Roadmap criterion: dragging a slider or a curve point redraws a 1600 px proxy in < 40 ms.
+    #[test]
+    fn slider_and_curve_drag_on_the_proxy_stays_under_40_ms() {
+        let mut app = TlStackApp::new_for_test();
+        app.compute.proxy_max_dim = 1600;
+        let img = proxy_sized_image();
+        app.cfg.develop.enabled = true;
+        app.cfg.develop.contrast = 25.0;
+        app.cfg.develop.shadows = 30.0;
+        app.cfg.develop.clarity = 30.0;
+        app.cfg.develop.texture = 20.0;
+        app.cfg.develop.vibrance = 20.0;
+        // First draw builds the proxy and the blurred planes; a drag only repeats what follows.
+        let _ = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+        let mut best = f64::MAX;
+        for step in 0..12 {
+            app.cfg.develop.exposure = 0.1 * step as f32;
+            app.cfg.develop.curves.rgb = CurvePoints(vec![[0.0, 0.0], [0.4, 0.45 + 0.01 * step as f32], [1.0, 1.0]]);
+            let t = std::time::Instant::now();
+            let out = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(out.0, 1600);
+        }
+        eprintln!("develop proxy redraw (1600 px, curve + sliders + local tools): best {best:.1} ms");
+        // Unoptimised builds are several times slower; the budget is a release-build figure.
+        if !cfg!(debug_assertions) {
+            assert!(best < 40.0, "proxy redraw took {best:.1} ms");
+        }
+    }
+
+    #[test]
+    fn sidecar_is_loaded_with_the_folder_and_saved_only_on_request() {
+        let dir = temp_frames_dir("sidecar", &["a1.png", "a2.png", "a3.png"]);
+        let mut develop = DevelopConfig { enabled: true, contrast: 30.0, ..Default::default() };
+        develop.curves.blue = CurvePoints(vec![[0.0, 0.0], [0.5, 0.4], [1.0, 1.0]]);
+        let mut side = Sidecar { develop, ..Default::default() };
+        side.keyframes.exif_compensation = true;
+        side.keyframes.set(Keyframe { frame: "a1.png".into(), exposure: 0.0, ..Default::default() });
+        side.keyframes.set(Keyframe { frame: "a3.png".into(), exposure: 2.0, ..Default::default() });
+        side.save_for_dir(&dir).unwrap();
+        let source_before = std::fs::read(dir.join("a2.png")).unwrap();
+
+        // Opening the folder applies the sidecar, whatever was set before.
+        let mut app = TlStackApp::new_for_test();
+        app.cfg.develop.saturation = 50.0;
+        app.load_input_dir(dir.clone());
+        assert_eq!(app.input_frames.len(), 3, "the sidecar is not mistaken for a frame");
+        assert!(app.cfg.develop.enabled && app.cfg.develop.contrast == 30.0);
+        assert_eq!(app.cfg.develop.saturation, 0.0);
+        assert_eq!(app.cfg.develop.curves.blue, side.develop.curves.blue);
+        assert!(app.cfg.keyframes.exif_compensation);
+        assert_eq!(app.cfg.keyframes.keyframes.len(), 2);
+        // The middle frame is selected: its sliders show the interpolated value.
+        assert_eq!(app.current_frame_idx, 1);
+        assert!((app.cfg.develop.exposure - 1.0).abs() < 1e-3, "{}", app.cfg.develop.exposure);
+        assert!(!app.sidecar_is_unsaved(), "scrubbing between keyframes is not an edit");
+        // The run gets the keyframes although presets do not carry them.
+        assert_eq!(app.build_effective_config().keyframes, app.cfg.keyframes);
+        assert_eq!(app.build_effective_config().develop, app.cfg.develop);
+
+        // Scrubbing follows the ramp; editing a keyed value pins a keyframe on this frame.
+        app.select_frame(2);
+        assert!((app.cfg.develop.exposure - 2.0).abs() < 1e-3);
+        app.select_frame(1);
+        let before = app.cfg.develop.clone();
+        app.cfg.develop.exposure = 0.25;
+        app.on_develop_edited(&before);
+        assert!(app.cfg.keyframes.has("a2.png"));
+        assert!(app.sidecar_is_unsaved());
+        // A non-keyed slider does not create keyframes.
+        app.select_frame(0);
+        let before = app.cfg.develop.clone();
+        app.cfg.develop.contrast = 10.0;
+        app.on_develop_edited(&before);
+        assert_eq!(app.cfg.keyframes.keyframes.len(), 3);
+
+        // Rescanning the folder keeps unsaved edits; nothing is written until Save.
+        app.load_input_dir(dir.clone());
+        assert_eq!(app.cfg.develop.contrast, 10.0);
+        assert_eq!(app.cfg.keyframes.keyframes.len(), 3);
+        assert_eq!(Sidecar::load_for_dir(&dir).unwrap().unwrap(), side);
+        app.save_sidecar();
+        let stored = Sidecar::load_for_dir(&dir).unwrap().unwrap();
+        assert_eq!(stored.keyframes.keyframes.len(), 3);
+        assert_eq!(stored.develop.contrast, 10.0);
+        assert!(!app.sidecar_is_unsaved());
+        assert_eq!(std::fs::read(dir.join("a2.png")).unwrap(), source_before, "frames are never written");
+
+        // A stacking preset changes neither the look nor the keyframes.
+        app.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+        assert_eq!(app.cfg.develop.contrast, 10.0);
+        assert_eq!(app.cfg.keyframes.keyframes.len(), 3);
+        assert!(!app.preset_is_modified());
+
+        // Another folder without a sidecar keeps the look but not this sequence's keyframes.
+        let other = temp_frames_dir("sidecar_other", &["b1.png", "b2.png"]);
+        app.load_input_dir(other.clone());
+        assert!(app.cfg.keyframes.keyframes.is_empty());
+        assert_eq!(app.cfg.develop.contrast, 10.0);
+        assert!(!crate::prelude::sidecar_path_for_dir(&other).exists());
+
+        // Queueing the first folder picks up its own sidecar.
+        app.add_folders_to_queue(vec![dir.clone()]);
+        assert_eq!(app.batch_queue.last().unwrap().cfg.keyframes.keyframes.len(), 3);
+
+        // The look survives a restart through the persisted state.
+        let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+        let saved: PersistedGuiState = serde_json::from_str(&json).unwrap();
+        let mut restored = TlStackApp::new_for_test();
+        restored.restore_persisted(saved);
+        assert_eq!(restored.cfg.develop, app.cfg.develop);
+        assert!(restored.cfg.keyframes.exif_compensation);
+    }
+
+    #[test]
+    fn state_saved_before_the_develop_stage_still_loads() {
+        let mut json: serde_json::Value = serde_json::to_value(TlStackApp::new_for_test().to_persisted_state()).unwrap();
+        let preset = json.get_mut("preset").unwrap().as_object_mut().unwrap();
+        assert!(preset.remove("develop").is_some());
+        assert!(preset.remove("exif_compensation").is_some());
+        let saved: PersistedGuiState = serde_json::from_value(json).unwrap();
+        let mut app = TlStackApp::new_for_test();
+        app.restore_persisted(saved);
+        assert_eq!(app.cfg.develop, DevelopConfig::default());
+        assert!(!app.cfg.keyframes.exif_compensation);
     }
 
     #[test]

@@ -85,17 +85,21 @@ impl LinearImage {
         let gain = 2.0f32.powf(exposure_stops);
         let mut out = vec![0u8; (pw as usize) * (ph as usize) * 3];
 
-        for py in 0..ph {
-            let sy = (((py as f32 + 0.5) * scale) as u32).min(self.height - 1);
-            for px in 0..pw {
-                let sx = (((px as f32 + 0.5) * scale) as u32).min(self.width - 1);
-                let rgb = self.get_rgb_f32(sx, sy);
-                let dst = ((py as usize) * (pw as usize) + (px as usize)) * 3;
-                out[dst] = (linear_to_srgb((rgb[0] * gain).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-                out[dst + 1] =
-                    (linear_to_srgb((rgb[1] * gain).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-                out[dst + 2] =
-                    (linear_to_srgb((rgb[2] * gain).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+        // One table lookup per sample instead of a `powf`: this runs on every preview redraw.
+        let lut: Vec<u8> = (0..=u16::MAX)
+            .map(|v| (linear_to_srgb((v as f32 * (1.0 / 65535.0) * gain).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8)
+            .collect();
+        let sw = self.width as usize;
+        let cols: Vec<usize> = (0..pw)
+            .map(|px| (((px as f32 + 0.5) * scale) as u32).min(self.width - 1) as usize * 3)
+            .collect();
+        for (py, dst_row) in out.chunks_mut(pw as usize * 3).enumerate() {
+            let sy = (((py as f32 + 0.5) * scale) as u32).min(self.height - 1) as usize;
+            let src_row = &self.data[sy * sw * 3..(sy + 1) * sw * 3];
+            for (dst, &sx) in dst_row.chunks_mut(3).zip(&cols) {
+                dst[0] = lut[src_row[sx] as usize];
+                dst[1] = lut[src_row[sx + 1] as usize];
+                dst[2] = lut[src_row[sx + 2] as usize];
             }
         }
         (pw, ph, out)

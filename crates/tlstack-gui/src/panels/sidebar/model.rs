@@ -11,17 +11,19 @@ pub(crate) enum Section {
     Align,
     Astro,
     Mask,
+    Develop,
     Output,
     Queue,
 }
 
 impl Section {
-    pub(crate) const ALL: [Section; 7] = [
+    pub(crate) const ALL: [Section; 8] = [
         Section::Sequence,
         Section::Window,
         Section::Align,
         Section::Astro,
         Section::Mask,
+        Section::Develop,
         Section::Output,
         Section::Queue,
     ];
@@ -33,6 +35,7 @@ impl Section {
             Section::Align => "Star Alignment & Stacking",
             Section::Astro => "Astro Settings",
             Section::Mask => "Freeze Ground & Sky Mask",
+            Section::Develop => "Photo Adjustments",
             Section::Output => "Output & Video",
             Section::Queue => "Batch Queue",
         }
@@ -45,6 +48,7 @@ impl Section {
             Section::Align => ph::STAR,
             Section::Astro => ph::SPARKLE,
             Section::Mask => ph::MOUNTAINS,
+            Section::Develop => ph::SLIDERS_HORIZONTAL,
             Section::Output => ph::EXPORT,
             Section::Queue => ph::QUEUE,
         }
@@ -101,6 +105,24 @@ impl TlStackApp {
                 .into_iter()
                 .filter_map(|(on, name)| on.then_some(name))
                 .collect();
+                if parts.is_empty() {
+                    "Off".into()
+                } else {
+                    parts.join(" · ")
+                }
+            }
+            Section::Develop => {
+                let keys = self.cfg.keyframes.keyframes.len();
+                let mut parts: Vec<String> = Vec::new();
+                if self.cfg.develop.is_active() {
+                    parts.push("On".into());
+                }
+                if keys > 0 {
+                    parts.push(format!("{keys} keyframes"));
+                }
+                if self.cfg.keyframes.exif_compensation {
+                    parts.push("Holy Grail".into());
+                }
                 if parts.is_empty() {
                     "Off".into()
                 } else {
@@ -172,7 +194,7 @@ impl TlStackApp {
                 }
             }
             Section::Queue => Status::Neutral,
-            Section::Astro => Status::Neutral,
+            Section::Astro | Section::Develop => Status::Neutral,
             Section::Window | Section::Align => Status::Ok,
         }
     }
@@ -255,6 +277,20 @@ mod tests {
     }
 
     #[test]
+    fn develop_card_sits_sixth_and_summarises_its_state() {
+        assert_eq!(Section::ALL[5], Section::Develop);
+        assert_eq!(Section::Develop.title(), "Photo Adjustments");
+        let mut a = TlStackApp::new_for_test();
+        assert_eq!(a.section_summary(Section::Develop), "Off");
+        a.cfg.develop.enabled = true;
+        assert_eq!(a.section_summary(Section::Develop), "Off", "enabled but neutral changes nothing");
+        a.cfg.develop.exposure = 0.5;
+        a.cfg.keyframes.exif_compensation = true;
+        a.cfg.keyframes.set(Keyframe { frame: "a.tif".into(), ..Default::default() });
+        assert_eq!(a.section_summary(Section::Develop), "On · 1 keyframes · Holy Grail");
+    }
+
+    #[test]
     fn astro_card_sits_fourth_and_summarises_enabled_options() {
         assert_eq!(Section::ALL[3], Section::Astro);
         let mut a = TlStackApp::new_for_test();
@@ -290,6 +326,14 @@ mod tests {
         a.cfg.astro.star_reduction_enabled = true;
         a.cfg.astro.color_calibration_enabled = true;
         a.cfg.astro.chroma_denoise_enabled = true;
+        a.input_frames = vec![PathBuf::from("frames/a.tif"), PathBuf::from("frames/b.tif")];
+        a.frame_enabled = vec![true, true];
+        a.cfg.develop.enabled = true;
+        a.cfg.develop.contrast = 20.0;
+        a.cfg.develop.curves.red = CurvePoints(vec![[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]]);
+        let captured = Keyframe::capture("a.tif", &a.cfg.develop);
+        a.cfg.keyframes.set(captured);
+        let develop_before = a.cfg.develop.clone();
 
         let ctx = egui::Context::default();
         crate::ui::icons::install_fonts(&ctx);
@@ -300,6 +344,8 @@ mod tests {
         // Laying a card out must not change any setting.
         assert!(a.cfg.astro.star_reduction_enabled && a.cfg.flicker.enabled);
         assert_eq!(a.optics_override, OpticsOverride::default());
+        assert_eq!(a.cfg.develop, develop_before);
+        assert_eq!(a.cfg.keyframes.keyframes.len(), 1);
     }
 
     #[test]

@@ -80,7 +80,8 @@ impl DevelopArgs {
     /// Copy every value given on the command line into `develop`.
     fn apply_to(&self, develop: &mut DevelopConfig) {
         let limit = |v: f32| v.clamp(-100.0, 100.0);
-        let fields: [(Option<f32>, &mut f32, fn(f32) -> f32); 13] = [
+        type Field<'a> = (Option<f32>, &'a mut f32, fn(f32) -> f32);
+        let fields: [Field<'_>; 13] = [
             (self.dev_temperature, &mut develop.temperature, limit),
             (self.dev_tint, &mut develop.tint, limit),
             (self.dev_exposure, &mut develop.exposure, |v| v.clamp(-5.0, 5.0)),

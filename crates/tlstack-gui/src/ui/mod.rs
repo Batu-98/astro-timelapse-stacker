@@ -1,3 +1,4 @@
+pub(crate) mod curve_editor;
 pub(crate) mod icons;
 pub(crate) mod scrubber;
 pub(crate) mod theme;
