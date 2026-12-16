@@ -51,12 +51,12 @@ pub use meteor::{
     MeteorCoordMode, MeteorExportConfig, MeteorReport, MeteorSensitivity, TrailClass,
 };
 pub use pipeline::{
-    build_calibration_masters, plan_windows, preview_single_window,
+    build_calibration_masters, plan_windows, prepare_mask, preview_single_window,
     preview_single_window_with_masters, process_sequence, process_sequence_with_masters,
     EdgeHandling, PassthroughConfig, PassthroughMode, PreviewResult, ProgressUpdate, RunReport, StackConfig, StageTimings,
     VideoExportConfig,
 };
-pub use preset::{PresetStackMode, StackPreset};
+pub use preset::{LoadedPresetFile, PresetStackMode, StackPreset};
 pub use stack::{stack_window, GroundMode, StackMode, StackParams};
 pub use stars::{detect_stars, Star, StarDetectConfig};
 pub use sysinfo::{process_memory_mb, ProcessMemoryMb};

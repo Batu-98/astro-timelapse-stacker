@@ -74,12 +74,17 @@ impl TlStackApp {
     }
 
     pub(crate) fn apply_stack_preset(&mut self, p: &StackPreset) {
+        let keep_orientation = self.cfg.orientation;
+        let keep_watermark = self.cfg.watermark.clone();
         self.selected_preset_name = if p.name.trim().is_empty() {
             "Custom".to_string()
         } else {
             p.name.clone()
         };
         self.cfg = p.to_stack_config(self.output_dir.as_deref());
+        // Built-in presets and Reset preserve session-local orientation and watermark.
+        self.cfg.orientation = keep_orientation;
+        self.cfg.watermark = keep_watermark;
         self.mode_choice = match p.stack_mode {
             PresetStackMode::KappaSigma => StackModeChoice::KappaSigma,
             PresetStackMode::Mean => StackModeChoice::Mean,
@@ -98,7 +103,23 @@ impl TlStackApp {
         self.meteor_filename = p.meteor_filename.clone();
         self.mask_tex_dirty = true;
         self.textures_dirty = true;
-        self.watermark_cache_path = None;
+        self.baseline_preset = self.to_stack_preset();
+    }
+
+    /// Apply a user-loaded `.toml` preset file, overwriting `orientation` and `watermark`
+    /// only when those fields were explicitly present in the file.
+    pub(crate) fn apply_loaded_preset_file(&mut self, loaded: &LoadedPresetFile) {
+        self.apply_stack_preset(&loaded.preset);
+        if loaded.has_orientation {
+            self.cfg.orientation = loaded.preset.orientation;
+            self.mask_tex_dirty = true;
+            self.textures_dirty = true;
+        }
+        if loaded.has_watermark {
+            self.cfg.watermark = loaded.preset.watermark.clone();
+            self.watermark_cache_path = None;
+            self.textures_dirty = true;
+        }
         self.baseline_preset = self.to_stack_preset();
     }
 
@@ -125,9 +146,9 @@ impl TlStackApp {
     /// File ▸ Load Preset…
     pub(crate) fn load_preset_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new().add_filter("TOML Preset", &["toml"]).pick_file() {
-            match StackPreset::load_from_file(&path) {
-                Ok(p) => {
-                    self.apply_stack_preset(&p);
+            match StackPreset::load_from_file_detailed(&path) {
+                Ok(loaded) => {
+                    self.apply_loaded_preset_file(&loaded);
                     self.notify(ToastKind::Success, format!("Loaded preset '{}' from {}", self.selected_preset_name, path.display()));
                 }
                 Err(e) => self.notify(ToastKind::Error, format!("Failed loading preset: {e}")),
@@ -243,7 +264,9 @@ impl TlStackApp {
     }
 
     pub(crate) fn preset_is_modified(&self) -> bool {
-        self.to_stack_preset() != self.baseline_preset
+        !self
+            .to_stack_preset()
+            .same_stacking_settings(&self.baseline_preset)
     }
 
     pub(crate) fn to_persisted_state(&self) -> PersistedGuiState {
@@ -270,6 +293,8 @@ impl TlStackApp {
             compute: self.compute,
             auto_preview: self.auto_preview,
             optics_override: self.optics_override,
+            orientation: self.cfg.orientation,
+            watermark: self.cfg.watermark.clone(),
         }
     }
 
@@ -303,6 +328,7 @@ impl TlStackApp {
         self.mask_tex = None;
         self.textures_dirty = false;
         self.mask_tex_dirty = false;
+        self.preview_full_res = false;
         self.pending_preview_since = None;
         self.stage_cache.clear();
         self.sky_mask = None;
@@ -412,6 +438,7 @@ impl TlStackApp {
         if new_idx >= self.input_frames.len() || new_idx == self.current_frame_idx {
             return;
         }
+        self.preview_full_res = false;
         self.stacked_preview = None;
         self.stacked_tex = None;
         self.preview_stars.clear();
@@ -501,6 +528,7 @@ impl TlStackApp {
                     .unwrap_or(self.input_frames.len() / 2);
                 self.stacked_preview = None;
                 self.stacked_tex = None;
+                self.preview_full_res = false;
                 self.view_mode = PreviewViewMode::Original;
                 self.preview_stars.clear();
                 self.progress = None;
@@ -1083,11 +1111,14 @@ impl TlStackApp {
     /// Schedule a debounced (~180 ms) proxy preview refresh when `Auto` is enabled,
     /// or mark a pending refresh waiting for manual `Refresh` when `Auto` is off.
     pub(crate) fn schedule_preview_refresh(&mut self) {
+        self.preview_full_res = false;
         self.pending_preview_since = Some(self.now);
     }
 
-    /// Force an immediate preview refresh with all active settings.
+    /// Force an immediate full-resolution preview refresh with all active settings
+    /// (never inserted into `StageCache`).
     pub(crate) fn refresh_preview_now(&mut self) {
+        self.preview_full_res = true;
         self.pending_preview_since = None;
         self.textures_dirty = true;
         self.mask_tex_dirty = true;
@@ -1117,6 +1148,7 @@ impl TlStackApp {
     }
 
     /// Oriented proxy of the frame currently held in `current_image` (cached per image generation).
+    #[cfg(test)]
     pub(crate) fn current_oriented_proxy(&mut self) -> Option<Arc<LinearImage>> {
         let img = self.current_image.as_ref()?;
         Some(oriented_proxy(
@@ -1130,27 +1162,40 @@ impl TlStackApp {
     }
 
     /// Oriented proxy of the stacked preview currently held in `stacked_preview`.
+    #[cfg(test)]
     pub(crate) fn stacked_oriented_proxy(&mut self) -> Option<Arc<LinearImage>> {
-        let stk = self.stacked_preview.as_ref()?;
+        let stk = self.stacked_preview.clone()?;
         let max_dim = self.compute.effective_proxy_max_dim();
+        Some(self.stacked_proxy_with_astro(&stk, max_dim))
+    }
+
+    /// The sky mask the astro stage sees (none in all-sky mode), as in the export.
+    fn astro_mask(&self) -> Option<&SkyMask> {
+        self.sky_mask
+            .as_ref()
+            .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky)
+    }
+
+    /// Oriented proxy of the stacked frame `stk`, with the astro stage applied when it is on.
+    fn stacked_proxy_with_astro(&mut self, stk: &LinearImage, max_dim: u32) -> Arc<LinearImage> {
         if !self.cfg.astro.is_active() {
-            return Some(oriented_proxy(
+            return oriented_proxy(
                 &mut self.stage_cache,
                 StageId::StackedProxy,
                 self.stacked_preview_gen,
                 max_dim,
                 self.cfg.orientation,
                 stk,
-            ));
+            );
+        }
+        // Hashing a full-resolution mask is too slow to repeat on every slider step.
+        if self.mask_tex_dirty {
+            self.astro_mask_key = None;
         }
         let mask = self
             .sky_mask
             .as_ref()
             .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky);
-        // Hashing a full-resolution mask is too slow to repeat on every slider step.
-        if self.mask_tex_dirty {
-            self.astro_mask_key = None;
-        }
         let mask_key = mask.map(|m| {
             *self.astro_mask_key.get_or_insert_with(|| {
                 use std::hash::{Hash, Hasher};
@@ -1162,7 +1207,7 @@ impl TlStackApp {
                 h.finish()
             })
         });
-        Some(astro_oriented_proxy(
+        astro_oriented_proxy(
             &mut self.stage_cache,
             self.stacked_preview_gen,
             max_dim,
@@ -1170,21 +1215,102 @@ impl TlStackApp {
             stk,
             (&self.cfg.astro, mask, mask_key),
             &self.compute,
-        ))
+        )
+    }
+
+    /// RGB8 preview of the stacked frame. Stage order matches the export:
+    /// stack -> astro -> orientation -> watermark, on the Proxy or (Refresh) at full resolution.
+    pub(crate) fn build_stacked_preview_rgb(
+        &mut self,
+        source: &LinearImage,
+        max_tex_side: u32,
+        wm_loaded: Option<&LoadedWatermark>,
+    ) -> (u32, u32, Vec<u8>) {
+        if !self.cfg.astro.is_active() {
+            return self.build_preview_rgb(
+                StageId::StackedProxy,
+                self.stacked_preview_gen,
+                source,
+                max_tex_side,
+                wm_loaded,
+            );
+        }
+        let wm_cfg = self.cfg.watermark.clone();
+        let (w, h, mut rgb) = if self.preview_full_res {
+            // Full-resolution Refresh: nothing full-size enters the StageCache.
+            let mut img = source.clone();
+            let astro = self.cfg.astro;
+            let mask = self.astro_mask();
+            self.compute
+                .run_in_pool(|| apply_astro(&mut img, mask, &astro, &mut AstroState::default()));
+            if !self.cfg.orientation.is_identity() {
+                img = self.cfg.orientation.apply_to_image(&img);
+            }
+            img.to_srgb_u8_preview(max_tex_side.max(64), self.preview_exposure)
+        } else {
+            let max_dim = self.compute.effective_proxy_max_dim().min(max_tex_side.max(64));
+            let proxy = self.stacked_proxy_with_astro(source, max_dim);
+            proxy.to_srgb_u8_preview(max_dim, self.preview_exposure)
+        };
+        if let Some(wm) = wm_loaded {
+            composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg, OutputGamma::Srgb);
+        }
+        (w, h, rgb)
+    }
+
+    /// Render an RGB8 preview buffer for `source` using either the full-resolution Refresh path
+    /// (clamped only to `max_tex_side`, bypassing `StageCache`) or the Proxy `StageCache` path.
+    pub(crate) fn build_preview_rgb(
+        &mut self,
+        stage: StageId,
+        image_gen: u64,
+        source: &LinearImage,
+        max_tex_side: u32,
+        wm_loaded: Option<&LoadedWatermark>,
+    ) -> (u32, u32, Vec<u8>) {
+        let wm_cfg = self.cfg.watermark.clone();
+        let (w, h, mut rgb) = if self.preview_full_res {
+            // Full-resolution Refresh: bypass StageCache completely so full-res frames never enter cache.
+            let oriented_owned = if self.cfg.orientation.is_identity() {
+                None
+            } else {
+                Some(self.cfg.orientation.apply_to_image(source))
+            };
+            let target = oriented_owned.as_ref().unwrap_or(source);
+            let cap = max_tex_side.max(64);
+            target.to_srgb_u8_preview(cap, self.preview_exposure)
+        } else {
+            let max_dim = self.compute.effective_proxy_max_dim().min(max_tex_side.max(64));
+            let proxy = oriented_proxy(
+                &mut self.stage_cache,
+                stage,
+                image_gen,
+                max_dim,
+                self.cfg.orientation,
+                source,
+            );
+            proxy.to_srgb_u8_preview(max_dim, self.preview_exposure)
+        };
+        if let Some(wm) = wm_loaded {
+            composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg, OutputGamma::Srgb);
+        }
+        (w, h, rgb)
     }
 
     pub(crate) fn rebuild_textures_if_needed(&mut self, ctx: &egui::Context) {
         if self.textures_dirty {
             self.textures_dirty = false;
-            let max_dim = self.compute.effective_proxy_max_dim();
+            let max_tex_side = (ctx.input(|i| i.max_texture_side) as u32).clamp(600, 16384);
             let wm_loaded = self.resolve_loaded_watermark();
-            let wm_cfg = self.cfg.watermark.clone();
 
-            if let Some(proxy) = self.current_oriented_proxy() {
-                let (w, h, mut rgb) = proxy.to_srgb_u8_preview(max_dim, self.preview_exposure);
-                if let Some(ref wm) = wm_loaded {
-                    composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg);
-                }
+            if let Some(img) = self.current_image.clone() {
+                let (w, h, rgb) = self.build_preview_rgb(
+                    StageId::DecodedProxy,
+                    self.current_image_gen,
+                    &img,
+                    max_tex_side,
+                    wm_loaded.as_deref(),
+                );
                 let color_img = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
                 self.orig_tex = Some(ctx.load_texture(
                     "orig_frame",
@@ -1192,11 +1318,8 @@ impl TlStackApp {
                     egui::TextureOptions::LINEAR,
                 ));
             }
-            if let Some(proxy) = self.stacked_oriented_proxy() {
-                let (w, h, mut rgb) = proxy.to_srgb_u8_preview(max_dim, self.preview_exposure);
-                if let Some(ref wm) = wm_loaded {
-                    composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg);
-                }
+            if let Some(stk) = self.stacked_preview.clone() {
+                let (w, h, rgb) = self.build_stacked_preview_rgb(&stk, max_tex_side, wm_loaded.as_deref());
                 let color_img = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
                 self.stacked_tex = Some(ctx.load_texture(
                     "stacked_frame",
@@ -1441,6 +1564,14 @@ mod tests {
         app.cfg.astro.star_reduction_strength = 0.3;
         let lighter = app.stacked_oriented_proxy().unwrap();
         assert!(lighter.data != reduced.data);
+
+        // The texture path uses the same image, on the Proxy and on a full-resolution Refresh.
+        app.preview_exposure = 0.0;
+        let shown = app.build_stacked_preview_rgb(&starry_image(), 4096, None);
+        assert!(shown.2 == lighter.to_srgb_u8_preview(4096, 0.0).2);
+        app.preview_full_res = true;
+        assert!(app.build_stacked_preview_rgb(&starry_image(), 4096, None).2 == shown.2);
+        app.preview_full_res = false;
         app.cfg.astro.star_reduction_enabled = false;
         assert!(app.stacked_oriented_proxy().unwrap().data == plain.data);
 
@@ -1608,5 +1739,129 @@ mod tests {
         app.kappa = 3.3;
         app.reset_settings_to_defaults();
         assert!(!app.preset_is_modified());
+    }
+
+    #[test]
+    fn preset_apply_and_reset_preserve_orientation_and_watermark() {
+        let mut app = TlStackApp::new_for_test();
+        app.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+        app.cfg.orientation.rotate_cw();
+        app.cfg.watermark.enabled = true;
+        app.cfg.watermark.image_path = Some(PathBuf::from("my_logo.png"));
+        app.cfg.watermark.scale_pct = 18.0;
+
+        // Rotating or enabling watermark must NOT mark the stacking preset as modified.
+        assert!(!app.preset_is_modified());
+
+        // Applying another built-in preset preserves both orientation and watermark.
+        app.apply_stack_preset(&StackPreset::builtin_presets()[1]);
+        assert_eq!(app.cfg.orientation.rotation_quarter_turns, 1);
+        assert!(app.cfg.watermark.enabled);
+        assert_eq!(app.cfg.watermark.scale_pct, 18.0);
+        assert!(!app.preset_is_modified());
+
+        // Resetting settings to defaults also preserves orientation and watermark.
+        app.reset_settings_to_defaults();
+        assert_eq!(app.cfg.orientation.rotation_quarter_turns, 1);
+        assert!(app.cfg.watermark.enabled);
+        assert_eq!(app.cfg.watermark.image_path, Some(PathBuf::from("my_logo.png")));
+
+        // Persisted state keeps them across restarts.
+        let saved = app.to_persisted_state();
+        let mut restored = TlStackApp::new_for_test();
+        restored.restore_persisted(saved);
+        assert_eq!(restored.cfg.orientation.rotation_quarter_turns, 1);
+        assert!(restored.cfg.watermark.enabled);
+        assert_eq!(restored.cfg.watermark.image_path, Some(PathBuf::from("my_logo.png")));
+    }
+
+    #[test]
+    fn loaded_toml_applies_orientation_and_watermark_only_when_present() {
+        let dir = temp_frames_dir("preset_orient_wm", &[]);
+        let mut app = TlStackApp::new_for_test();
+        app.cfg.orientation.rotate_cw();
+        app.cfg.watermark.enabled = true;
+        app.cfg.watermark.scale_pct = 22.0;
+
+        // 1. Legacy TOML without orientation/watermark keeps current values
+        let legacy_path = dir.join("legacy.toml");
+        std::fs::write(&legacy_path, "name = \"Legacy\"\nwindow_size = 7\n").unwrap();
+        let loaded_legacy = StackPreset::load_from_file_detailed(&legacy_path).unwrap();
+        assert!(!loaded_legacy.has_orientation);
+        assert!(!loaded_legacy.has_watermark);
+        app.apply_loaded_preset_file(&loaded_legacy);
+        assert_eq!(app.cfg.window_size, 7);
+        assert_eq!(app.cfg.orientation.rotation_quarter_turns, 1);
+        assert!(app.cfg.watermark.enabled);
+
+        // 2. Full TOML with orientation & watermark applies them
+        let mut full = StackPreset::default();
+        full.orientation.toggle_flip_h();
+        full.watermark.enabled = true;
+        full.watermark.scale_pct = 9.0;
+        let full_path = dir.join("full.toml");
+        full.save_to_file(&full_path).unwrap();
+        let loaded_full = StackPreset::load_from_file_detailed(&full_path).unwrap();
+        assert!(loaded_full.has_orientation);
+        assert!(loaded_full.has_watermark);
+        app.apply_loaded_preset_file(&loaded_full);
+        assert!(app.cfg.orientation.flip_h);
+        assert_eq!(app.cfg.orientation.rotation_quarter_turns, 0);
+        assert_eq!(app.cfg.watermark.scale_pct, 9.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_renders_full_res_without_polluting_stage_cache_and_auto_returns_to_proxy() {
+        let mut app = TlStackApp::new_for_test();
+        // Simulate a 24 MP-like large frame (3000x2000 > proxy_max_dim 1400)
+        let img = LinearImage::new_zeroed(3000, 2000);
+        let tag = hash_stage_key(&(1u64, 0usize));
+
+        // 1. Explicit Refresh: renders at full resolution (clamped to max_tex_side=8192)
+        // and MUST NOT insert anything into StageCache.
+        app.refresh_preview_now();
+        let (w_full, h_full, _) = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, None);
+        assert_eq!((w_full, h_full), (3000, 2000));
+        assert_eq!(app.stage_cache.stats().entries, 0);
+
+        // Respects GPU max_texture_side cap when smaller than image
+        let (w_cap, h_cap, _) = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 2048, None);
+        assert_eq!(w_cap, 2048);
+        assert!(h_cap <= 2048);
+        assert_eq!(app.stage_cache.stats().entries, 0);
+
+        // 2. Subsequent Auto update returns to proxy resolution and populates StageCache
+        app.schedule_preview_refresh();
+        let (w_proxy, h_proxy, _) = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, None);
+        assert_eq!(w_proxy, app.compute.effective_proxy_max_dim());
+        assert!(h_proxy < 2000);
+        assert!(app.stage_cache.stats().entries > 0);
+    }
+
+    #[test]
+    fn gui_proxy_pipeline_reuses_stage_cache_on_watermark_and_orientation_changes() {
+        let mut app = TlStackApp::new_for_test();
+        let img = LinearImage::new_zeroed(2400, 1600);
+        let tag = hash_stage_key(&(1u64, 0usize));
+        let wm = LoadedWatermark::from_rgba8(16, 8, [255, 255, 255, 255].repeat(16 * 8));
+
+        // First proxy render populates DecodedProxy + OrientedProxy
+        let _ = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, None);
+        let hits_after_first = app.stage_cache.stats().hits;
+
+        // Watermark/exposure change hits OrientedProxy directly without recomputing upstream
+        app.cfg.watermark.enabled = true;
+        app.cfg.watermark.image_path = Some(PathBuf::from("wm.png"));
+        let _ = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, Some(&wm));
+        assert!(app.stage_cache.stats().hits > hits_after_first);
+
+        // Orientation change hits DecodedProxy (upstream downsample reused)
+        let hits_before_rot = app.stage_cache.stats().hits;
+        app.cfg.orientation.rotate_cw();
+        let (rw, rh, _) = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, Some(&wm));
+        assert!(rh > rw, "90° CW rotation must swap proxy dimensions");
+        assert!(app.stage_cache.stats().hits > hits_before_rot);
     }
 }

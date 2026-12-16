@@ -112,6 +112,9 @@ pub(crate) struct TlStackApp {
     pub(crate) stage_cache: StageCache,
     /// Automatic debounced (~180 ms) proxy preview updates when display/watermark controls change.
     pub(crate) auto_preview: bool,
+    /// When true, the next texture rebuild renders at full native resolution (clamped to GPU max texture side)
+    /// without inserting into `StageCache`. Resets to proxy mode on subsequent `Auto` updates or frame changes.
+    pub(crate) preview_full_res: bool,
     /// Timestamp (`self.now`) when a debounced preview refresh was last requested.
     pub(crate) pending_preview_since: Option<f64>,
     /// Cached decoded watermark image for instant preview compositing.
@@ -243,6 +246,7 @@ impl TlStackApp {
             compute: ComputeSettings::default(),
             stage_cache: StageCache::new(ComputeSettings::default().effective_cache_budget_mb()),
             auto_preview: true,
+            preview_full_res: false,
             pending_preview_since: None,
             watermark_cache_path: None,
             watermark_cache_img: None,
@@ -317,6 +321,18 @@ impl TlStackApp {
             .set_budget_mb(self.compute.effective_cache_budget_mb());
         self.auto_preview = saved.auto_preview;
         self.optics_override = saved.optics_override;
+        // Preserve orientation & watermark across restarts (falling back to legacy preset fields if needed)
+        self.cfg.orientation = if !saved.orientation.is_identity() {
+            saved.orientation
+        } else {
+            saved.preset.orientation
+        };
+        self.cfg.watermark = if saved.watermark != WatermarkConfig::default() {
+            saved.watermark
+        } else {
+            saved.preset.watermark
+        };
+        self.watermark_cache_path = None;
         self.open_section = saved.open_section;
         self.recent = saved.recent.clone();
         if self.recent.entries().is_empty() {
@@ -392,6 +408,7 @@ impl eframe::App for TlStackApp {
                 let elapsed = self.now - since;
                 if elapsed >= 0.18 {
                     self.pending_preview_since = None;
+                    self.preview_full_res = false;
                     self.textures_dirty = true;
                 } else {
                     let wait_ms = ((0.18 - elapsed) * 1000.0).ceil().max(16.0) as u64;

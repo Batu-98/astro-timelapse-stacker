@@ -13,6 +13,14 @@ use crate::watermark::WatermarkConfig;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Result of loading a preset TOML file with explicit-field presence metadata.
+#[derive(Clone, Debug)]
+pub struct LoadedPresetFile {
+    pub preset: StackPreset,
+    pub has_orientation: bool,
+    pub has_watermark: bool,
+}
+
 /// Flat representation of `StackMode` for safe TOML serialization without sub-tables.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PresetStackMode {
@@ -297,6 +305,35 @@ impl StackPreset {
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let body = std::fs::read_to_string(path)?;
         Self::from_toml_str(&body)
+    }
+
+    /// Load a preset TOML file and also report whether `orientation` and `watermark`
+    /// were explicitly present in the file (so GUI preset loading only overwrites them when set).
+    pub fn load_from_file_detailed(path: &Path) -> Result<LoadedPresetFile> {
+        let body = std::fs::read_to_string(path)?;
+        let raw: toml::Value = toml::from_str(&body)
+            .map_err(|e| TlError::InvalidConfig(format!("Failed to parse preset TOML: {e}")))?;
+        let has_orientation = raw.get("orientation").is_some();
+        let has_watermark = raw.get("watermark").is_some();
+        let preset = Self::from_toml_str(&body)?;
+        Ok(LoadedPresetFile {
+            preset,
+            has_orientation,
+            has_watermark,
+        })
+    }
+
+    /// Compare two presets on stacking/output settings only, ignoring session-local
+    /// `orientation` and `watermark` so rotating or toggling a watermark does not mark
+    /// the selected stacking preset as modified.
+    pub fn same_stacking_settings(&self, other: &Self) -> bool {
+        let mut a = self.clone();
+        let mut b = other.clone();
+        a.orientation = Orientation::IDENTITY;
+        b.orientation = Orientation::IDENTITY;
+        a.watermark = WatermarkConfig::default();
+        b.watermark = WatermarkConfig::default();
+        a == b
     }
 
     /// Built-in presets tailored for common night-sky timelapse workflows.

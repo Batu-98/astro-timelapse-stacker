@@ -28,6 +28,10 @@ pub(crate) struct PersistedGuiState {
     pub(crate) auto_preview: bool,
     /// Manual focal length / pixel pitch for lenses and cameras that report none.
     pub(crate) optics_override: OpticsOverride,
+    /// Session-local non-destructive orientation preserved across restarts, preset changes, and Reset.
+    pub(crate) orientation: Orientation,
+    /// Session-local watermark settings preserved across restarts, preset changes, and Reset.
+    pub(crate) watermark: WatermarkConfig,
 }
 
 impl Default for PersistedGuiState {
@@ -51,6 +55,8 @@ impl Default for PersistedGuiState {
             compute: ComputeSettings::default(),
             auto_preview: true,
             optics_override: OpticsOverride::default(),
+            orientation: Orientation::IDENTITY,
+            watermark: WatermarkConfig::default(),
         }
     }
 }

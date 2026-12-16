@@ -28,8 +28,8 @@ impl TlStackApp {
             "Horizon feather",
             &mut self.cfg.mask_feather_px,
             0.0..=40.0,
-            " px",
-            Some("Gaussian blur width along the sky/ground boundary for seamless blending"),
+            " px @1600",
+            Some("Proportional Gaussian blur width along the sky/ground boundary (in pixels at 1600 px short edge; scales automatically between Proxy and full-res Export)"),
         );
         info_box(
             ui,
