@@ -5,11 +5,108 @@ use std::process::ExitCode;
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 use tlstack_core::{
     decode_frame, discover_frames_in_dir, load_watermark_preset, process_sequence,
-    read_frame_meta, relative_ev, resolve_optics, save_image, EdgeHandling, FrameMeta,
+    count_exif_steps, import_xmp_sequence, read_frame_meta, read_sequence_meta, relative_ev,
+    resolve_optics, save_image, DevelopConfig, EdgeHandling, FrameMeta, Sidecar,
     GroundMode, InputColorSpace, OpticsOverride, PassthroughMode, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity,
     Orientation, OutputFormat, OutputGamma, PerformanceProfile, PresetStackMode, SkyMask,
     StackPreset, VideoCodec, VideoExportConfig, WatermarkAnchor,
 };
+
+/// Develop stage options of `stack`. Any `--dev-*` value switches the stage on.
+#[derive(clap::Args, Clone, Debug, Default)]
+struct DevelopArgs {
+    /// White balance shift -100..100 (positive is warmer)
+    #[arg(long, allow_hyphen_values = true)]
+    dev_temperature: Option<f32>,
+    /// Green / magenta shift -100..100 (positive is more magenta)
+    #[arg(long, allow_hyphen_values = true)]
+    dev_tint: Option<f32>,
+    /// Exposure in stops, -5..5
+    #[arg(long, allow_hyphen_values = true)]
+    dev_exposure: Option<f32>,
+    /// Contrast -100..100
+    #[arg(long, allow_hyphen_values = true)]
+    dev_contrast: Option<f32>,
+    /// Highlights -100..100
+    #[arg(long, allow_hyphen_values = true)]
+    dev_highlights: Option<f32>,
+    /// Shadows -100..100
+    #[arg(long, allow_hyphen_values = true)]
+    dev_shadows: Option<f32>,
+    /// Whites -100..100
+    #[arg(long, allow_hyphen_values = true)]
+    dev_whites: Option<f32>,
+    /// Blacks -100..100
+    #[arg(long, allow_hyphen_values = true)]
+    dev_blacks: Option<f32>,
+    /// Texture (fine local contrast) -100..100
+    #[arg(long, allow_hyphen_values = true)]
+    dev_texture: Option<f32>,
+    /// Clarity (mid-tone local contrast) -100..100
+    #[arg(long, allow_hyphen_values = true)]
+    dev_clarity: Option<f32>,
+    /// Deblur (light edge-preserving sharpening) 0..100
+    #[arg(long)]
+    dev_deblur: Option<f32>,
+    /// Vibrance -100..100
+    #[arg(long, allow_hyphen_values = true)]
+    dev_vibrance: Option<f32>,
+    /// Saturation -100..100
+    #[arg(long, allow_hyphen_values = true)]
+    dev_saturation: Option<f32>,
+
+    /// Holy Grail: spread ISO / shutter / aperture steps found in the metadata into smooth ramps
+    #[arg(long)]
+    holy_grail: bool,
+
+    /// Develop sidecar to use instead of `sequence.tlstack.xml` in the input folder
+    #[arg(long)]
+    sidecar: Option<PathBuf>,
+
+    /// Do not load `sequence.tlstack.xml` from the input folder
+    #[arg(long)]
+    no_sidecar: bool,
+
+    /// Import Lightroom / Camera Raw .xmp sidecars found next to the frames (read only)
+    #[arg(long)]
+    import_xmp: bool,
+
+    /// Write the develop settings and keyframes in effect to `sequence.tlstack.xml` in the input folder
+    #[arg(long)]
+    save_sidecar: bool,
+}
+
+impl DevelopArgs {
+    /// Copy every value given on the command line into `develop`.
+    fn apply_to(&self, develop: &mut DevelopConfig) {
+        let limit = |v: f32| v.clamp(-100.0, 100.0);
+        let fields: [(Option<f32>, &mut f32, fn(f32) -> f32); 13] = [
+            (self.dev_temperature, &mut develop.temperature, limit),
+            (self.dev_tint, &mut develop.tint, limit),
+            (self.dev_exposure, &mut develop.exposure, |v| v.clamp(-5.0, 5.0)),
+            (self.dev_contrast, &mut develop.contrast, limit),
+            (self.dev_highlights, &mut develop.highlights, limit),
+            (self.dev_shadows, &mut develop.shadows, limit),
+            (self.dev_whites, &mut develop.whites, limit),
+            (self.dev_blacks, &mut develop.blacks, limit),
+            (self.dev_texture, &mut develop.texture, limit),
+            (self.dev_clarity, &mut develop.clarity, limit),
+            (self.dev_deblur, &mut develop.deblur, |v| v.clamp(0.0, 100.0)),
+            (self.dev_vibrance, &mut develop.vibrance, limit),
+            (self.dev_saturation, &mut develop.saturation, limit),
+        ];
+        let mut any = false;
+        for (value, slot, clamp) in fields {
+            if let Some(v) = value {
+                *slot = clamp(v);
+                any = true;
+            }
+        }
+        if any {
+            develop.enabled = true;
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -230,6 +327,9 @@ enum Commands {
         /// Enable chroma denoise with this strength 0.0..1.0
         #[arg(long)]
         chroma_denoise: Option<f32>,
+
+        #[command(flatten)]
+        dev: DevelopArgs,
     },
 
     /// Print camera, lens and exposure metadata of a sequence with plate scale and field of view
@@ -508,6 +608,7 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             star_reduction,
             star_color_calibration,
             chroma_denoise,
+            dev,
         } => {
             let mut active_preset = match preset {
                 Some(ref p) => StackPreset::load_from_file(p)?,
@@ -704,6 +805,11 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                 active_preset.astro.chroma_denoise_strength = v.clamp(0.0, 1.0);
             }
 
+            dev.apply_to(&mut active_preset.develop);
+            if dev.holy_grail {
+                active_preset.exif_compensation = true;
+            }
+
             if let Some(save_path) = save_preset {
                 active_preset.save_to_file(&save_path)?;
                 println!("Saved preset to {}", save_path.display());
@@ -760,6 +866,56 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                     "No supported RAW/TIFF/PNG/JPEG images found in {}",
                     input.display()
                 )));
+            }
+
+            // Develop sidecars. Order: preset, then the sequence's .tlstack.xml, then
+            // imported .xmp values, then anything given on the command line.
+            let sidecar_file = match (&dev.sidecar, dev.no_sidecar) {
+                (Some(path), _) => Some(path.clone()),
+                (None, false) => Some(tlstack_core::sidecar_path_for_dir(&input)).filter(|p| p.is_file()),
+                (None, true) => None,
+            };
+            if let Some(path) = sidecar_file {
+                let side = Sidecar::load(&path)?;
+                println!(
+                    "Sidecar:  {} (develop {}, {} keyframe(s))",
+                    path.display(),
+                    if side.develop.enabled { "on" } else { "off" },
+                    side.keyframes.keyframes.len()
+                );
+                cfg.develop = side.develop;
+                cfg.keyframes = side.keyframes;
+            }
+            if dev.import_xmp {
+                match import_xmp_sequence(&frames, &cfg.develop)? {
+                    Some(import) => {
+                        println!(
+                            "XMP:      read {} sidecar(s), {} keyframe(s); white balance is approximate",
+                            import.files_read,
+                            import.keyframes.len()
+                        );
+                        cfg.develop = import.develop;
+                        if !import.keyframes.is_empty() {
+                            cfg.keyframes.keyframes = import.keyframes;
+                        }
+                    }
+                    None => println!("XMP:      no .xmp sidecars with develop settings next to the frames"),
+                }
+            }
+            dev.apply_to(&mut cfg.develop);
+            if dev.holy_grail {
+                cfg.keyframes.exif_compensation = true;
+            }
+            if cfg.keyframes.exif_compensation {
+                let steps = count_exif_steps(&relative_ev(&read_sequence_meta(&frames)));
+                println!("Holy Grail: {steps} exposure step(s) found in the metadata");
+            }
+            if dev.save_sidecar {
+                let side = Sidecar {
+                    develop: cfg.develop.clone(),
+                    keyframes: cfg.keyframes.clone(),
+                };
+                println!("Saved sidecar to {}", side.save_for_dir(&input)?.display());
             }
             let dark_paths = match darks {
                 Some(d) => discover_frames_in_dir(&d)?,
@@ -862,6 +1018,18 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                     "         anti-flicker pass={:.2}s | astro={:.2}s",
                     t.flicker_measure_secs, t.astro_secs
                 );
+            }
+            if t.develop_secs > 0.0 {
+                println!("         develop={:.2}s", t.develop_secs);
+            }
+            if report.exif_compensated_frames > 0 {
+                println!(
+                    "Holy Grail: brightness of {} input frame(s) ramped to remove exposure steps.",
+                    report.exif_compensated_frames
+                );
+            }
+            for name in &report.unmatched_keyframes {
+                println!("Warning: keyframe '{name}' names a frame that is not in this sequence; ignored.");
             }
             if report.passthrough_frames > 0 {
                 println!(
