@@ -34,5 +34,31 @@ impl TlStackApp {
             .on_hover_text("Corrects residual wide-angle lens distortion (14–24mm) across image corners");
         toggle_row(ui, "Normalize sky brightness (twilight)", &mut self.cfg.stack.normalize_sky_brightness)
             .on_hover_text("Matches sky background brightness across frames during dusk/dawn/moonrise transitions");
+
+        sub_header(ui, "Starless frames");
+        toggle_row(ui, "Pass starless frames through", &mut self.cfg.passthrough.enabled).on_hover_text(
+            "Daylight, twilight or cloudy frames with too few stars are passed through cleanly instead of being reported as unaligned",
+        );
+        if self.cfg.passthrough.enabled {
+            segmented(
+                ui,
+                &mut self.cfg.passthrough.mode,
+                &[
+                    (PassthroughMode::ReferenceOnly, "Reference frame"),
+                    (PassthroughMode::UnalignedBlend, "Unaligned blend"),
+                ],
+            )
+            .on_hover_text(
+                "Reference frame: the frame is passed through untouched. Unaligned blend: the window is combined without alignment (less noise, moving clouds blur).",
+            );
+            slider_row(
+                ui,
+                "Minimum stars",
+                &mut self.cfg.passthrough.min_stars,
+                3..=60,
+                "",
+                Some("A frame with fewer detected stars than this counts as starless"),
+            );
+        }
     }
 }

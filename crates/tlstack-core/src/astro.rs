@@ -146,7 +146,9 @@ fn measure_star(img: &LinearImage, astro_star: &AstroStar, rmax: f32) -> Option<
     let (mut cx, mut cy) = (star.x, star.y);
     let (mut ix, mut iy) = (cx.round() as i32, cy.round() as i32);
     let ring = (rmax.ceil() as i32 + 2).max(5);
-    let margin = ring + astro_star.search + 3;
+    // Only the centroid window has to fit; ring and profile samples clamp at the frame edge,
+    // so stars close to the border are still handled.
+    let margin = astro_star.search + 3;
     if ix < margin || iy < margin || ix >= w - margin || iy >= h - margin {
         return None;
     }
@@ -408,7 +410,7 @@ fn apply_channel_gain(img: &mut LinearImage, gain: [f32; 3]) {
         return;
     }
     img.data.par_chunks_mut(3 * 4096).for_each(|chunk| {
-        for px in chunk.chunks_exact_mut(3) {
+        for px in chunk.chunks_mut(3) {
             for c in 0..3 {
                 px[c] = (px[c] as f32 * gain[c] + 0.5).min(65535.0) as u16;
             }
@@ -472,9 +474,7 @@ fn reduce_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, strength:
         let radius = (3.0 * shape.hwhm + 2.0).clamp(4.0, rmax);
         let r = radius.ceil() as i32;
         let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
-        if ix - r < 0 || iy - r < 0 || ix + r >= w || iy + r >= h {
-            continue;
-        }
+        let inside = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h;
         let side = (2 * r + 1) as usize;
         patch.clear();
         patch.resize(side * side, [0.0; 3]);
@@ -482,6 +482,9 @@ fn reduce_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, strength:
             for dx in -r..=r {
                 let d = ((ix + dx) as f32 - shape.cx).hypot((iy + dy) as f32 - shape.cy);
                 let dst = (dy + r) as usize * side + (dx + r) as usize;
+                if !inside(ix + dx, iy + dy) {
+                    continue;
+                }
                 patch[dst] = if d >= radius {
                     img.get_rgb_f32((ix + dx) as u32, (iy + dy) as u32)
                 } else {
@@ -494,8 +497,10 @@ fn reduce_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, strength:
         }
         for dy in -r..=r {
             for dx in -r..=r {
-                let src = patch[(dy + r) as usize * side + (dx + r) as usize];
-                img.set_rgb_f32((ix + dx) as u32, (iy + dy) as u32, src);
+                if inside(ix + dx, iy + dy) {
+                    let src = patch[(dy + r) as usize * side + (dx + r) as usize];
+                    img.set_rgb_f32((ix + dx) as u32, (iy + dy) as u32, src);
+                }
             }
         }
     }

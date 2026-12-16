@@ -9,16 +9,18 @@ pub(crate) enum Section {
     Sequence,
     Window,
     Align,
+    Astro,
     Mask,
     Output,
     Queue,
 }
 
 impl Section {
-    pub(crate) const ALL: [Section; 6] = [
+    pub(crate) const ALL: [Section; 7] = [
         Section::Sequence,
         Section::Window,
         Section::Align,
+        Section::Astro,
         Section::Mask,
         Section::Output,
         Section::Queue,
@@ -29,6 +31,7 @@ impl Section {
             Section::Sequence => "Sequence & Calibration",
             Section::Window => "Sliding Window",
             Section::Align => "Star Alignment & Stacking",
+            Section::Astro => "Astro Settings",
             Section::Mask => "Freeze Ground & Sky Mask",
             Section::Output => "Output & Video",
             Section::Queue => "Batch Queue",
@@ -40,6 +43,7 @@ impl Section {
             Section::Sequence => ph::FOLDER_OPEN,
             Section::Window => ph::STACK,
             Section::Align => ph::STAR,
+            Section::Astro => ph::SPARKLE,
             Section::Mask => ph::MOUNTAINS,
             Section::Output => ph::EXPORT,
             Section::Queue => ph::QUEUE,
@@ -85,6 +89,24 @@ impl TlStackApp {
                 StackModeChoice::Mean => "Mean".into(),
                 StackModeChoice::Median => "Median".into(),
             },
+            Section::Astro => {
+                let a = &self.cfg.astro;
+                let parts: Vec<&str> = [
+                    (self.cfg.flicker.is_active(), "Anti-flicker"),
+                    (a.star_saturation_enabled, "Saturation"),
+                    (a.star_reduction_enabled, "Reduction"),
+                    (a.color_calibration_enabled, "Colour"),
+                    (a.chroma_denoise_enabled, "Denoise"),
+                ]
+                .into_iter()
+                .filter_map(|(on, name)| on.then_some(name))
+                .collect();
+                if parts.is_empty() {
+                    "Off".into()
+                } else {
+                    parts.join(" · ")
+                }
+            }
             Section::Mask => match self.cfg.stack.ground_mode {
                 GroundMode::WindowStack => "Freeze + Stack".into(),
                 GroundMode::ReferenceOnly => "Ref only".into(),
@@ -150,6 +172,7 @@ impl TlStackApp {
                 }
             }
             Section::Queue => Status::Neutral,
+            Section::Astro => Status::Neutral,
             Section::Window | Section::Align => Status::Ok,
         }
     }
@@ -229,6 +252,54 @@ mod tests {
         assert_eq!(a.section_summary(Section::Sequence), "No folder");
         assert_eq!(a.section_summary(Section::Queue), "Empty");
         assert_eq!(a.section_summary(Section::Window), format!("N={} · Sliding", a.cfg.window_size));
+    }
+
+    #[test]
+    fn astro_card_sits_fourth_and_summarises_enabled_options() {
+        assert_eq!(Section::ALL[3], Section::Astro);
+        let mut a = TlStackApp::new_for_test();
+        assert_eq!(a.section_summary(Section::Astro), "Off");
+        a.cfg.flicker.enabled = true;
+        a.cfg.astro.star_reduction_enabled = true;
+        a.cfg.astro.chroma_denoise_enabled = true;
+        assert_eq!(a.section_summary(Section::Astro), "Anti-flicker · Reduction · Denoise");
+    }
+
+    /// Lays out every card headlessly with all Faz 2 options switched on.
+    #[test]
+    fn every_card_lays_out_with_faz2_options_enabled() {
+        let mut a = TlStackApp::new_for_test();
+        a.input_dir = Some(PathBuf::from("frames"));
+        a.current_image = Some(LinearImage::new_zeroed(600, 400));
+        a.sequence_meta = Some(FrameMeta {
+            make: Some("NIKON CORPORATION".into()),
+            model: Some("NIKON D5300".into()),
+            focal_length_mm: Some(18.0),
+            exposure_time_s: Some(20.0),
+            iso: Some(3200),
+            f_number: Some(3.5),
+            ..Default::default()
+        });
+        assert_eq!(
+            TlStackApp::metadata_summary(a.sequence_meta.as_ref().unwrap()),
+            "NIKON D5300 · 18 mm · f/3.5 · 20 s · ISO 3200"
+        );
+        a.cfg.flicker.enabled = true;
+        a.cfg.passthrough.enabled = true;
+        a.cfg.astro.star_saturation_enabled = true;
+        a.cfg.astro.star_reduction_enabled = true;
+        a.cfg.astro.color_calibration_enabled = true;
+        a.cfg.astro.chroma_denoise_enabled = true;
+
+        let ctx = egui::Context::default();
+        crate::ui::icons::install_fonts(&ctx);
+        for s in Section::ALL {
+            a.open_section = Some(s);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| a.show_sidebar(ctx));
+        }
+        // Laying a card out must not change any setting.
+        assert!(a.cfg.astro.star_reduction_enabled && a.cfg.flicker.enabled);
+        assert_eq!(a.optics_override, OpticsOverride::default());
     }
 
     #[test]

@@ -2335,3 +2335,41 @@ fn test_faz2_defaults_are_image_neutral_and_astro_stage_reaches_export() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Faz 2 acceptance: EXIF of the real Nikon D5300 NEF frames.
+#[test]
+#[ignore = "Requires local ~596 MB Nikon NEF dataset in tests/TL01; run with -- --ignored"]
+fn test_real_nef_tl01_exif_metadata() {
+    use std::path::Path;
+    use tlstack_core::io::discover_frames_in_dir;
+    use tlstack_core::{read_frame_meta, relative_ev, resolve_optics, OpticsOverride, OpticsSource};
+
+    let tl01_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("tests")
+        .join("TL01");
+    assert!(
+        tl01_dir.is_dir(),
+        "Expected real-RAW dataset directory at {}",
+        tl01_dir.display()
+    );
+    let frames = discover_frames_in_dir(&tl01_dir).unwrap();
+    assert!(!frames.is_empty());
+
+    let metas: Vec<_> = frames.iter().take(5).map(|p| read_frame_meta(p).unwrap()).collect();
+    let m = &metas[0];
+    println!("TL01 metadata: {m:?}");
+    assert!(m.make.as_deref().unwrap().to_ascii_uppercase().contains("NIKON"));
+    assert!(m.model.as_deref().unwrap().contains("D5300"));
+    let focal = m.focal_length_mm.expect("FocalLength");
+    assert!((4.0..=600.0).contains(&focal), "focal length {focal}");
+    let iso = m.iso.expect("ISO");
+    assert!((100..=25600).contains(&iso), "ISO {iso}");
+    let exposure = m.exposure_time_s.expect("ExposureTime");
+    assert!(exposure > 0.0 && exposure <= 60.0, "exposure {exposure}");
+
+    let optics = resolve_optics(m, &OpticsOverride::default(), 6000, 4000).unwrap();
+    assert_eq!(optics.pitch_source, OpticsSource::SensorTable);
+    assert!((optics.pixel_pitch_um - 3.92).abs() < 0.02);
+    assert!(relative_ev(&metas).iter().all(|ev| ev.is_some()));
+}

@@ -132,6 +132,10 @@ pub(crate) struct TlStackApp {
     pub(crate) recent_checked_at: f64,
     /// `mask_untouched` values saved alongside `mask_undo_stack` entries.
     pub(crate) mask_untouched_undo: Vec<bool>,
+    /// Capture metadata of the first frame of the loaded sequence.
+    pub(crate) sequence_meta: Option<FrameMeta>,
+    /// Manual focal length / pixel pitch overrides.
+    pub(crate) optics_override: OpticsOverride,
 }
 
 impl Drop for TlStackApp {
@@ -248,6 +252,8 @@ impl TlStackApp {
             recent_check_inflight: Arc::new(AtomicBool::new(false)),
             recent_checked_at: f64::NEG_INFINITY,
             mask_untouched_undo: Vec::new(),
+            sequence_meta: None,
+            optics_override: OpticsOverride::default(),
         }
     }
 
@@ -306,6 +312,7 @@ impl TlStackApp {
         self.stage_cache
             .set_budget_mb(self.compute.effective_cache_budget_mb());
         self.auto_preview = saved.auto_preview;
+        self.optics_override = saved.optics_override;
         self.open_section = saved.open_section;
         self.recent = saved.recent.clone();
         if self.recent.entries().is_empty() {

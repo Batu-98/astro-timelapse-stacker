@@ -26,6 +26,8 @@ pub(crate) struct PersistedGuiState {
     pub(crate) compute: ComputeSettings,
     /// Automatic debounced proxy preview updates when controls change.
     pub(crate) auto_preview: bool,
+    /// Manual focal length / pixel pitch for lenses and cameras that report none.
+    pub(crate) optics_override: OpticsOverride,
 }
 
 impl Default for PersistedGuiState {
@@ -48,6 +50,7 @@ impl Default for PersistedGuiState {
             baseline_preset: None,
             compute: ComputeSettings::default(),
             auto_preview: true,
+            optics_override: OpticsOverride::default(),
         }
     }
 }
