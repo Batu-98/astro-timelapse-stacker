@@ -33,7 +33,7 @@ pub(crate) enum WorkerMsg {
 }
 
 pub(crate) struct FrameLoadSlot {
-    pub(crate) pending: Option<(u64, usize, PathBuf, InputColorSpace)>,
+    pub(crate) pending: Option<(u64, usize, PathBuf, InputColorSpace, ComputeSettings)>,
     pub(crate) shutdown: bool,
 }
 
@@ -61,13 +61,16 @@ impl TlStackApp {
                     }
                     guard.pending.take()
                 };
-                let Some((session_id, idx, path, input_color)) = req else {
+                let Some((session_id, idx, path, input_color, compute)) = req else {
                     continue;
                 };
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    decode_frame(&path, input_color).map(|dec| match dec {
-                        DecodedFrame::Bayer(b) => tlstack_core::demosaic::demosaic_bayer(&b),
-                        DecodedFrame::LinearRgb(img) => img,
+                    // Decode + demosaic inside the bounded pool so Settings ▸ CPU profile applies here too.
+                    compute.run_in_pool(|| {
+                        decode_frame(&path, input_color).map(|dec| match dec {
+                            DecodedFrame::Bayer(b) => tlstack_core::demosaic::demosaic_bayer(&b),
+                            DecodedFrame::LinearRgb(img) => img,
+                        })
                     })
                 }));
                 match outcome {
@@ -105,6 +108,7 @@ impl TlStackApp {
                     if session_id == self.session_id && index == self.current_frame_idx {
                         self.is_loading_frame = false;
                         self.current_image = Some(image);
+                        self.current_image_gen = self.current_image_gen.wrapping_add(1);
                         self.ensure_mask_initialized();
                         self.textures_dirty = true;
                     }
@@ -133,7 +137,9 @@ impl TlStackApp {
                         continue;
                     }
                     self.current_image = Some(res.reference_image);
+                    self.current_image_gen = self.current_image_gen.wrapping_add(1);
                     self.stacked_preview = Some(res.stacked_image);
+                    self.stacked_preview_gen = self.stacked_preview_gen.wrapping_add(1);
                     self.preview_stars = res.reference_stars;
                     self.view_mode = PreviewViewMode::Split;
                     self.textures_dirty = true;

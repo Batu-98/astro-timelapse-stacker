@@ -397,27 +397,15 @@ impl TlStackApp {
                                 if let (Some((x0, y0)), Some((x1, y1))) =
                                     (self.horizon_drag_start.take(), self.horizon_drag_cur.take())
                                 {
-                                    let (sx0, sy0) = self.cfg.orientation.unmap_norm_point(x0, y0);
-                                    let (sx1, sy1) = self.cfg.orientation.unmap_norm_point(x1, y1);
                                     self.push_mask_undo();
+                                    let orientation = self.cfg.orientation;
                                     if let Some(mask) = &mut self.sky_mask {
-                                        let dx = (sx1 - sx0).abs();
-                                        let (yl, yr) = if dx > 0.01 {
-                                            let slope = (sy1 - sy0) / (sx1 - sx0);
-                                            let y_left = (sy0 - slope * sx0) * mask.height as f32;
-                                            let y_right =
-                                                (sy0 + slope * (1.0 - sx0)) * mask.height as f32;
-                                            (y_left, y_right)
-                                        } else {
-                                            let ym = sy1 * mask.height as f32;
-                                            (ym, ym)
-                                        };
-                                        *mask = SkyMask::from_horizon_line(
+                                        *mask = horizon_mask_from_view_line(
+                                            orientation,
                                             mask.width,
                                             mask.height,
-                                            yl,
-                                            yr,
-                                            4.0,
+                                            (x0, y0),
+                                            (x1, y1),
                                         );
                                         self.mask_tex_dirty = true;
                                     }
@@ -522,5 +510,62 @@ impl TlStackApp {
                 );
             }
         });
+    }
+}
+
+/// Sky mask (in source space) for a horizon line dragged on the *oriented* view from `p0` to `p1`
+/// (normalized view coordinates). The sky is the side that is up on screen, whatever the
+/// rotation / flip, so the tool behaves the same in every orientation.
+pub(crate) fn horizon_mask_from_view_line(
+    orientation: Orientation,
+    mask_w: u32,
+    mask_h: u32,
+    p0: (f32, f32),
+    p1: (f32, f32),
+) -> SkyMask {
+    // A (near-)vertical drag has no "above": treat it as a level horizon at the release height.
+    let (v0, v1) = if (p1.0 - p0.0).abs() > 0.01 { (p0, p1) } else { ((0.0, p1.1), (1.0, p1.1)) };
+    // A point straight above the line's midpoint on screen marks the sky side.
+    let sky_view = ((v0.0 + v1.0) * 0.5, (v0.1 + v1.1) * 0.5 - 1.0);
+    let to_px = |(nx, ny): (f32, f32)| {
+        let (sx, sy) = orientation.unmap_norm_point(nx, ny);
+        (sx * mask_w as f32, sy * mask_h as f32)
+    };
+    SkyMask::from_line_through(mask_w, mask_h, to_px(v0), to_px(v1), to_px(sky_view), 4.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mask value under the view point `(nx, ny)` for a mask built in `orientation`.
+    fn sample_view(mask: &SkyMask, orientation: Orientation, nx: f32, ny: f32) -> f32 {
+        let (sx, sy) = orientation.unmap_norm_point(nx, ny);
+        let x = ((sx * mask.width as f32) as u32).min(mask.width - 1);
+        let y = ((sy * mask.height as f32) as u32).min(mask.height - 1);
+        mask.get(x, y)
+    }
+
+    #[test]
+    fn horizon_line_puts_sky_above_the_line_in_every_orientation() {
+        for q in 0..4u8 {
+            for fh in [false, true] {
+                for fv in [false, true] {
+                    let o = Orientation { rotation_quarter_turns: q, flip_h: fh, flip_v: fv };
+                    let mask = horizon_mask_from_view_line(o, 96, 64, (0.1, 0.6), (0.9, 0.6));
+                    assert_eq!(sample_view(&mask, o, 0.5, 0.2), 1.0, "sky above, {o:?}");
+                    assert_eq!(sample_view(&mask, o, 0.5, 0.9), 0.0, "ground below, {o:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unrotated_horizon_line_matches_the_previous_behaviour() {
+        let new = horizon_mask_from_view_line(Orientation::IDENTITY, 96, 64, (0.0, 0.5), (1.0, 0.5));
+        let old = SkyMask::from_horizon_line(96, 64, 32.0, 32.0, 4.0);
+        for (a, b) in new.alpha.iter().zip(&old.alpha) {
+            assert!((a - b).abs() < 1e-4);
+        }
     }
 }

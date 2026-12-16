@@ -117,6 +117,26 @@ impl Orientation {
         }
     }
 
+    /// Map a pixel coordinate `(sx, sy)` in the *source* image to `(dx, dy)` in the *oriented output*
+    /// (exact inverse of [`Self::dst_to_src_px`]).
+    #[inline]
+    pub fn src_to_dst_px(self, sx: u32, sy: u32, src_w: u32, src_h: u32) -> (u32, u32) {
+        let (out_w, out_h) = self.output_dimensions(src_w, src_h);
+        let (mut dx, mut dy) = match self.rotation_quarter_turns % 4 {
+            0 => (sx, sy),
+            1 => (src_h - 1 - sy, sx),
+            2 => (src_w - 1 - sx, src_h - 1 - sy),
+            _ => (sy, src_w - 1 - sx),
+        };
+        if self.flip_h {
+            dx = out_w - 1 - dx;
+        }
+        if self.flip_v {
+            dy = out_h - 1 - dy;
+        }
+        (dx, dy)
+    }
+
     /// Map a normalized point `(nx, ny)` in `[0, 1]^2` from *source* space to *oriented* space.
     #[inline]
     pub fn map_norm_point(self, nx: f32, ny: f32) -> (f32, f32) {
@@ -290,6 +310,26 @@ mod tests {
             assert_eq!(direct.width, seq.width);
             assert_eq!(direct.height, seq.height);
             assert_eq!(direct.data, seq.data);
+        }
+    }
+
+    #[test]
+    fn src_to_dst_px_inverts_dst_to_src_px_for_all_d4_elements() {
+        let (w, h) = (13u32, 9u32);
+        for q in 0..4u8 {
+            for fh in [false, true] {
+                for fv in [false, true] {
+                    let o = Orientation {
+                        rotation_quarter_turns: q,
+                        flip_h: fh,
+                        flip_v: fv,
+                    };
+                    for (sx, sy) in [(0, 0), (12, 0), (0, 8), (12, 8), (5, 3)] {
+                        let (dx, dy) = o.src_to_dst_px(sx, sy, w, h);
+                        assert_eq!(o.dst_to_src_px(dx, dy, w, h), (sx, sy));
+                    }
+                }
+            }
         }
     }
 

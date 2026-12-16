@@ -529,7 +529,7 @@ impl TlStackApp {
         let input_color = self.cfg.input_color;
         let (lock, cvar) = &*self.frame_loader_slot;
         if let Ok(mut guard) = lock.lock() {
-            guard.pending = Some((session_id, idx, path, input_color));
+            guard.pending = Some((session_id, idx, path, input_color, self.compute));
             cvar.notify_one();
         }
     }
@@ -642,15 +642,19 @@ impl TlStackApp {
 
         std::thread::spawn(move || {
             let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (master_dark, master_flat) = Self::build_missing_masters_and_notify(
-                    dark_cached,
-                    flat_cached,
-                    &darks,
-                    &flats,
-                    cfg.input_color,
-                    &tx,
-                )
-                .map_err(|e| e.to_string())?;
+                let (master_dark, master_flat) = cfg
+                    .compute
+                    .run_in_pool(|| {
+                        Self::build_missing_masters_and_notify(
+                            dark_cached,
+                            flat_cached,
+                            &darks,
+                            &flats,
+                            cfg.input_color,
+                            &tx,
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
                 preview_single_window_with_masters(
                     &frames,
                     center_in_enabled,
@@ -716,15 +720,19 @@ impl TlStackApp {
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
             let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (master_dark, master_flat) = Self::build_missing_masters_and_notify(
-                    dark_cached,
-                    flat_cached,
-                    &darks,
-                    &flats,
-                    cfg.input_color,
-                    &tx,
-                )
-                .map_err(|e| e.to_string())?;
+                let (master_dark, master_flat) = cfg
+                    .compute
+                    .run_in_pool(|| {
+                        Self::build_missing_masters_and_notify(
+                            dark_cached,
+                            flat_cached,
+                            &darks,
+                            &flats,
+                            cfg.input_color,
+                            &tx,
+                        )
+                    })
+                    .map_err(|e| e.to_string())?;
                 process_sequence_with_masters(
                     &frames,
                     &out_dir,
@@ -805,7 +813,8 @@ impl TlStackApp {
             match discover_frames_in_dir(&dir) {
                 Ok(frames) if !frames.is_empty() => {
                     let output_dir = dir.join("stacked_out");
-                    let cfg = preset.to_stack_config(Some(&output_dir));
+                    let mut cfg = preset.to_stack_config(Some(&output_dir));
+                    cfg.compute = self.compute;
                     if !cfg.write_sequence
                         && cfg.video_export.is_none()
                         && cfg.meteor_export.is_none()
@@ -924,7 +933,11 @@ impl TlStackApp {
                             Some(Arc::clone(d))
                         } else {
                             let built = Arc::new(
-                                build_master_dark_from_paths(&job.dark_frames, job.cfg.input_color)
+                                job.cfg
+                                    .compute
+                                    .run_in_pool(|| {
+                                        build_master_dark_from_paths(&job.dark_frames, job.cfg.input_color)
+                                    })
                                     .map_err(|e| format!("{}: {e}", job.label))?,
                             );
                             let _ = tx.send(WorkerMsg::MastersBuilt {
@@ -945,7 +958,11 @@ impl TlStackApp {
                             Some(Arc::clone(f))
                         } else {
                             let built = Arc::new(
-                                build_master_flat_from_paths(&job.flat_frames, job.cfg.input_color)
+                                job.cfg
+                                    .compute
+                                    .run_in_pool(|| {
+                                        build_master_flat_from_paths(&job.flat_frames, job.cfg.input_color)
+                                    })
                                     .map_err(|e| format!("{}: {e}", job.label))?,
                             );
                             let _ = tx.send(WorkerMsg::MastersBuilt {
@@ -1096,34 +1113,30 @@ impl TlStackApp {
         }
     }
 
-    fn get_or_build_oriented_proxy(
-        &mut self,
-        stage: StageId,
-        frame_tag: u64,
-        source: &LinearImage,
-    ) -> Arc<LinearImage> {
-        let max_dim = self.compute.effective_proxy_max_dim();
-        let orient = self.cfg.orientation;
-        let orient_key = hash_stage_key(&(stage, frame_tag, max_dim, orient));
-        if let Some(hit) = self.stage_cache.get(StageId::OrientedProxy, orient_key) {
-            return hit;
-        }
-        let base_key = hash_stage_key(&(stage, frame_tag, max_dim));
-        let base_proxy = if let Some(hit) = self.stage_cache.get(stage, base_key) {
-            hit
-        } else {
-            let ds = Arc::new(downsample_proxy(source, max_dim));
-            self.stage_cache.insert(stage, base_key, Arc::clone(&ds));
-            ds
-        };
-        let oriented = if orient.is_identity() {
-            base_proxy
-        } else {
-            Arc::new(orient.apply_to_image(&base_proxy))
-        };
-        self.stage_cache
-            .insert(StageId::OrientedProxy, orient_key, Arc::clone(&oriented));
-        oriented
+    /// Oriented proxy of the frame currently held in `current_image` (cached per image generation).
+    pub(crate) fn current_oriented_proxy(&mut self) -> Option<Arc<LinearImage>> {
+        let img = self.current_image.as_ref()?;
+        Some(oriented_proxy(
+            &mut self.stage_cache,
+            StageId::DecodedProxy,
+            self.current_image_gen,
+            self.compute.effective_proxy_max_dim(),
+            self.cfg.orientation,
+            img,
+        ))
+    }
+
+    /// Oriented proxy of the stacked preview currently held in `stacked_preview`.
+    pub(crate) fn stacked_oriented_proxy(&mut self) -> Option<Arc<LinearImage>> {
+        let stk = self.stacked_preview.as_ref()?;
+        Some(oriented_proxy(
+            &mut self.stage_cache,
+            StageId::StackedProxy,
+            self.stacked_preview_gen,
+            self.compute.effective_proxy_max_dim(),
+            self.cfg.orientation,
+            stk,
+        ))
     }
 
     pub(crate) fn rebuild_textures_if_needed(&mut self, ctx: &egui::Context) {
@@ -1132,10 +1145,8 @@ impl TlStackApp {
             let max_dim = self.compute.effective_proxy_max_dim();
             let wm_loaded = self.resolve_loaded_watermark();
             let wm_cfg = self.cfg.watermark.clone();
-            let frame_tag = hash_stage_key(&(self.session_id, self.current_frame_idx));
 
-            if let Some(img) = self.current_image.clone() {
-                let proxy = self.get_or_build_oriented_proxy(StageId::DecodedProxy, frame_tag, &img);
+            if let Some(proxy) = self.current_oriented_proxy() {
                 let (w, h, mut rgb) = proxy.to_srgb_u8_preview(max_dim, self.preview_exposure);
                 if let Some(ref wm) = wm_loaded {
                     composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg);
@@ -1147,9 +1158,7 @@ impl TlStackApp {
                     egui::TextureOptions::LINEAR,
                 ));
             }
-            if let Some(stk) = self.stacked_preview.clone() {
-                let stack_tag = hash_stage_key(&(frame_tag, stk.width, stk.height, stk.data.first().copied().unwrap_or(0)));
-                let proxy = self.get_or_build_oriented_proxy(StageId::StackedProxy, stack_tag, &stk);
+            if let Some(proxy) = self.stacked_oriented_proxy() {
                 let (w, h, mut rgb) = proxy.to_srgb_u8_preview(max_dim, self.preview_exposure);
                 if let Some(ref wm) = wm_loaded {
                     composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg);
@@ -1196,9 +1205,121 @@ impl TlStackApp {
 
 }
 
+/// Downsampled + oriented proxy of `source`, served from `cache` when possible.
+///
+/// `image_gen` identifies the pixels in `source` (it changes whenever the owning slot is
+/// reassigned), so a cached proxy is never returned for a different image. Borrows `source`
+/// instead of cloning it: a 24 MP frame is ~144 MB.
+fn oriented_proxy(
+    cache: &mut StageCache,
+    stage: StageId,
+    image_gen: u64,
+    max_dim: u32,
+    orient: Orientation,
+    source: &LinearImage,
+) -> Arc<LinearImage> {
+    let base_key = hash_stage_key(&(stage, image_gen, max_dim));
+    if orient.is_identity() {
+        if let Some(hit) = cache.get(stage, base_key) {
+            return hit;
+        }
+        let ds = Arc::new(downsample_proxy(source, max_dim));
+        cache.insert(stage, base_key, Arc::clone(&ds));
+        return ds;
+    }
+    let orient_key = hash_stage_key(&(stage, image_gen, max_dim, orient));
+    if let Some(hit) = cache.get(StageId::OrientedProxy, orient_key) {
+        return hit;
+    }
+    let base_proxy = if let Some(hit) = cache.get(stage, base_key) {
+        hit
+    } else {
+        let ds = Arc::new(downsample_proxy(source, max_dim));
+        cache.insert(stage, base_key, Arc::clone(&ds));
+        ds
+    };
+    let oriented = Arc::new(orient.apply_to_image(&base_proxy));
+    cache.insert(StageId::OrientedProxy, orient_key, Arc::clone(&oriented));
+    oriented
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn flat_image(value: u16) -> LinearImage {
+        let mut img = LinearImage::new_zeroed(8, 4);
+        img.data.fill(value);
+        img
+    }
+
+    #[test]
+    fn proxy_cache_never_serves_a_previous_frame() {
+        let mut app = TlStackApp::new_for_test();
+        app.input_frames = vec![PathBuf::from("a.tif"), PathBuf::from("b.tif")];
+        app.current_frame_idx = 0;
+        app.tx.send(WorkerMsg::FrameLoaded { session_id: app.session_id, index: 0, image: flat_image(100) }).unwrap();
+        app.poll_messages(&egui::Context::default());
+        assert_eq!(app.current_oriented_proxy().unwrap().data[0], 100);
+
+        // The user moves to frame 1; a refresh fires while frame 0 is still on screen.
+        app.current_frame_idx = 1;
+        assert_eq!(app.current_oriented_proxy().unwrap().data[0], 100);
+        // Frame 1 arrives: the proxy must show it, not the entry cached during the load.
+        app.tx.send(WorkerMsg::FrameLoaded { session_id: app.session_id, index: 1, image: flat_image(200) }).unwrap();
+        app.poll_messages(&egui::Context::default());
+        assert_eq!(app.current_oriented_proxy().unwrap().data[0], 200);
+    }
+
+    #[test]
+    fn proxy_cache_follows_a_rerun_preview_and_hits_on_orientation_change() {
+        let mut app = TlStackApp::new_for_test();
+        let preview = |v: u16| WorkerMsg::PreviewDone {
+            session_id: 1,
+            result: Ok(tlstack_core::pipeline::PreviewResult {
+                reference_image: flat_image(v),
+                stacked_image: flat_image(v + 1),
+                reference_stars: Vec::new(),
+                avg_inliers: 0,
+                avg_rms_px: 0.0,
+                alignment_failures: 0,
+                elapsed_secs: 0.0,
+            }),
+        };
+        app.tx.send(preview(10)).unwrap();
+        app.poll_messages(&egui::Context::default());
+        assert_eq!(app.current_oriented_proxy().unwrap().data[0], 10);
+        assert_eq!(app.stacked_oriented_proxy().unwrap().data[0], 11);
+
+        // Same frame, same dimensions, different pixels: both sides must update.
+        app.tx.send(preview(50)).unwrap();
+        app.poll_messages(&egui::Context::default());
+        assert_eq!(app.current_oriented_proxy().unwrap().data[0], 50);
+        assert_eq!(app.stacked_oriented_proxy().unwrap().data[0], 51);
+
+        // Rotating reuses the cached downsample (upstream is not recomputed)...
+        let before = app.stage_cache.stats();
+        app.cfg.orientation.rotate_cw();
+        let rotated = app.stacked_oriented_proxy().unwrap();
+        assert_eq!((rotated.width, rotated.height), (4, 8));
+        let after = app.stage_cache.stats();
+        assert_eq!(after.hits, before.hits + 1);
+        // ...and asking again is a pure hit on the oriented entry.
+        app.stacked_oriented_proxy().unwrap();
+        assert_eq!(app.stage_cache.stats().hits, after.hits + 1);
+        assert_eq!(app.stage_cache.stats().misses, after.misses);
+    }
+
+    #[test]
+    fn folders_added_to_queue_keep_compute_settings() {
+        let dir = temp_frames_dir("queue_compute", &["a1.png", "a2.png"]);
+        let mut app = TlStackApp::new_for_test();
+        app.compute.profile = PerformanceProfile::Eco;
+        app.compute.manual_threads = Some(2);
+        app.add_folders_to_queue(vec![dir]);
+        assert_eq!(app.batch_queue.len(), 1);
+        assert_eq!(app.batch_queue[0].cfg.compute, app.compute);
+    }
 
     #[test]
     fn preset_unmodified_after_apply() {

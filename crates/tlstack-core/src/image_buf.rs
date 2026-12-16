@@ -281,6 +281,40 @@ impl SkyMask {
         }
     }
 
+    /// Straight-line mask through pixel points `a` and `b` (any direction, extended to the mask
+    /// borders): the side containing `sky_ref` is sky, the other side ground, with a `feather_px`
+    /// transition band. Unlike [`Self::from_horizon_line`] this also represents vertical horizons
+    /// and "sky below the line", which rotated / flipped previews need.
+    pub fn from_line_through(
+        width: u32,
+        height: u32,
+        a: (f32, f32),
+        b: (f32, f32),
+        sky_ref: (f32, f32),
+        feather_px: f32,
+    ) -> Self {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+        let (nx, ny) = (-dy / len, dx / len);
+        let side = |x: f32, y: f32| (x - a.0) * nx + (y - a.1) * ny;
+        let sign = if side(sky_ref.0, sky_ref.1) >= 0.0 { 1.0 } else { -1.0 };
+        let half_f = (feather_px * 0.5).max(0.5);
+        let mut alpha = vec![0.0f32; (width as usize) * (height as usize)];
+        for y in 0..height {
+            let row_off = (y as usize) * (width as usize);
+            for x in 0..width {
+                let dist = sign * side(x as f32, y as f32);
+                let t = ((dist + half_f) / (2.0 * half_f)).clamp(0.0, 1.0);
+                alpha[row_off + x as usize] = t * t * (3.0 - 2.0 * t);
+            }
+        }
+        Self {
+            width,
+            height,
+            alpha,
+        }
+    }
+
     /// Paint a circular brush stroke (set `paint_sky = true` for sky, `false` to erase to ground).
     pub fn paint_circle(&mut self, cx: f32, cy: f32, radius: f32, hardness: f32, paint_sky: bool) {
         let r = radius.max(1.0);
@@ -472,5 +506,31 @@ impl SkyMask {
             height,
             alpha,
         })
+    }
+}
+
+#[cfg(test)]
+mod line_mask_tests {
+    use super::SkyMask;
+
+    #[test]
+    fn line_through_matches_horizon_line_for_sky_above() {
+        let a = SkyMask::from_horizon_line(40, 30, 12.0, 12.0, 4.0);
+        let b = SkyMask::from_line_through(40, 30, (0.0, 12.0), (39.0, 12.0), (20.0, 0.0), 4.0);
+        for (x, y) in a.alpha.iter().zip(&b.alpha) {
+            assert!((x - y).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn line_through_supports_vertical_horizon_and_sky_below() {
+        // Vertical horizon at x = 10 with the sky on the right.
+        let m = SkyMask::from_line_through(40, 30, (10.0, 0.0), (10.0, 29.0), (39.0, 15.0), 2.0);
+        assert_eq!(m.get(0, 15), 0.0);
+        assert_eq!(m.get(30, 15), 1.0);
+        // Horizontal horizon at y = 12 with the sky below it.
+        let m = SkyMask::from_line_through(40, 30, (0.0, 12.0), (39.0, 12.0), (20.0, 29.0), 2.0);
+        assert_eq!(m.get(20, 0), 0.0);
+        assert_eq!(m.get(20, 25), 1.0);
     }
 }
