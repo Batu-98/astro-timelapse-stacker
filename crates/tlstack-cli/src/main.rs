@@ -199,7 +199,7 @@ enum Commands {
         #[arg(long, value_enum)]
         passthrough_mode: Option<PassthroughArg>,
 
-        /// A reference frame with fewer stars than this counts as starless (default: 8)
+        /// A reference frame with fewer stars than this counts as starless (default: 4)
         #[arg(long)]
         min_stars: Option<usize>,
 
@@ -211,7 +211,7 @@ enum Commands {
         #[arg(long)]
         flicker_strength: Option<f32>,
 
-        /// Anti-flicker smoothing half-window in frames (default: 15)
+        /// Anti-flicker smoothing half-window in frames (default: 24)
         #[arg(long)]
         flicker_radius: Option<usize>,
 

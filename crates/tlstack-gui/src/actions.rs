@@ -1147,13 +1147,28 @@ impl TlStackApp {
             .sky_mask
             .as_ref()
             .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky);
+        // Hashing a full-resolution mask is too slow to repeat on every slider step.
+        if self.mask_tex_dirty {
+            self.astro_mask_key = None;
+        }
+        let mask_key = mask.map(|m| {
+            *self.astro_mask_key.get_or_insert_with(|| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (m.width, m.height).hash(&mut h);
+                for a in &m.alpha {
+                    h.write_u32(a.to_bits());
+                }
+                h.finish()
+            })
+        });
         Some(astro_oriented_proxy(
             &mut self.stage_cache,
             self.stacked_preview_gen,
             max_dim,
             self.cfg.orientation,
             stk,
-            (&self.cfg.astro, mask),
+            (&self.cfg.astro, mask, mask_key),
             &self.compute,
         ))
     }
@@ -1195,6 +1210,7 @@ impl TlStackApp {
 
         if self.mask_tex_dirty {
             self.mask_tex_dirty = false;
+            self.astro_mask_key = None;
             if let Some(mask) = &self.sky_mask {
                 let mut rgba = vec![0u8; (mask.width as usize) * (mask.height as usize) * 4];
                 for (i, &a) in mask.alpha.iter().enumerate() {
@@ -1273,12 +1289,9 @@ fn astro_oriented_proxy(
     max_dim: u32,
     orient: Orientation,
     source: &LinearImage,
-    (astro, mask): (&AstroConfig, Option<&SkyMask>),
+    (astro, mask, mask_key): (&AstroConfig, Option<&SkyMask>, Option<u64>),
     compute: &ComputeSettings,
 ) -> Arc<LinearImage> {
-    let mask_key = mask.map(|m| {
-        hash_stage_key(&(m.width, m.height, m.alpha.iter().map(|a| a.to_bits()).collect::<Vec<u32>>()))
-    });
     let astro_key = hash_stage_key(&(StageId::AstroProxy, image_gen, max_dim, astro.cache_key(), mask_key));
     let oriented_key = hash_stage_key(&(astro_key, orient));
     if !orient.is_identity() {
@@ -1434,6 +1447,7 @@ mod tests {
         // The sky mask is part of the key: masking the stars out leaves them untouched.
         app.cfg.astro.star_reduction_enabled = true;
         app.sky_mask = Some(SkyMask::empty(320, 240));
+        app.mask_tex_dirty = true;
         assert!(app.stacked_oriented_proxy().unwrap().data == plain.data);
     }
 

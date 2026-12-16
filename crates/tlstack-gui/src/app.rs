@@ -136,6 +136,9 @@ pub(crate) struct TlStackApp {
     pub(crate) sequence_meta: Option<FrameMeta>,
     /// Manual focal length / pixel pitch overrides.
     pub(crate) optics_override: OpticsOverride,
+    /// Content hash of `sky_mask` for the astro preview cache; `None` until needed and
+    /// again after every mask change.
+    pub(crate) astro_mask_key: Option<u64>,
 }
 
 impl Drop for TlStackApp {
@@ -254,6 +257,7 @@ impl TlStackApp {
             mask_untouched_undo: Vec::new(),
             sequence_meta: None,
             optics_override: OpticsOverride::default(),
+            astro_mask_key: None,
         }
     }
 

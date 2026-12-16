@@ -2199,11 +2199,38 @@ fn test_faz2_anti_flicker_removes_jitter_and_keeps_sunset_ramp() {
         img.luminance().iter().map(|&v| v as f64).sum::<f64>() / img.pixel_count() as f64
     };
     let rms = |v: &[f64]| (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt();
-    // Brightness relative to the true ramp, in log units, with the constant offset removed.
+    // High-frequency flicker: brightness relative to the true ramp, in log units, after
+    // removing whatever varies slowly over the whole sequence (a parabola). The slow part is
+    // the scene itself (stars drifting through the frame), not flicker.
     let jitter = |lumas: &[f64], ramp: &[f32]| -> f64 {
         let logs: Vec<f64> = lumas.iter().zip(ramp).map(|(l, r)| (l / *r as f64).ln()).collect();
-        let mean = logs.iter().sum::<f64>() / logs.len() as f64;
-        rms(&logs.iter().map(|v| v - mean).collect::<Vec<_>>())
+        let n = logs.len() as f64;
+        let (mut m, mut b) = ([0.0f64; 5], [0.0f64; 3]);
+        for (i, y) in logs.iter().enumerate() {
+            let t = 2.0 * i as f64 / (n - 1.0) - 1.0;
+            let mut p = 1.0;
+            for k in 0..5 {
+                m[k] += p;
+                if k < 3 {
+                    b[k] += p * y;
+                }
+                p *= t;
+            }
+        }
+        // Symmetric t: odd moments vanish, so the normal equations split.
+        let a1 = b[1] / m[2];
+        let det = m[0] * m[4] - m[2] * m[2];
+        let a0 = (b[0] * m[4] - m[2] * b[2]) / det;
+        let a2 = (m[0] * b[2] - m[2] * b[0]) / det;
+        let resid: Vec<f64> = logs
+            .iter()
+            .enumerate()
+            .map(|(i, y)| {
+                let t = 2.0 * i as f64 / (n - 1.0) - 1.0;
+                y - (a0 + a1 * t + a2 * t * t)
+            })
+            .collect();
+        rms(&resid)
     };
     let slope = |lumas: &[f64]| -> f64 {
         let n = lumas.len() as f64;
@@ -2249,6 +2276,55 @@ fn test_faz2_anti_flicker_removes_jitter_and_keeps_sunset_ramp() {
             "window {window}: sunset slope {s_true:.5} -> {s_after:.5}"
         );
     }
+
+    // The same through a real aligned stack: a starry night sequence, window of 3, sky mask.
+    let night_n = 48usize;
+    let syn = generate_synthetic_sequence(&SyntheticSceneConfig {
+        width: 240,
+        height: 160,
+        num_frames: night_n,
+        num_stars: 90,
+        rotation_per_frame_rad: 0.004,
+        satellite_frame: None,
+        num_hot_pixels: 0,
+        ..Default::default()
+    });
+    let night_ramp: Vec<f32> = (0..night_n).map(|i| 1.0 - 0.5 * i as f32 / (night_n - 1) as f32).collect();
+    let night_dir = tmp.join("night_in");
+    std::fs::create_dir_all(&night_dir).unwrap();
+    let mut night_paths = Vec::new();
+    for (i, frame) in syn.frames.iter().enumerate() {
+        let level = night_ramp[i] * (1.0 + 0.15 * uniform());
+        let mut img = frame.clone();
+        for v in img.data.iter_mut() {
+            *v = float_to_u16(*v as f32 / 65535.0 * level);
+        }
+        let p = night_dir.join(format!("img_{:03}.tif", i + 1));
+        save_image(&img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        night_paths.push(p);
+    }
+    let mut night_cfg = cfg.clone();
+    night_cfg.window_size = 3;
+    night_cfg.flicker.enabled = false;
+    let off = process_sequence(&night_paths, &tmp.join("night_off"), Some(&syn.ground_truth_mask), &[], &[], &night_cfg, None, |_| {})
+        .unwrap();
+    night_cfg.flicker.enabled = true;
+    let on = process_sequence(&night_paths, &tmp.join("night_on"), Some(&syn.ground_truth_mask), &[], &[], &night_cfg, None, |_| {})
+        .unwrap();
+    assert_eq!(on.passthrough_frames, 0, "night windows are real stacks");
+    assert!(on.avg_matched_stars > 10.0);
+    assert!(on.alignment_failures <= off.alignment_failures);
+    let before: Vec<f64> = off.output_paths.iter().map(|p| mean_luma(p)).collect();
+    let after: Vec<f64> = on.output_paths.iter().map(|p| mean_luma(p)).collect();
+    let (j0, j1) = (jitter(&before, &night_ramp), jitter(&after, &night_ramp));
+    assert!(j1 < 0.3 * j0, "aligned stack: flicker {j0:.4} -> {j1:.4} (need > 70 % reduction)");
+    // The overall fade of the stacked sequence is the same with and without anti-flicker.
+    assert!(
+        (slope(&after) / slope(&before) - 1.0).abs() < 0.05,
+        "aligned stack: ramp slope {:.5} -> {:.5}",
+        slope(&before),
+        slope(&after)
+    );
 
     // Strength 0 is the same as off.
     cfg.window_size = 1;

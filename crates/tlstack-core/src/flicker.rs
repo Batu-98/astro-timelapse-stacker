@@ -2,8 +2,8 @@
 //!
 //! A single pass cannot know the brightness of frames it has not read yet, and queueing
 //! full-resolution frames would break the bounded-RAM guarantee. So the sequence is measured
-//! first: one scalar per input frame. The scalar series is smoothed with a robust local-linear
-//! (Savitzky-Golay, degree 1) fit in the log domain, which follows a sunset / moonrise ramp and
+//! first: one scalar per input frame. The scalar series is smoothed with a robust
+//! Savitzky-Golay (local parabola) fit in the log domain, which follows a sunset / moonrise ramp and
 //! turns an abrupt exposure step into a short ramp, while frame-to-frame jitter is removed.
 //! Each frame then receives one gain, applied in place right after decoding, so alignment,
 //! stacking and every later stage already see a flicker-free sequence.
@@ -29,7 +29,7 @@ impl Default for FlickerConfig {
         Self {
             enabled: false,
             strength: 1.0,
-            radius_frames: 15,
+            radius_frames: 24,
         }
     }
 }
@@ -125,9 +125,11 @@ fn bayer_block_luma(b: &BayerImage, x: u32, y: u32) -> f32 {
     (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]).clamp(0.0, 1.0)
 }
 
-/// Smooth a positive series with a robust local-linear fit of half-width `radius` in the log
-/// domain. Near the ends the window is shifted rather than truncated, so the first and last
-/// frames are smoothed over as many neighbours as the middle ones.
+/// Smooth a positive series with a robust Savitzky-Golay fit (local parabola, half-width
+/// `radius`) in the log domain. A parabola follows a curved ramp without lagging it, which a
+/// moving average or a local line does not. Near the ends the window is shifted rather than
+/// truncated, so the first and last frames are smoothed over as many neighbours as the
+/// middle ones.
 pub fn smooth_luma_series(values: &[f32], radius: usize) -> Vec<f32> {
     let n = values.len();
     if n < 3 || radius == 0 {
@@ -143,24 +145,38 @@ pub fn smooth_luma_series(values: &[f32], radius: usize) -> Vec<f32> {
         (0..n)
             .map(|i| {
                 let lo = i.saturating_sub(radius).min(n - span);
-                let (mut sw, mut st, mut stt, mut sy, mut sty) = (0.0, 0.0, 0.0, 0.0, 0.0);
+                // Weighted moments of t^k and t^k * y, with t scaled to about [-1, 1].
+                let mut m = [0.0f64; 5];
+                let mut b = [0.0f64; 3];
                 for (j, &yv) in logs.iter().enumerate().skip(lo).take(span) {
                     let wgt = weights.map_or(1.0, |w| w[j]);
-                    let t = j as f64 - i as f64;
-                    sw += wgt;
-                    st += wgt * t;
-                    stt += wgt * t * t;
-                    sy += wgt * yv;
-                    sty += wgt * t * yv;
+                    let t = (j as f64 - i as f64) / radius as f64;
+                    let mut p = wgt;
+                    for (k, mk) in m.iter_mut().enumerate() {
+                        *mk += p;
+                        if k < 3 {
+                            b[k] += p * yv;
+                        }
+                        p *= t;
+                    }
                 }
-                let det = sw * stt - st * st;
-                if sw <= 1e-9 {
-                    logs[i]
-                } else if det.abs() < 1e-9 {
-                    sy / sw
+                if m[0] <= 1e-9 {
+                    return logs[i];
+                }
+                // Value at t = 0 of the least-squares parabola (Cramer's rule), falling back
+                // to a line and then to the mean when too few points carry weight.
+                let det2 = m[0] * (m[2] * m[4] - m[3] * m[3]) - m[1] * (m[1] * m[4] - m[2] * m[3])
+                    + m[2] * (m[1] * m[3] - m[2] * m[2]);
+                if det2.abs() > 1e-9 * m[0].powi(3) {
+                    return (b[0] * (m[2] * m[4] - m[3] * m[3]) - m[1] * (b[1] * m[4] - m[3] * b[2])
+                        + m[2] * (b[1] * m[3] - m[2] * b[2]))
+                        / det2;
+                }
+                let det1 = m[0] * m[2] - m[1] * m[1];
+                if det1.abs() > 1e-9 * m[0].powi(2) {
+                    (m[2] * b[0] - m[1] * b[1]) / det1
                 } else {
-                    // Value of the fitted line at t = 0.
-                    (stt * sy - st * sty) / det
+                    b[0] / m[0]
                 }
             })
             .collect()
@@ -283,6 +299,36 @@ mod tests {
         let gains = deflicker_gains(&series, &FlickerConfig { enabled: true, ..Default::default() });
         assert!((gains[29] - 1.0).abs() < 0.01 && (gains[31] - 1.0).abs() < 0.01);
         assert!(gains[30] < 0.6, "the flash frame itself is pulled down: {}", gains[30]);
+    }
+
+    #[test]
+    fn an_exposure_step_becomes_a_gradual_ramp() {
+        // A +1/3 stop step in the middle of a steady sequence with 2 % jitter.
+        let n = 200;
+        let step = 2f32.powf(1.0 / 3.0);
+        let measured: Vec<f32> = jitter(n)
+            .iter()
+            .enumerate()
+            .map(|(i, j)| 0.2 * if i >= n / 2 { step } else { 1.0 } * (1.0 + 0.02 * j))
+            .collect();
+        let gains = deflicker_gains(&measured, &FlickerConfig { enabled: true, ..Default::default() });
+        let corrected: Vec<f32> = measured.iter().zip(&gains).map(|(m, g)| m * g).collect();
+        let max_jump = |v: &[f32]| {
+            v.windows(2).map(|p| (p[1] / p[0]).ln().abs()).fold(0.0f32, f32::max)
+        };
+        let step_ln = step.ln();
+        assert!(max_jump(&measured) > 0.8 * step_ln, "the input really has the step");
+        assert!(
+            max_jump(&corrected) < 0.2 * step_ln,
+            "step {step_ln:.3} must be spread out, largest remaining jump {:.3}",
+            max_jump(&corrected)
+        );
+        // Far from the step the level is untouched: both plateaus keep their brightness.
+        let level = |v: &[f32], range: std::ops::Range<usize>| {
+            v[range.clone()].iter().sum::<f32>() / range.len() as f32
+        };
+        assert!((level(&corrected, 10..60) / 0.2 - 1.0).abs() < 0.01);
+        assert!((level(&corrected, 140..190) / (0.2 * step) - 1.0).abs() < 0.01);
     }
 
     #[test]
