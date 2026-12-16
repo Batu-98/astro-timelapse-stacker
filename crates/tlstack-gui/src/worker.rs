@@ -148,7 +148,6 @@ impl TlStackApp {
                             res.elapsed_secs, res.avg_inliers, res.avg_rms_px
                         )
                     };
-                    self.status_line = self.preview_stats.clone();
                 }
                 WorkerMsg::PreviewDone {
                     session_id,
@@ -156,7 +155,7 @@ impl TlStackApp {
                 } => {
                     self.is_previewing = false;
                     if session_id == self.session_id {
-                        self.status_line = format!("Preview error: {e}");
+                        self.notify(ToastKind::Error, format!("Preview error: {e}"));
                     }
                 }
                 WorkerMsg::BatchProgress(p) => {
@@ -248,12 +247,14 @@ impl TlStackApp {
                             meteor_part
                         )
                     };
-                    self.status_line = summary.clone();
-                    self.last_run_banner = Some(RunBanner::BatchSuccess {
-                        output_dir,
-                        summary,
-                        had_warnings: report.alignment_failures > 0,
-                    });
+                    let kind = if report.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
+                    let mut actions = Vec::new();
+                    if !output_dir.as_os_str().is_empty() {
+                        actions.push(ToastAction::OpenFolder(output_dir));
+                    }
+                    actions.push(ToastAction::NewSession);
+                    self.status_line.clear();
+                    self.notify_with(kind, summary, actions);
                 }
                 WorkerMsg::BatchDone {
                     output_dir: _,
@@ -264,8 +265,8 @@ impl TlStackApp {
                     self.progress = None;
                     self.queue_progress_frac = None;
                     let msg = format!("Batch stopped: {e}");
-                    self.status_line = msg.clone();
-                    self.last_run_banner = Some(RunBanner::Error(msg));
+                    self.status_line.clear();
+                    self.notify(ToastKind::Error, msg);
                 }
                 WorkerMsg::QueueProgress {
                     job_idx,
@@ -338,11 +339,9 @@ impl TlStackApp {
                         skip_part,
                         meteor_part
                     );
-                    self.status_line = summary.clone();
-                    self.last_run_banner = Some(RunBanner::QueueSuccess {
-                        summary,
-                        had_warnings: sum.alignment_failures > 0,
-                    });
+                    let kind = if sum.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
+                    self.status_line.clear();
+                    self.notify_with(kind, summary, vec![ToastAction::NewSession]);
                 }
                 WorkerMsg::QueueDone(Err(e)) => {
                     self.is_batch_running = false;
@@ -350,18 +349,18 @@ impl TlStackApp {
                     self.progress = None;
                     self.queue_progress_frac = None;
                     let msg = format!("Queue stopped: {e}");
-                    self.status_line = msg.clone();
-                    self.last_run_banner = Some(RunBanner::Error(msg));
+                    self.status_line.clear();
+                    self.notify(ToastKind::Error, msg);
                 }
                 WorkerMsg::DemoGenerated(Ok(dir)) => {
                     self.load_input_dir(dir);
                 }
                 WorkerMsg::DemoGenerated(Err(e)) => {
-                    self.status_line = format!("Demo generation failed: {e}");
+                    self.notify(ToastKind::Error, format!("Demo generation failed: {e}"));
                 }
                 WorkerMsg::Error(e) => {
                     self.is_loading_frame = false;
-                    self.status_line = e;
+                    self.notify(ToastKind::Error, e);
                 }
             }
         }

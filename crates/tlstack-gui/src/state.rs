@@ -46,20 +46,6 @@ pub(crate) enum PreviewViewMode {
 }
 
 #[derive(Clone)]
-pub(crate) enum RunBanner {
-    BatchSuccess {
-        output_dir: PathBuf,
-        summary: String,
-        had_warnings: bool,
-    },
-    QueueSuccess {
-        summary: String,
-        had_warnings: bool,
-    },
-    Error(String),
-}
-
-#[derive(Clone)]
 pub(crate) struct BatchJob {
     pub(crate) label: String,
     pub(crate) input_dir: PathBuf,

@@ -87,7 +87,9 @@ pub(crate) struct TlStackApp {
     pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
     pub(crate) progress: Option<ProgressUpdate>,
     pub(crate) queue_progress_frac: Option<f32>,
-    pub(crate) last_run_banner: Option<RunBanner>,
+    pub(crate) toasts: crate::ui::toast::ToastQueue,
+    /// `ctx.input(|i| i.time)` cached at the start of each frame (toast timestamps).
+    pub(crate) now: f64,
     pub(crate) last_mem_poll: Instant,
     pub(crate) cached_mem: Option<ProcessMemoryMb>,
     pub(crate) status_line: String,
@@ -193,10 +195,11 @@ impl TlStackApp {
             cancel_flag: None,
             progress: None,
             queue_progress_frac: None,
-            last_run_banner: None,
+            toasts: Default::default(),
+            now: 0.0,
             last_mem_poll: Instant::now() - Duration::from_secs(5),
             cached_mem: process_memory_mb(),
-            status_line: "Drop a folder of RAW/TIFF/PNG frames or click 'Open Input Folder' (or 'Generate Demo').".into(),
+            status_line: String::new(),
             theme: crate::ui::theme::ThemeChoice::System,
             baseline_preset: StackPreset::default(),
             show_shortcuts: false,
@@ -274,6 +277,8 @@ impl eframe::App for TlStackApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.now = ctx.input(|i| i.time);
+        self.toasts.prune(self.now);
         self.poll_messages(ctx);
         if self.last_mem_poll.elapsed() >= Duration::from_millis(500) {
             self.last_mem_poll = Instant::now();
@@ -304,7 +309,9 @@ impl eframe::App for TlStackApp {
         self.show_frames_panel(ctx);
         self.show_bottom_bar(ctx);
         self.show_viewport_toolbar(ctx);
+        let canvas_rect = ctx.available_rect();
         self.show_canvas(ctx);
+        self.show_toast_layer(ctx, canvas_rect);
         #[cfg(debug_assertions)]
         crate::ui::gallery::show(ctx);
     }

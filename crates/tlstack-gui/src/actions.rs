@@ -116,9 +116,9 @@ impl TlStackApp {
             match StackPreset::load_from_file(&path) {
                 Ok(p) => {
                     self.apply_stack_preset(&p);
-                    self.status_line = format!("Loaded preset '{}' from {}", self.selected_preset_name, path.display());
+                    self.notify(ToastKind::Success, format!("Loaded preset '{}' from {}", self.selected_preset_name, path.display()));
                 }
-                Err(e) => self.status_line = format!("Failed loading preset: {e}"),
+                Err(e) => self.notify(ToastKind::Error, format!("Failed loading preset: {e}")),
             }
         }
     }
@@ -133,9 +133,9 @@ impl TlStackApp {
             match self.to_stack_preset().save_to_file(&path) {
                 Ok(()) => {
                     self.baseline_preset = self.to_stack_preset();
-                    self.status_line = format!("Saved preset to {}", path.display());
+                    self.notify(ToastKind::Success, format!("Saved preset to {}", path.display()));
                 }
-                Err(e) => self.status_line = format!("Failed saving preset: {e}"),
+                Err(e) => self.notify(ToastKind::Error, format!("Failed saving preset: {e}")),
             }
         }
     }
@@ -158,12 +158,41 @@ impl TlStackApp {
     pub(crate) fn open_output_folder(&mut self) {
         if let Some(dir) = self.output_dir.clone() {
             if let Err(e) = open_in_file_manager(&dir) {
-                self.status_line = e;
+                self.notify(ToastKind::Error, e);
             }
         }
     }
 
     /// True when the current settings differ from the last applied preset.
+    /// One-off message for the user (auto-dismissing info/success, sticky warning/error).
+    pub(crate) fn notify(&mut self, kind: ToastKind, text: impl Into<String>) {
+        self.notify_with(kind, text, Vec::new());
+    }
+
+    pub(crate) fn notify_with(&mut self, kind: ToastKind, text: impl Into<String>, actions: Vec<ToastAction>) {
+        self.toasts.push(kind, text.into(), actions, self.now);
+    }
+
+    /// Draws toasts over the canvas and runs the action link the user clicked.
+    pub(crate) fn show_toast_layer(&mut self, ctx: &egui::Context, rect: egui::Rect) {
+        if self.toasts.visible().is_empty() {
+            return;
+        }
+        if self.toasts.has_transient() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        let mut ui = egui::Ui::new(ctx.clone(), egui::Id::new("toast_layer"), egui::UiBuilder::new().max_rect(rect));
+        match crate::ui::toast::show_toasts(&mut ui, &mut self.toasts, rect) {
+            Some(ToastAction::OpenFolder(dir)) => {
+                if let Err(e) = open_in_file_manager(&dir) {
+                    self.notify(ToastKind::Error, e);
+                }
+            }
+            Some(ToastAction::NewSession) => self.new_session(),
+            None => {}
+        }
+    }
+
     pub(crate) fn preset_is_modified(&self) -> bool {
         self.to_stack_preset() != self.baseline_preset
     }
@@ -192,7 +221,7 @@ impl TlStackApp {
 
     pub(crate) fn new_session(&mut self) {
         if self.is_batch_running || self.is_previewing {
-            self.status_line = "Wait for current job to finish or cancel it before starting a new session.".into();
+            self.notify(ToastKind::Info, "Wait for current job to finish or cancel it before starting a new session.");
             return;
         }
         self.session_id = self.session_id.wrapping_add(1);
@@ -233,8 +262,7 @@ impl TlStackApp {
         self.is_loading_frame = false;
         self.progress = None;
         self.queue_progress_frac = None;
-        self.last_run_banner = None;
-        self.status_line = "Started a new session. Drop a folder or click 'Open Input Folder'.".into();
+        self.notify(ToastKind::Info, "Started a new session. Drop a folder or click 'Open Input Folder'.");
     }
 
     pub(crate) fn reset_settings_to_defaults(&mut self) {
@@ -249,7 +277,7 @@ impl TlStackApp {
         self.show_mask_overlay = true;
         self.brush_radius_norm = 0.05;
         self.textures_dirty = true;
-        self.status_line = "Reset stacking and preview settings to defaults.".into();
+        self.notify(ToastKind::Info, "Reset stacking and preview settings to defaults.");
     }
 
     pub(crate) fn push_mask_undo(&mut self) {
@@ -273,10 +301,10 @@ impl TlStackApp {
                 self.mask_untouched = untouched;
             }
             self.mask_tex_dirty = true;
-            self.status_line = format!(
+            self.notify(ToastKind::Info, format!(
                 "Undid sky mask edit ({} undo step(s) left).",
                 self.mask_undo_stack.len()
-            );
+            ));
         }
     }
 
@@ -346,7 +374,7 @@ impl TlStackApp {
         match discover_frames_in_dir(&dir) {
             Ok(frames) if !frames.is_empty() => {
                 self.session_id = self.session_id.wrapping_add(1);
-                self.status_line = format!("Loaded {} frames from {}", frames.len(), dir.display());
+                self.notify(ToastKind::Success, format!("Loaded {} frames from {}", frames.len(), dir.display()));
                 if self.output_dir.is_none() || self.output_dir_is_auto {
                     self.output_dir = Some(dir.join("stacked_out"));
                     self.output_dir_is_auto = true;
@@ -363,8 +391,7 @@ impl TlStackApp {
                         Err(e) => {
                             self.sky_mask = None;
                             self.mask_untouched = true;
-                            self.status_line =
-                                format!("Loaded {} frames, but failed loading sky_mask.png: {e}", frames.len());
+                            self.notify(ToastKind::Error, format!("Loaded {} frames, but failed loading sky_mask.png: {e}", frames.len()));
                         }
                     }
                 } else {
@@ -390,19 +417,18 @@ impl TlStackApp {
                 self.preview_stars.clear();
                 self.progress = None;
                 self.queue_progress_frac = None;
-                self.last_run_banner = None;
-                self.zoom = 1.0;
+                        self.zoom = 1.0;
                 self.pan = egui::Vec2::ZERO;
                 self.request_load_frame(self.current_frame_idx);
             }
             Ok(_) => {
-                self.status_line = format!(
+                self.notify(ToastKind::Info, format!(
                     "No supported RAW/TIFF/PNG/JPEG images found in {}",
                     dir.display()
-                );
+                ));
             }
             Err(e) => {
-                self.status_line = format!("Error reading directory: {e}");
+                self.notify(ToastKind::Error, format!("Error reading directory: {e}"));
             }
         }
     }
@@ -514,7 +540,7 @@ impl TlStackApp {
             .filter_map(|(i, (p, &en))| if en { Some((i, p.clone())) } else { None })
             .collect();
         if enabled_pairs.is_empty() {
-            self.status_line = "No frames enabled. Enable frames in the Frames list first.".into();
+            self.notify(ToastKind::Info, "No frames enabled. Enable frames in the Frames list first.");
             return;
         }
         let center_in_enabled = enabled_pairs
@@ -526,11 +552,11 @@ impl TlStackApp {
         let frames: Vec<PathBuf> = enabled_pairs.into_iter().map(|(_, p)| p).collect();
 
         self.is_previewing = true;
-        self.status_line = format!(
+        self.notify(ToastKind::Info, format!(
             "Stacking preview window (N={}) around frame {}...",
             self.cfg.window_size,
             self.current_frame_idx + 1
-        );
+        ));
         let session_id = self.session_id;
         let mask = self.sky_mask.clone();
         let cfg = self.build_effective_config();
@@ -577,7 +603,7 @@ impl TlStackApp {
         }
         let frames = self.enabled_frames();
         if frames.is_empty() {
-            self.status_line = "No frames enabled. Enable frames in the Frames list first.".into();
+            self.notify(ToastKind::Info, "No frames enabled. Enable frames in the Frames list first.");
             return;
         }
         let needs_out = self.cfg.write_sequence
@@ -586,7 +612,7 @@ impl TlStackApp {
         let out_dir = match &self.output_dir {
             Some(d) => d.clone(),
             None if needs_out => {
-                self.status_line = "Please select an output folder first.".into();
+                self.notify(ToastKind::Info, "Please select an output folder first.");
                 return;
             }
             None => PathBuf::new(),
@@ -602,7 +628,6 @@ impl TlStackApp {
         self.is_batch_running = true;
         self.progress = None;
         self.queue_progress_frac = None;
-        self.last_run_banner = None;
         self.status_line = format!("Starting batch stacking ({} active frames)...", frames.len());
 
         let mask = self.sky_mask.clone();
@@ -652,11 +677,11 @@ impl TlStackApp {
     pub(crate) fn add_current_to_queue(&mut self) {
         let active_frames = self.enabled_frames();
         if active_frames.is_empty() {
-            self.status_line = "Load and enable at least one frame before queueing.".into();
+            self.notify(ToastKind::Info, "Load and enable at least one frame before queueing.");
             return;
         }
         let Some(input_dir) = self.input_dir.clone() else {
-            self.status_line = "No input folder selected.".into();
+            self.notify(ToastKind::Info, "No input folder selected.");
             return;
         };
         let output_dir = self
@@ -665,9 +690,8 @@ impl TlStackApp {
             .unwrap_or_else(|| input_dir.join("stacked_out"));
         let cfg = self.build_effective_config_for_output(Some(&output_dir));
         if !cfg.write_sequence && cfg.video_export.is_none() && cfg.meteor_export.is_none() {
-            self.status_line =
-                "Enable image sequence, video export, or meteor TIFF export before queueing."
-                    .into();
+            self.notify(ToastKind::Info, "Enable image sequence, video export, or meteor TIFF export before queueing."
+                    );
             return;
         }
         let label = input_dir
@@ -687,12 +711,12 @@ impl TlStackApp {
             sky_mask: self.sky_mask.clone(),
             cfg,
         });
-        self.status_line = format!(
+        self.notify(ToastKind::Info, format!(
             "Added '{}' ({} frames) to batch queue ({} queued).",
             label,
             frame_count,
             self.batch_queue.len()
-        );
+        ));
     }
 
     pub(crate) fn add_folders_to_queue(&mut self, dirs: Vec<PathBuf>) {
@@ -708,9 +732,8 @@ impl TlStackApp {
                         && cfg.video_export.is_none()
                         && cfg.meteor_export.is_none()
                     {
-                        self.status_line =
-                            "Enable image sequence, video export, or meteor TIFF export before queueing."
-                                .into();
+                        self.notify(ToastKind::Info, "Enable image sequence, video export, or meteor TIFF export before queueing."
+                                );
                         return;
                     }
                     let auto_mask = dir.join("sky_mask.png");
@@ -718,10 +741,10 @@ impl TlStackApp {
                         match SkyMask::load_png(&auto_mask) {
                             Ok(m) => Some(m),
                             Err(e) => {
-                                self.status_line = format!(
+                                self.notify(ToastKind::Error, format!(
                                     "Warning: failed loading {}: {e}",
                                     auto_mask.display()
-                                );
+                                ));
                                 None
                             }
                         }
@@ -751,7 +774,7 @@ impl TlStackApp {
                 }
             }
         }
-        self.status_line = if skipped > 0 {
+        let msg = if skipped > 0 {
             format!(
                 "Added {} folder(s) to queue (skipped {} empty/unreadable); total {}.",
                 added,
@@ -765,6 +788,7 @@ impl TlStackApp {
                 self.batch_queue.len()
             )
         };
+        self.notify(ToastKind::Info, msg);
     }
 
     pub(crate) fn start_batch_queue(&mut self) {
@@ -777,7 +801,6 @@ impl TlStackApp {
         self.is_batch_running = true;
         self.progress = None;
         self.queue_progress_frac = Some(0.0);
-        self.last_run_banner = None;
         self.status_line = format!("Starting batch queue ({} job(s))...", jobs.len());
 
         let seed_dark = self
@@ -908,7 +931,7 @@ impl TlStackApp {
     }
 
     pub(crate) fn start_generate_demo(&mut self, dir: PathBuf) {
-        self.status_line = format!("Generating synthetic demo sequence in {}...", dir.display());
+        self.notify(ToastKind::Info, format!("Generating synthetic demo sequence in {}...", dir.display()));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

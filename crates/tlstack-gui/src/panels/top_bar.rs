@@ -50,7 +50,7 @@ impl TlStackApp {
                     });
                 if let Some(preset) = picked {
                     self.apply_stack_preset(&preset);
-                    self.status_line = format!("Applied preset: {}", preset.name);
+                    self.notify(ToastKind::Success, format!("Applied preset: {}", preset.name));
                 }
                 if self.preset_is_modified() {
                     ui.label(RichText::new(format!("{} modified", ph::DOT_OUTLINE)).small().color(p.warn))
@@ -166,12 +166,12 @@ impl TlStackApp {
         if menu_item(ui, ph::BOOK_OPEN, "How Sliding-Window Stacking Works", "", true) {
             let url = format!("{REPO_URL}#how-does-sliding-window-stacking-work-the-simple-version");
             if let Err(e) = open_url(&url) {
-                self.status_line = e;
+                self.notify(ToastKind::Error, e);
             }
         }
         if menu_item(ui, ph::GITHUB_LOGO, "GitHub / Report an Issue", "", true) {
             if let Err(e) = open_url(&format!("{REPO_URL}/issues")) {
-                self.status_line = e;
+                self.notify(ToastKind::Error, e);
             }
         }
         ui.separator();

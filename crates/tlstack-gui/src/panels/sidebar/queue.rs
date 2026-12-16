@@ -65,7 +65,7 @@ impl TlStackApp {
                 && ui.button(label(ph::TRASH, "Clear")).clicked()
             {
                 self.batch_queue.clear();
-                self.status_line = "Cleared batch queue.".into();
+                self.notify(ToastKind::Info, "Cleared batch queue.");
             }
         });
     }

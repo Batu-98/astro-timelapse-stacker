@@ -74,9 +74,9 @@ impl TlStackApp {
                             self.push_mask_undo();
                             self.sky_mask = Some(m);
                             self.mask_tex_dirty = true;
-                            self.status_line = format!("Loaded sky mask from {}", p.display());
+                            self.notify(ToastKind::Success, format!("Loaded sky mask from {}", p.display()));
                         }
-                        Err(e) => self.status_line = format!("Failed loading sky mask: {e}"),
+                        Err(e) => self.notify(ToastKind::Error, format!("Failed loading sky mask: {e}")),
                     }
                 }
             }
@@ -90,10 +90,10 @@ impl TlStackApp {
             {
                 if let Some(m) = &self.sky_mask {
                     if let Some(p) = rfd::FileDialog::new().set_file_name("sky_mask.png").save_file() {
-                        self.status_line = match m.save_png(&p) {
-                            Ok(()) => format!("Saved sky mask to {}", p.display()),
-                            Err(e) => format!("Failed saving sky mask: {e}"),
-                        };
+                        match m.save_png(&p) {
+                            Ok(()) => self.notify(ToastKind::Success, format!("Saved sky mask to {}", p.display())),
+                            Err(e) => self.notify(ToastKind::Error, format!("Failed saving sky mask: {e}")),
+                        }
                     }
                 }
             }

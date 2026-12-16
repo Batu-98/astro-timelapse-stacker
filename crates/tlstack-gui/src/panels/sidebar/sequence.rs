@@ -17,7 +17,7 @@ impl TlStackApp {
         if chip.reveal {
             if let Some(dir) = self.input_dir.clone() {
                 if let Err(e) = open_in_file_manager(&dir) {
-                    self.status_line = e;
+                    self.notify(ToastKind::Error, e);
                 }
             }
         }
@@ -116,7 +116,7 @@ impl TlStackApp {
         };
         match discover_frames_in_dir(&dir) {
             Ok(fs) if !fs.is_empty() => {
-                self.status_line = format!("Loaded {} {kind} frame(s) from {}", fs.len(), dir.display());
+                self.notify(ToastKind::Success, format!("Loaded {} {kind} frame(s) from {}", fs.len(), dir.display()));
                 if dark {
                     self.dark_frames = fs;
                     self.dark_dir = Some(dir);
@@ -129,8 +129,8 @@ impl TlStackApp {
                     self.cached_master_flat = None;
                 }
             }
-            Ok(_) => self.status_line = format!("No supported {kind} frames found in {}", dir.display()),
-            Err(e) => self.status_line = format!("Error reading {kind}s folder: {e}"),
+            Ok(_) => self.notify(ToastKind::Info, format!("No supported {kind} frames found in {}", dir.display())),
+            Err(e) => self.notify(ToastKind::Error, format!("Error reading {kind}s folder: {e}")),
         }
     }
 
