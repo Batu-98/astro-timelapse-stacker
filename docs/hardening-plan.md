@@ -37,6 +37,10 @@ güncellenir.
 CI "kod bozulmadı" sorusunu yanıtlar. "Gerçek veride doğru ve hızlı" sorusu faz sonu
 yerel kontrolünde kalır.
 
+Rust sürümü iş akışında sabitlenmiştir (1.100.1); yeni bir kararlı sürüm yeni clippy
+uyarıları getirebildiği için sürüm, gerekiyorsa lint düzeltmeleriyle birlikte bilinçli
+olarak yükseltilir.
+
 **Açık nokta:** GPU testlerinin koşucuda hangi yola girdiği (CPU fallback mı, yazılım
 adaptörü mü) ilk koşumda görülecek ve buraya yazılacak.
 
@@ -47,8 +51,10 @@ adaptörü mü) ilk koşumda görülecek ve buraya yazılacak.
 - `THIRD_PARTY_NOTICES.md`, `tools/third_party_notices.py` ile `Cargo.lock`'tan üretilir;
   CI güncelliğini denetler. Bağımlılık değişince betik yeniden çalıştırılır.
 - Dökümün özeti (477 crate): tamamı MIT / Apache-2.0 / BSD / Zlib / Unicode-3.0 türü
-  izin verici lisanslar; tek istisna `rawler` (LGPL-2.1). Uygulamanın kaynağı açık
-  olduğu için yeniden bağlama koşulu karşılanıyor.
+  izin verici lisanslar; tek istisna `rawler` (LGPL-2.1). Yeniden bağlama koşulu için
+  yaklaşım: uygulamanın tüm kaynağı açık ve `cargo build` ile yeniden derlenebiliyor.
+  **Yapılacak:** İkili sürüm paketlerine LGPL-2.1 metni ve `THIRD_PARTY_NOTICES.md`
+  eklenmeli (henüz bir sürüm paketleme adımı yok).
 - **Gaia veri lisansı teyit edildi (2026-12-17, ESA sayfaları):** CC BY-NC 3.0 IGO,
   kredi satırı "ESA, Gaia DPAC". ESA koşulları, doğrudan veya dolaylı mali kazanç
   sağlayan her kullanımdan önce `data.licences@esa.int` adresinden izin istenmesini
