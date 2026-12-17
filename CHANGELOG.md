@@ -4,6 +4,22 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-12-17
+
+### Added
+- Program Settings ▸ **Sky / Ground Mask Overlay**: tint opacity, tint colour, and *Paint ground instead of sky* (the brush then adds ground and the eraser removes it; the mask itself and its saved PNG are unchanged).
+- Blue star window and taskbar icon (replaces the default `e`).
+
+### Changed
+- The sky mask tint is much fainter by default (14 % instead of 33 %), so the photo stays readable while painting.
+- Astro stage on the CPU: star colour calibration and star shape correction now run in parallel. Output is bit-identical to `v0.5.1`; per-frame time of all five astro tools on a 24 MP frame went from about 1.25 s to 0.52 s.
+
+### Fixed
+- Sidebar card titles looked smeared in the light theme (faux-bold drew the title twice, 0.35 px apart); they are now drawn once in the light theme.
+
+### Documentation
+- `docs/hardening-plan.md`: real-data results (TL01 NEF tests, Lightroom `.xmp` import on a Nikon Z6_2 sequence) and the astro profiling; ticked items in `docs/manual-test-checklist.md`.
+
 ## [0.5.1] — 2026-12-17
 
 ### Fixed
