@@ -160,24 +160,26 @@ impl TlStackApp {
                                                 Some(sz) => format!("#{} — {name} ({sz})", idx + 1),
                                                 None => format!("#{} — {name}", idx + 1),
                                             };
-                                            if is_ref {
-                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                    ui.label(egui::RichText::new("REF").small().strong().color(p.accent))
-                                                        .on_hover_text("Alignment reference of the preview window");
-                                                    if ui
-                                                        .add(egui::Label::new(egui::RichText::new(name).color(name_col)).truncate().sense(egui::Sense::click()))
-                                                        .on_hover_text(&hover)
-                                                        .clicked()
-                                                    {
-                                                        clicked_frame = Some(idx);
-                                                    }
-                                                });
-                                            } else if ui
-                                                .add(egui::Label::new(egui::RichText::new(name).color(name_col)).truncate().sense(egui::Sense::click()))
-                                                .on_hover_text(&hover)
-                                                .clicked()
-                                            {
+                                            // The name stays left-aligned like every other row; the REF badge
+                                            // follows it, so the name is cut short to leave room for the badge.
+                                            let badge_w = if is_ref { 34.0 } else { 0.0 };
+                                            let name_w = (ui.available_width() - badge_w).max(20.0);
+                                            let name_resp = ui
+                                                .scope(|ui| {
+                                                    ui.set_max_width(name_w);
+                                                    ui.add(
+                                                        egui::Label::new(egui::RichText::new(name).color(name_col))
+                                                            .truncate()
+                                                            .sense(egui::Sense::click()),
+                                                    )
+                                                })
+                                                .inner;
+                                            if name_resp.on_hover_text(&hover).clicked() {
                                                 clicked_frame = Some(idx);
+                                            }
+                                            if is_ref {
+                                                ui.label(egui::RichText::new("REF").small().strong().color(p.accent))
+                                                    .on_hover_text("Alignment reference of the preview window");
                                             }
                                         });
                                     });
