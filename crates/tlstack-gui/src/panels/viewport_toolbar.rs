@@ -179,7 +179,10 @@ impl TlStackApp {
 
     /// Floating mask tools over the canvas, shown while the Freeze Ground card is open.
     pub(crate) fn show_mask_toolbar(&mut self, ui: &mut egui::Ui, canvas_rect: egui::Rect) {
-        if self.open_section != Some(Section::Mask) || self.cfg.stack.ground_mode == GroundMode::AllSky {
+        // The toolbar sits on the foreground layer, above every window, so it is hidden while a
+        // window (Settings, Shortcuts, About) is open instead of drawing over it.
+        let window_open = self.show_settings || self.show_shortcuts || self.show_about;
+        if window_open || self.open_section != Some(Section::Mask) || self.cfg.stack.ground_mode == GroundMode::AllSky {
             return;
         }
         let p = palette(ui.visuals());
