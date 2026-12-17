@@ -38,7 +38,8 @@ jobs:
         run: cargo test --release --workspace --locked
       # Shows whether the GPU parity tests ran on an adapter or were skipped on this runner.
       - name: GPU adapter used by the tests
-        run: cargo test --release -p tlstack-core --lib --locked gpu_adapter_report -- --nocapture
+        # --workspace keeps the feature set of the Test step, so nothing is rebuilt.
+        run: cargo test --release --workspace --locked gpu_adapter_report -- --nocapture
       - name: Build
         run: cargo build --release --workspace --locked
       - name: Third-party notices are up to date

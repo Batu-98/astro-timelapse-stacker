@@ -6,7 +6,7 @@ step finishes.
 
 | # | Step | Depends on | Status |
 | :-: | :--- | :--- | :--- |
-| 1 | CI workflow | — | Running; first run green (PR #14, 15 min 53 s with a cold cache) |
+| 1 | CI workflow | — | Done; green in PR #14 (about 14–16 min per run) |
 | 2 | Licence hygiene (`THIRD_PARTY_NOTICES`, Gaia check) | — | Done |
 | 3 | Manual GUI session | Maintainer + a real sequence | Waiting |
 | 4 | Real data (`tests/TL01`, Lightroom `.xmp`) | Maintainer's files | Waiting |
@@ -31,7 +31,7 @@ step finishes.
 | Unit, integration and GUI tests | Yes | Synthetic data, no display needed |
 | Real NEF tests on `tests/TL01` (3 tests) | No | ~596 MB of data is not in the repository; `#[ignore]` |
 | Interactive-speed budgets (e.g. slider < 40 ms) | Measured, not enforced | Timing is uneven on shared runners; with `CI` set the times are only printed |
-| GPU parity tests | Run, but do not prove the GPU path | The runner has no real GPU; they fall back to CPU or use a software adapter |
+| GPU parity tests | Skipped | The runner has no real GPU; its software adapter is rejected, so the tests return early |
 | TL01 speed comparison, manual GUI session | No | Depend on hardware and a person; done locally at the end of a phase |
 
 CI answers "did the code break". "Is it right and fast on real data" stays with the
@@ -40,9 +40,13 @@ local end-of-phase check.
 The Rust version is pinned in the workflow (1.100.1). A new stable release can bring new
 clippy lints, so the version is raised deliberately, together with any lint fixes.
 
-**Open point:** which path the GPU tests take on the runner (skipped, or run on a
-software adapter). The step "GPU adapter used by the tests" prints it in every run; the
-result of the first run with that step will be recorded here.
+**GPU tests on the runner (CI run 2, 2026-12-17):** skipped. The hosted Windows runner
+only offers the software adapter "Microsoft Basic Render Driver", which the probe
+rejects, so every GPU parity test returns early and passes without comparing anything.
+CI therefore proves the CPU path and the forced-fallback path only. GPU parity must be
+run on a machine with a real GPU before each release (on the development machine the
+tests run on an NVIDIA RTX A3000 through Vulkan). The step "GPU adapter used by the
+tests" prints this in every run.
 
 **Done when:** every PR against `main` shows a green or red check.
 
