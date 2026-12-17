@@ -43,7 +43,12 @@ pub(crate) fn card(
             let title_galley = painter.layout_no_wrap(section.title().to_string(), FontId::proportional(14.0), p.text);
             let title_pos = egui::pos2(tile.right() + 10.0, rect.center().y - title_galley.size().y / 2.0);
             let title_right = title_pos.x + title_galley.size().x;
-            painter.galley(title_pos + egui::vec2(0.35, 0.0), title_galley.clone(), p.text);
+            // Faux-bold by drawing the title twice, 0.35 px apart. That reads as a heavier weight
+            // for light text on a dark card, but smears dark text on a light card, so the light
+            // theme draws it once.
+            if ui.visuals().dark_mode {
+                painter.galley(title_pos + egui::vec2(0.35, 0.0), title_galley.clone(), p.text);
+            }
             painter.galley(title_pos, title_galley, p.text);
 
             // Chevron
