@@ -203,7 +203,7 @@ Press `?` in the app for the full list. Single-letter keys are ignored while a t
 - [ROADMAP_PLAN.md](ROADMAP_PLAN.md) — Architecture, shipped phases (`v0.3.0`–`v0.5.0`), upcoming phases (`v0.6.0`–`v0.7.0`), and engineering rules
 - [docs/hardening-plan.md](docs/hardening-plan.md) — Pre-Phase 6 verification, CI, and licence hygiene tracker
 - [docs/manual-test-checklist.md](docs/manual-test-checklist.md) — End-of-phase manual GUI & export QA checklist
-- [CHANGELOG.md](CHANGELOG.md) — Release history (`v0.1.0` – `v0.5.2`)
+- [CHANGELOG.md](CHANGELOG.md) — Release history (`v0.1.0` – `v0.5.3`)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Language policy, CI checks, and PR guidelines
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Third-party crate licences and data notices
 

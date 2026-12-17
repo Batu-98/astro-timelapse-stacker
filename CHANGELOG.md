@@ -4,6 +4,13 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-12-17
+
+### Fixed
+- **Hollow, out-of-focus-looking stars:** the default Bayer hot-pixel filter (`--hot-pixel`, 5 σ) replaced the cores of small stars with the local median, because a Bayer pixel's same-colour neighbours are two pixels away and a sharp star core looked like an isolated hot pixel. A pixel is now kept when at least two of its four direct neighbours are lifted above their own background; real stuck pixels are still removed. On a 12-frame Z6 sequence the average matched stars went from 309 to 337 and the alignment RMS from 0.62 px to 0.39 px. Outputs made with earlier versions have hollow star cores; run them again.
+- The `REF` frame in the Frames panel is left-aligned like the other rows, with the badge after the name.
+- The floating mask toolbar no longer draws over the Settings, Shortcuts and About windows.
+
 ## [0.5.2] — 2026-12-17
 
 ### Added
