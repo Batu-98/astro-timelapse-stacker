@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: clippy, test, build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy (core without GPU)
+        run: cargo clippy -p tlstack-core --no-default-features --all-targets --locked -- -D warnings
+      # Tests that need the tests/TL01 NEF set are #[ignore]d and stay local.
+      # Interactive-speed budgets are measured but not enforced here (see timing_budgets_enforced).
+      - name: Test
+        run: cargo test --release --workspace --locked
+      - name: Build
+        run: cargo build --release --workspace --locked
+      - name: Third-party notices are up to date
+        run: python tools/third_party_notices.py --check

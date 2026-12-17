@@ -1936,6 +1936,13 @@ mod tests {
     }
 
     /// A star field the astro stage has something to do with.
+    /// Whether interactive-speed budgets are asserted. They are release-build figures for a
+    /// developer machine: unoptimised builds are several times slower, and shared CI
+    /// runners (which set `CI`) are too uneven, so there the times are only printed.
+    fn timing_budgets_enforced() -> bool {
+        !cfg!(debug_assertions) && std::env::var_os("CI").is_none()
+    }
+
     fn starry_image() -> LinearImage {
         let (w, h) = (320u32, 240u32);
         let mut img = LinearImage::new_zeroed(w, h);
@@ -2087,8 +2094,7 @@ mod tests {
             assert_eq!(out.0, 1600);
         }
         eprintln!("develop proxy redraw (1600 px, curve + sliders + local tools): best {best:.1} ms");
-        // Unoptimised builds are several times slower; the budget is a release-build figure.
-        if !cfg!(debug_assertions) {
+        if timing_budgets_enforced() {
             assert!(best < 40.0, "proxy redraw took {best:.1} ms");
         }
     }
@@ -2339,7 +2345,7 @@ mod tests {
         }
         assert_ne!(app.layer_planes.as_ref().map(|(k, _)| *k), planes_before);
         eprintln!("layer brush redraw (1600 px, planes rebuilt): best {best_paint:.1} ms");
-        if !cfg!(debug_assertions) {
+        if timing_budgets_enforced() {
             assert!(best < 40.0, "layer slider redraw took {best:.1} ms");
             assert!(best_paint < 120.0, "brush redraw took {best_paint:.1} ms");
         }
