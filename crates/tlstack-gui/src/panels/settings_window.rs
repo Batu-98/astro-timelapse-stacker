@@ -169,11 +169,35 @@ impl TlStackApp {
                     });
                 });
 
+                ui.add_space(6.0);
+                sub_header(ui, "Sky / Ground Mask Overlay");
+                let prev_style = self.mask_overlay;
+                slider_row(
+                    ui,
+                    "Overlay opacity",
+                    &mut self.mask_overlay.opacity_pct,
+                    0.0..=100.0,
+                    " %",
+                    Some("How strongly the mask tint covers the photo; low values keep the photo readable"),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Overlay colour").color(p.muted));
+                    ui.color_edit_button_srgb(&mut self.mask_overlay.color);
+                });
+                toggle_row(ui, "Paint ground instead of sky", &mut self.mask_overlay.paint_ground).on_hover_text(
+                    "Tint and paint the ground area: the brush adds ground and the eraser takes it away. The mask itself is unchanged (white = sky).",
+                );
+                if self.mask_overlay != prev_style {
+                    self.mask_tex_dirty = true;
+                }
+
                 ui.add_space(8.0);
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Reset to Defaults").clicked() {
                         self.compute = ComputeSettings::default();
+                        self.mask_overlay = MaskOverlayStyle::default();
+                        self.mask_tex_dirty = true;
                         self.stage_cache.set_budget_mb(self.compute.effective_cache_budget_mb());
                         self.stage_cache.clear();
                         self.textures_dirty = true;

@@ -198,8 +198,16 @@ impl TlStackApp {
                         ui.horizontal(|ui| {
                             for (tool, icon, tip) in [
                                 (CanvasTool::Pan, ph::HAND, "Pan (P)"),
-                                (CanvasTool::PaintSky, ph::PAINT_BRUSH, "Paint sky (B)"),
-                                (CanvasTool::EraseGround, ph::ERASER, "Erase ground (E)"),
+                                (
+                                    CanvasTool::PaintSky,
+                                    ph::PAINT_BRUSH,
+                                    if self.mask_overlay.paint_ground { "Paint ground (B)" } else { "Paint sky (B)" },
+                                ),
+                                (
+                                    CanvasTool::EraseGround,
+                                    ph::ERASER,
+                                    if self.mask_overlay.paint_ground { "Erase ground paint (E)" } else { "Erase ground (E)" },
+                                ),
                                 (CanvasTool::HorizonLine, ph::LINE_SEGMENT, "Horizon line: drag across the horizon (H)"),
                             ] {
                                 if icon_button(ui, icon, tip, self.tool == tool).clicked() {

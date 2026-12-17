@@ -62,6 +62,7 @@ pub(crate) struct TlStackApp {
     pub(crate) preview_exposure: f32,
     pub(crate) show_stars_overlay: bool,
     pub(crate) show_mask_overlay: bool,
+    pub(crate) mask_overlay: MaskOverlayStyle,
     pub(crate) view_mode: PreviewViewMode,
     pub(crate) split_pos: f32,
     pub(crate) dragging_split: bool,
@@ -247,6 +248,7 @@ impl TlStackApp {
             preview_exposure: 0.0,
             show_stars_overlay: false,
             show_mask_overlay: true,
+            mask_overlay: MaskOverlayStyle::default(),
             view_mode: PreviewViewMode::Original,
             split_pos: 0.5,
             dragging_split: false,
@@ -413,6 +415,10 @@ impl TlStackApp {
         self.preview_exposure = saved.preview_exposure.clamp(-2.0, 4.0);
         self.show_stars_overlay = saved.show_stars_overlay;
         self.show_mask_overlay = saved.show_mask_overlay;
+        self.mask_overlay = MaskOverlayStyle {
+            opacity_pct: saved.mask_overlay.opacity_pct.clamp(0.0, 100.0),
+            ..saved.mask_overlay
+        };
         self.show_frames_panel = saved.show_frames_panel;
         self.meteor_use_current_ref = saved.meteor_use_current_ref;
         self.brush_radius_norm = saved.brush_radius_norm.clamp(0.01, 0.20);

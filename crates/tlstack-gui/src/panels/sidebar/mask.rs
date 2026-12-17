@@ -34,7 +34,7 @@ impl TlStackApp {
         info_box(
             ui,
             ph::PAINT_BRUSH,
-            "Paint the sky mask with the tools at the top of the preview. B brush · E erase · H horizon line · [ ] brush size",
+            "Paint the mask with the tools at the top of the preview. B brush · E erase · H horizon line · [ ] brush size. Tint colour, strength and painting the ground instead of the sky are in Program Settings.",
         );
 
         sub_header(ui, "Mask");
@@ -91,6 +91,6 @@ impl TlStackApp {
                 }
             }
         });
-        toggle_row(ui, "Show mask overlay", &mut self.show_mask_overlay).on_hover_text("Toggle cyan sky mask tint (M)");
+        toggle_row(ui, "Show mask overlay", &mut self.show_mask_overlay).on_hover_text("Toggle the mask tint (M)");
     }
 }

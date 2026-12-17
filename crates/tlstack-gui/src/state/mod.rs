@@ -8,6 +8,41 @@ pub(crate) use recent::*;
 /// - `1`: v0.5.0+ state (`AutoFastest` default; explicit `Cpu` choices are preserved).
 pub(crate) const CURRENT_SETTINGS_VERSION: u32 = 1;
 
+/// How the sky / ground mask is shown and painted (Program Settings).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct MaskOverlayStyle {
+    /// Strength of the tint over the photo, in percent (`0` hides it, `100` covers it).
+    pub(crate) opacity_pct: f32,
+    /// Tint colour (sRGB).
+    pub(crate) color: [u8; 3],
+    /// Tint and paint the ground instead of the sky.
+    pub(crate) paint_ground: bool,
+}
+
+impl Default for MaskOverlayStyle {
+    fn default() -> Self {
+        Self { opacity_pct: 14.0, color: [56, 189, 248], paint_ground: false }
+    }
+}
+
+impl MaskOverlayStyle {
+    /// Alpha (`0..=255`) of the tint where the highlighted region is fully covered.
+    pub(crate) fn max_alpha(&self) -> f32 {
+        self.opacity_pct.clamp(0.0, 100.0) * 2.55
+    }
+
+    /// Mask weight (`0..=1`) of the region that is highlighted and painted: sky, or ground
+    /// when `paint_ground` is on.
+    pub(crate) fn highlighted(&self, sky_alpha: f32) -> f32 {
+        if self.paint_ground {
+            1.0 - sky_alpha
+        } else {
+            sky_alpha
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct PersistedGuiState {
@@ -16,6 +51,7 @@ pub(crate) struct PersistedGuiState {
     pub(crate) preview_exposure: f32,
     pub(crate) show_stars_overlay: bool,
     pub(crate) show_mask_overlay: bool,
+    pub(crate) mask_overlay: MaskOverlayStyle,
     pub(crate) show_frames_panel: bool,
     pub(crate) meteor_use_current_ref: bool,
     pub(crate) brush_radius_norm: f32,
@@ -48,6 +84,7 @@ impl Default for PersistedGuiState {
             preview_exposure: 0.0,
             show_stars_overlay: false,
             show_mask_overlay: true,
+            mask_overlay: MaskOverlayStyle::default(),
             show_frames_panel: true,
             meteor_use_current_ref: false,
             brush_radius_norm: 0.05,
@@ -126,5 +163,30 @@ mod tests {
         assert_eq!(s.preview_exposure, 0.5);
         assert!(!s.show_mask_overlay);
         assert_eq!(s.settings_version, 0);
+    }
+}
+
+#[cfg(test)]
+mod overlay_style_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_defaults_are_faint_and_old_state_loads() {
+        let s = MaskOverlayStyle::default();
+        assert!(s.max_alpha() < 40.0, "the default tint must leave the photo visible");
+        assert!(!s.paint_ground);
+        // State saved before the setting existed has no `mask_overlay` key.
+        let old: PersistedGuiState = serde_json::from_str("{\"show_mask_overlay\":true}").unwrap();
+        assert_eq!(old.mask_overlay, s);
+    }
+
+    #[test]
+    fn swapping_highlights_the_ground() {
+        let mut s = MaskOverlayStyle::default();
+        assert_eq!(s.highlighted(0.8), 0.8);
+        s.paint_ground = true;
+        assert!((s.highlighted(0.8) - 0.2).abs() < 1e-6);
+        s.opacity_pct = 250.0;
+        assert_eq!(s.max_alpha(), 255.0);
     }
 }

@@ -304,6 +304,7 @@ impl TlStackApp {
             preview_exposure: self.preview_exposure,
             show_stars_overlay: self.show_stars_overlay,
             show_mask_overlay: self.show_mask_overlay,
+            mask_overlay: self.mask_overlay,
             show_frames_panel: self.show_frames_panel,
             meteor_use_current_ref: self.meteor_use_current_ref,
             brush_radius_norm: self.brush_radius_norm,

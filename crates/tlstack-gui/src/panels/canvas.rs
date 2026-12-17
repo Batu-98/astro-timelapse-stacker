@@ -368,7 +368,8 @@ impl TlStackApp {
 
                     match self.tool {
                         CanvasTool::PaintSky | CanvasTool::EraseGround => {
-                            let paint_sky = self.tool == CanvasTool::PaintSky;
+                            // The paint tool marks the highlighted region: sky, or ground when swapped.
+                            let paint_sky = (self.tool == CanvasTool::PaintSky) != self.mask_overlay.paint_ground;
                             if resp.drag_started() || (resp.clicked() && !self.mask_stroke_active) {
                                 self.push_mask_undo();
                                 self.mask_stroke_active = true;
@@ -424,7 +425,8 @@ impl TlStackApp {
                         let r_screen =
                             self.brush_radius_norm * img_rect.width().max(img_rect.height());
                         let col = if self.tool == CanvasTool::PaintSky {
-                            egui::Color32::from_rgb(56, 189, 248)
+                            let c = self.mask_overlay.color;
+                            egui::Color32::from_rgb(c[0], c[1], c[2])
                         } else {
                             egui::Color32::from_rgb(248, 113, 113)
                         };

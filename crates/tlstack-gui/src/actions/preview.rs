@@ -408,14 +408,17 @@ impl TlStackApp {
             }
             if let Some(mask) = &self.sky_mask {
                 let mut rgba = vec![0u8; (mask.width as usize) * (mask.height as usize) * 4];
+                let style = self.mask_overlay;
+                let max_alpha = style.max_alpha();
                 for (i, &a) in mask.alpha.iter().enumerate() {
                     let base = i * 4;
-                    if a > 0.02 {
-                        // Soft cyan highlight for Sky region
-                        rgba[base] = 56;
-                        rgba[base + 1] = 189;
-                        rgba[base + 2] = 248;
-                        rgba[base + 3] = (a.clamp(0.0, 1.0) * 85.0) as u8;
+                    // Soft tint over the highlighted region (sky, or ground when swapped).
+                    let weight = style.highlighted(a).clamp(0.0, 1.0);
+                    if weight > 0.02 {
+                        rgba[base] = style.color[0];
+                        rgba[base + 1] = style.color[1];
+                        rgba[base + 2] = style.color[2];
+                        rgba[base + 3] = (weight * max_alpha) as u8;
                     }
                 }
                 let (oriented_rgba, ow, oh) =
