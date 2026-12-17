@@ -21,7 +21,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # Pinned: a new stable brings new clippy lints, which -D warnings turns into failures.
       # Raise it deliberately, together with any lint fixes.
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -36,6 +36,9 @@ jobs:
       # Interactive-speed budgets are measured but not enforced here (see timing_budgets_enforced).
       - name: Test
         run: cargo test --release --workspace --locked
+      # Shows whether the GPU parity tests ran on an adapter or were skipped on this runner.
+      - name: GPU adapter used by the tests
+        run: cargo test --release -p tlstack-core --lib --locked gpu_adapter_report -- --nocapture
       - name: Build
         run: cargo build --release --workspace --locked
       - name: Third-party notices are up to date

@@ -1709,6 +1709,22 @@ mod tests {
         assert_eq!(fb_img.data, cpu_img.data);
     }
 
+    /// Prints which adapter the parity tests below ran on, or that they were skipped.
+    /// CI runs this with `--nocapture` so the log shows what the GPU tests proved.
+    #[test]
+    fn gpu_adapter_report() {
+        let _guard = lock_gpu_test();
+        let info = gpu_device_info();
+        if info.available {
+            println!("GPU adapter for parity tests: {} ({})", info.name, info.backend);
+        } else {
+            println!(
+                "No GPU adapter: parity tests are skipped ({})",
+                info.error.as_deref().unwrap_or("no reason given")
+            );
+        }
+    }
+
     #[test]
     fn gpu_develop_and_masks_match_cpu_within_2_u16() {
         let _guard = lock_gpu_test();

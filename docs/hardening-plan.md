@@ -6,7 +6,7 @@ step finishes.
 
 | # | Step | Depends on | Status |
 | :-: | :--- | :--- | :--- |
-| 1 | CI workflow | — | Written; first run in PR #14 |
+| 1 | CI workflow | — | Running; first run green (PR #14, 15 min 53 s with a cold cache) |
 | 2 | Licence hygiene (`THIRD_PARTY_NOTICES`, Gaia check) | — | Done |
 | 3 | Manual GUI session | Maintainer + a real sequence | Waiting |
 | 4 | Real data (`tests/TL01`, Lightroom `.xmp`) | Maintainer's files | Waiting |
@@ -40,8 +40,9 @@ local end-of-phase check.
 The Rust version is pinned in the workflow (1.100.1). A new stable release can bring new
 clippy lints, so the version is raised deliberately, together with any lint fixes.
 
-**Open point:** which path the GPU tests take on the runner (CPU fallback or a software
-adapter) will be read from the first run and recorded here.
+**Open point:** which path the GPU tests take on the runner (skipped, or run on a
+software adapter). The step "GPU adapter used by the tests" prints it in every run; the
+result of the first run with that step will be recorded here.
 
 **Done when:** every PR against `main` shows a green or red check.
 
