@@ -1,21 +1,21 @@
-# Sağlamlaştırma Planı (v0.5.0 → Faz 6 öncesi)
+# Hardening Plan (v0.5.0 → before Phase 6)
 
-Faz 0–5 tamamlandı. Faz 6'ya (katalog + plate solving) başlamadan önce doğrulama
-tarafındaki açıkları kapatmak için kısa bir tur. Durum sütunu her adım bittiğinde
-güncellenir.
+Phases 0–5 are done. This is a short round to close the gaps on the verification side
+before Phase 6 (catalogue + plate solving) starts. The status column is updated as each
+step finishes.
 
-| # | Adım | Kime bağlı | Durum |
+| # | Step | Depends on | Status |
 | :-: | :--- | :--- | :--- |
-| 1 | CI iş akışı | — | Yazıldı; ilk koşum push sonrası |
-| 2 | Lisans hijyeni (`THIRD_PARTY_NOTICES`, Gaia teyidi) | — | Tamamlandı |
-| 3 | Elle arayüz denemesi | Kullanıcı + gerçek sekans | Bekliyor |
-| 4 | Gerçek veri (`tests/TL01`, Lightroom `.xmp`) | Kullanıcının dosyaları | Bekliyor |
-| 5 | Astro aşaması CPU paralelleştirme (isteğe bağlı) | Adım 4 | Bekliyor |
-| 6 | `actions.rs` bölme | — | Tamamlandı |
+| 1 | CI workflow | — | Written; first run in PR #14 |
+| 2 | Licence hygiene (`THIRD_PARTY_NOTICES`, Gaia check) | — | Done |
+| 3 | Manual GUI session | Maintainer + a real sequence | Waiting |
+| 4 | Real data (`tests/TL01`, Lightroom `.xmp`) | Maintainer's files | Waiting |
+| 5 | Parallelise the astro stage on CPU (optional) | Step 4 | Waiting |
+| 6 | Split `actions.rs` | — | Done |
 
 ## 1. CI
 
-`.github/workflows/ci.yml`, `windows-latest`, her PR'da ve `main`'e her push'ta:
+`.github/workflows/ci.yml`, on `windows-latest`, for every PR and every push to `main`:
 
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `cargo clippy -p tlstack-core --no-default-features --all-targets --locked -- -D warnings`
@@ -23,98 +23,100 @@ güncellenir.
 - `cargo build --release --workspace --locked`
 - `python tools/third_party_notices.py --check`
 
-### CI'da ne çalışır, ne çalışmaz
+### What runs in CI and what does not
 
-| Grup | CI'da | Neden |
+| Group | In CI | Why |
 | :--- | :--- | :--- |
-| Clippy (iki biçim) ve release build | Evet | Hızlı, deterministik |
-| Birim, entegrasyon ve arayüz testleri | Evet | Sentetik veri, ekran gerektirmez |
-| `tests/TL01` gerçek NEF testleri (3 adet) | Hayır | ~596 MB veri depoda yok; `#[ignore]` |
-| Etkileşim süresi bütçeleri (ör. slider < 40 ms) | Ölçülür, zorlanmaz | Paylaşımlı makinelerde süre oynak; `CI` ortam değişkeni varken yalnızca yazdırılır |
-| GPU parity testleri | Koşar, GPU'yu kanıtlamaz | Koşucuda gerçek GPU yok; CPU'ya düşer veya yazılım adaptörü kullanır |
-| TL01 hız karşılaştırması, elle arayüz denemesi | Hayır | Donanıma ve insana bağlı; faz sonunda yerelde |
+| Clippy (both forms) and the release build | Yes | Fast, deterministic |
+| Unit, integration and GUI tests | Yes | Synthetic data, no display needed |
+| Real NEF tests on `tests/TL01` (3 tests) | No | ~596 MB of data is not in the repository; `#[ignore]` |
+| Interactive-speed budgets (e.g. slider < 40 ms) | Measured, not enforced | Timing is uneven on shared runners; with `CI` set the times are only printed |
+| GPU parity tests | Run, but do not prove the GPU path | The runner has no real GPU; they fall back to CPU or use a software adapter |
+| TL01 speed comparison, manual GUI session | No | Depend on hardware and a person; done locally at the end of a phase |
 
-CI "kod bozulmadı" sorusunu yanıtlar. "Gerçek veride doğru ve hızlı" sorusu faz sonu
-yerel kontrolünde kalır.
+CI answers "did the code break". "Is it right and fast on real data" stays with the
+local end-of-phase check.
 
-Rust sürümü iş akışında sabitlenmiştir (1.100.1); yeni bir kararlı sürüm yeni clippy
-uyarıları getirebildiği için sürüm, gerekiyorsa lint düzeltmeleriyle birlikte bilinçli
-olarak yükseltilir.
+The Rust version is pinned in the workflow (1.100.1). A new stable release can bring new
+clippy lints, so the version is raised deliberately, together with any lint fixes.
 
-**Açık nokta:** GPU testlerinin koşucuda hangi yola girdiği (CPU fallback mı, yazılım
-adaptörü mü) ilk koşumda görülecek ve buraya yazılacak.
+**Open point:** which path the GPU tests take on the runner (CPU fallback or a software
+adapter) will be read from the first run and recorded here.
 
-**Bitti sayılır:** `main`'e açılan her PR'da yeşil/kırmızı işaret görünüyor.
+**Done when:** every PR against `main` shows a green or red check.
 
-## 2. Lisans hijyeni
+## 2. Licence hygiene
 
-- `THIRD_PARTY_NOTICES.md`, `tools/third_party_notices.py` ile `Cargo.lock`'tan üretilir;
-  CI güncelliğini denetler. Bağımlılık değişince betik yeniden çalıştırılır.
-- Dökümün özeti (477 crate): tamamı MIT / Apache-2.0 / BSD / Zlib / Unicode-3.0 türü
-  izin verici lisanslar; tek istisna `rawler` (LGPL-2.1). Yeniden bağlama koşulu için
-  yaklaşım: uygulamanın tüm kaynağı açık ve `cargo build` ile yeniden derlenebiliyor.
-  **Yapılacak:** İkili sürüm paketlerine LGPL-2.1 metni ve `THIRD_PARTY_NOTICES.md`
-  eklenmeli (henüz bir sürüm paketleme adımı yok).
-- **Gaia veri lisansı teyit edildi (2026-12-17, ESA sayfaları):** CC BY-NC 3.0 IGO,
-  kredi satırı "ESA, Gaia DPAC". ESA koşulları, doğrudan veya dolaylı mali kazanç
-  sağlayan her kullanımdan önce `data.licences@esa.int` adresinden izin istenmesini
-  şart koşuyor.
-  - Kaynak: <https://www.cosmos.esa.int/web/gaia-users/license>,
+- `THIRD_PARTY_NOTICES.md` is generated from `Cargo.lock` by
+  `tools/third_party_notices.py`; CI checks that it is current. Re-run the script when
+  dependencies change.
+- Summary of the 477 crates: all under permissive licences (MIT, Apache-2.0, BSD, Zlib,
+  Unicode-3.0 and similar), with one exception, `rawler` (LGPL-2.1). Approach to its
+  relinking condition: the whole application source is public and rebuilds with
+  `cargo build`. **To do:** binary release packages must include the LGPL-2.1 text and
+  `THIRD_PARTY_NOTICES.md` (there is no release packaging step yet).
+- **Gaia data licence checked (2026-12-17, ESA pages):** CC BY-NC 3.0 IGO, credit line
+  "ESA, Gaia DPAC". ESA's terms require asking `data.licences@esa.int` for authorisation
+  before any use that directly or indirectly generates a financial gain.
+  - Sources: <https://www.cosmos.esa.int/web/gaia-users/license>,
     <https://www.cosmos.esa.int/web/esdc/terms-and-conditions>
-  - **Karar (2026-12-17):** Projenin ticari hedefi yok; açık kaynak ve ücretsiz
-    kalacak. Katalog bu yüzden ESA'dan ayrıca izin istenmeden, ayrı veri bileşeni
-    olarak dağıtılabilir.
-  - **Dikkat edilecek tek nokta:** Kod MIT olduğu için başkaları onu ticari olarak da
-    kullanabilir; katalog ise ticari kullanıma kapalı. İkisi bu yüzden karıştırılmaz:
-    katalog kendi lisans metni ve kredisiyle ayrı klasörde durur, MIT lisansının
-    kapsamına girmediği `THIRD_PARTY_NOTICES` ve sürüm notlarında açıkça yazılır.
-    Bu bir hukuki görüş değildir.
+  - **Decision (2026-12-17):** the project has no commercial goal; it stays open source
+    and free. The catalogue can therefore be distributed as a separate data component
+    without a separate authorisation from ESA.
+  - **The one thing to watch:** the code is MIT, so others may use it commercially; the
+    catalogue may not be used that way. The two are kept apart: the catalogue lives in
+    its own folder with its own licence text and credit, and `THIRD_PARTY_NOTICES` and
+    the release notes state that it is not covered by the MIT licence. This is not
+    legal advice.
 
-## 3. Elle arayüz denemesi
+## 3. Manual GUI session
 
-Gerçek bir sekansla, yazılı kontrol listesi üzerinden (liste bu klasöre
-`manual-test-checklist.md` olarak eklenecek ve her faz sonunda tekrar kullanılacak):
+With a real sequence, following a written checklist (to be added to this folder as
+`manual-test-checklist.md` and reused at the end of every phase):
 
-- Dört maske tipi; radial tutamaçları; fırça, silgi, geri al / yinele
-- Döndürülmüş ve aynalanmış karede maske konumu
-- Sidecar kaydet / yükle, başka klasöre geçişte katmanların temizlenmesi
-- Star shape correction: tam boy export'ta etki
-- Compute modu (CPU / GPU / Auto) ve GPU yokken uyarı
-- Video export seçenekleri (çözünürlük, oran, kırpma)
+- The four mask types; radial handles; brush, eraser, undo / redo
+- Mask position on a rotated and a mirrored frame
+- Sidecar save / load; layers cleared when another folder is opened
+- Star shape correction: effect in the full-size export
+- Compute mode (CPU / GPU / Auto) and the warning when no GPU is available
+- Video export options (resolution, aspect ratio, crop)
 
-Bulunan hatalar ayrı bir düzeltme PR'ında toplanır.
+Bugs found go into a separate fix PR.
 
-**Bitti sayılır:** Liste baştan sona işaretlendi; açık hata kalmadı veya issue'ya yazıldı.
+**Done when:** the checklist is ticked from top to bottom, with no open bug left or each
+one filed as an issue.
 
-## 4. Gerçek veri
+## 4. Real data
 
-- `tests/TL01` (24 MP D5300 NEF, ~596 MB) geliştirme makinesine konur: 3 `#[ignore]`
-  testi ve Faz 5 hız tablosu yeniden koşulur.
-- Lightroom'dan çıkmış birkaç `.xmp`: Faz 3'ten açık kalan içe aktarma doğrulaması.
+- Put `tests/TL01` (24 MP D5300 NEF, ~596 MB) on the development machine: re-run the 3
+  `#[ignore]` tests and the Phase 5 speed table.
+- A few `.xmp` files exported by Lightroom: the import check still open from Phase 3.
 
-## 5. Astro aşaması CPU paralelleştirme (isteğe bağlı)
+## 5. Parallelise the astro stage on CPU (optional)
 
-Faz 5 ölçümünde astro araçları açıkken sürenin ~%45'i bu aşamada ve CPU'da.
+In the Phase 5 measurement, with the astro tools on, about 45 % of the time is spent in
+this stage, on the CPU.
 
-- Önce profil: süre hangi araçta gidiyor; yalnızca en pahalısı paralelleştirilir.
-- Çıktı bit düzeyinde aynı kalmalı (ROADMAP §14).
-- TL01 olmadan anlamlı ölçülemez; adım 4'e bağlı.
+- Profile first: find which tool takes the time, and parallelise only the most expensive.
+- The output must stay bit-identical (ROADMAP §14).
+- Cannot be measured meaningfully without TL01; depends on step 4.
 
-## 6. `actions.rs` bölme
+## 6. Split `actions.rs`
 
-Tamamlandı. ~2.850 satırlık dosya, davranış değiştirilmeden `actions/` klasörüne ayrıldı:
+Done. The ~2,850-line file was split into the `actions/` folder with no behaviour change:
 
-| Dosya | İçerik | Satır |
+| File | Contents | Lines |
 | :--- | :--- | :-: |
-| `mod.rs` | Ayarlar, presetler, diyaloglar, bildirimler, oturum, kare gezinme | ~490 |
-| `runs.rs` | Klasör yükleme, kalibrasyon master'ları, önizleme ve toplu çalıştırma, kuyruk | ~680 |
-| `preview.rs` | Proxy'ler, astro / develop / maske aşamaları, dokular | ~520 |
-| `sidecar.rs` | Keyframe'ler, sidecar dosyası, XMP içe aktarma | ~200 |
-| `tests.rs` | Bu modülün testleri | ~985 |
+| `mod.rs` | Settings, presets, dialogs, toasts, session, frame navigation | ~490 |
+| `runs.rs` | Folder loading, calibration masters, preview and batch runs, queue | ~680 |
+| `preview.rs` | Proxies, the astro / develop / mask stages, textures | ~520 |
+| `sidecar.rs` | Keyframes, the sidecar file, XMP import | ~200 |
+| `tests.rs` | Tests of this module | ~985 |
 
-Tek kod değişikliği görünürlük: modüller arası çağrılan özel fonksiyonlar `pub(super)` oldu.
+The only code change is visibility: private functions called across the new modules
+became `pub(super)`.
 
-## Sıra
+## Order
 
-1 → 2 → 3 → 4 → 5 → 6. İlk ikisi kimseyi beklemez; 3 ve 4 kullanıcının zamanına ve
-dosyalarına bağlıdır.
+1 → 2 → 3 → 4 → 5 → 6. The first two wait for nobody; 3 and 4 depend on the maintainer's
+time and files.
