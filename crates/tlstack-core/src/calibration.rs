@@ -939,6 +939,42 @@ pub fn calibrate_rgb(
     Ok(())
 }
 
+/// True when the four orthogonal neighbours of the Bayer photosite `(x, y)` (other colours,
+/// one pixel away) are lifted above their own local background, which a real star does and a
+/// stuck photosite does not.
+///
+/// The same-colour neighbours of a Bayer pixel sit two pixels away, which is farther than the
+/// wings of a small star reach, so by themselves they make every sharp star core look like an
+/// isolated hot pixel. Without this check the cores of small stars were replaced by the local
+/// median and the stars came out hollow, like out-of-focus rings. Each neighbour is judged
+/// against the median and spread of its own colour, so the white-balance imbalance between
+/// the colours does not matter.
+fn star_lifts_neighbours(src: &[f32], w: usize, h: usize, x: usize, y: usize, min_abs_diff: f32) -> bool {
+    if x < 3 || y < 3 || x + 3 >= w || y + 3 >= h {
+        return false;
+    }
+    let mut lifted = 0;
+    for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+        let mut ring = [
+            src[(ny - 2) * w + (nx - 2)],
+            src[(ny - 2) * w + nx],
+            src[(ny - 2) * w + (nx + 2)],
+            src[ny * w + (nx - 2)],
+            src[ny * w + (nx + 2)],
+            src[(ny + 2) * w + (nx - 2)],
+            src[(ny + 2) * w + nx],
+            src[(ny + 2) * w + (nx + 2)],
+        ];
+        ring.sort_unstable_by(|a, b| a.total_cmp(b));
+        let med = 0.5 * (ring[3] + ring[4]);
+        let sigma = ((ring[6] - ring[1]) * 0.5).max(min_abs_diff * 0.25);
+        if src[ny * w + nx] - med > 2.5 * sigma {
+            lifted += 1;
+        }
+    }
+    lifted >= 2
+}
+
 /// Star-preserving hot/cold pixel filter on a single-channel Bayer CFA image.
 /// Examines the 8 same-color neighbors at (x ± 2, y ± 2) and checks isolation against
 /// immediate neighbors so sharp stars are preserved while stuck photosites are cleanly replaced.
@@ -978,7 +1014,7 @@ fn remove_hot_pixels_bayer(bayer: &mut BayerImage, threshold_sigma: f32) {
                     // Verify isolation: if a real star is centered here, its second-brightest
                     // same-color neighbor OR immediate orthogonal neighbors will also be elevated.
                     let max_same = same[7];
-                    if (c - max_same) > 0.45 * diff {
+                    if (c - max_same) > 0.45 * diff && !star_lifts_neighbours(&src, w, h, x, y, min_abs_diff) {
                         out_row[x] = med;
                     }
                 } else if -diff > (threshold_sigma * iqr_sigma).max(min_abs_diff) {
@@ -1077,5 +1113,48 @@ pub fn fast_median(vals: &mut [f32]) -> f32 {
         vals[n / 2]
     } else {
         0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    }
+}
+
+#[cfg(test)]
+mod hot_pixel_tests {
+    use super::*;
+    use crate::image_buf::CfaPattern;
+
+    fn flat_bayer() -> BayerImage {
+        let (w, h) = (40usize, 40usize);
+        // Background of about 1000 with a little deterministic texture.
+        let data = (0..w * h).map(|i| 1000.0 + ((i * 37) % 11) as f32 * 4.0).collect();
+        BayerImage {
+            width: w as u32,
+            height: h as u32,
+            cfa: CfaPattern::Rggb,
+            data,
+            black_levels: [0.0; 4],
+            white_levels: [16000.0; 4],
+            wb_multipliers: [1.0; 3],
+            cam_to_srgb: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        }
+    }
+
+    #[test]
+    fn stuck_pixel_is_removed() {
+        let mut img = flat_bayer();
+        img.data[20 * 40 + 20] = 8000.0;
+        remove_hot_pixels_bayer(&mut img, 5.0);
+        assert!(img.data[20 * 40 + 20] < 1200.0, "isolated hot pixel survived");
+    }
+
+    #[test]
+    fn small_star_core_is_kept() {
+        // A star whose light falls off within one pixel: the core is far above its
+        // same-colour neighbours (two pixels away), but its direct neighbours are lifted too.
+        let mut img = flat_bayer();
+        img.data[20 * 40 + 20] = 8000.0;
+        for (x, y) in [(19, 20), (21, 20), (20, 19), (20, 21)] {
+            img.data[y * 40 + x] = 4000.0;
+        }
+        remove_hot_pixels_bayer(&mut img, 5.0);
+        assert_eq!(img.data[20 * 40 + 20], 8000.0, "star core was replaced by the background");
     }
 }
