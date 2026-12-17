@@ -108,6 +108,8 @@ impl AstroState {
 
 /// Stars used for a colour estimate must number at least this many.
 const MIN_COLOR_STARS: usize = 15;
+/// Rows per parallel band when star colour gains are applied.
+const GAIN_BAND_ROWS: usize = 64;
 /// Share of a new colour estimate blended in per frame.
 const COLOR_SMOOTHING: f32 = 0.15;
 /// Largest radial magnification of the star-reduction warp; below 1.5 the mapping stays
@@ -500,87 +502,96 @@ fn apply_star_color_gain(
         .filter_map(|(s, sh)| sh.map(|shape| (s, shape)))
         .collect();
 
-    // Pass 1: record the highest star-mask weight at every pixel so overlapping discs
-    // are only adjusted once (using the strongest star's weight).
-    for (star, shape) in &active {
-        let snr_w = snr_weight(star.star.snr);
-        let core = 2.0 * shape.hwhm + 1.0;
-        let outer = core + feather;
-        let r = outer.ceil() as i32;
-        let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
-        for dy in -r..=r {
-            let y = iy + dy;
-            if y < 0 || y >= h {
-                continue;
-            }
-            for dx in -r..=r {
-                let x = ix + dx;
-                if x < 0 || x >= w {
-                    continue;
-                }
-                let d = ((x as f32 - shape.cx).powi(2) + (y as f32 - shape.cy).powi(2)).sqrt();
-                let w_f = (1.0 - smoothstep(core, outer, d)) * snr_w * sky_alpha(x as u32, y as u32);
-                let w_u8 = (w_f * 255.0).round().clamp(0.0, 255.0) as u8;
-                if w_u8 > 0 {
-                    let idx = y as usize * img_w as usize + x as usize;
-                    max_w[idx] = max_w[idx].max(w_u8);
-                }
-            }
+    // Every pixel only depends on the stars whose disc covers it, taken in star order. The
+    // frame is therefore cut into bands of rows that are processed in parallel; each band
+    // visits its own stars in the original order and touches only its own rows, which gives
+    // the same result as one serial sweep, bit for bit.
+    let (img_wu, img_hu) = (img_w as usize, img_h as usize);
+    let n_bands = img_hu.div_ceil(GAIN_BAND_ROWS);
+    let mut band_stars: Vec<Vec<usize>> = vec![Vec::new(); n_bands];
+    for (i, (_, shape)) in active.iter().enumerate() {
+        let r = (2.0 * shape.hwhm + 1.0 + feather).ceil() as i32;
+        let iy = shape.cy.round() as i32;
+        let (lo, hi) = ((iy - r).max(0), (iy + r).min(h - 1));
+        if lo > hi {
+            continue;
+        }
+        let (first, last) = (lo as usize / GAIN_BAND_ROWS, hi as usize / GAIN_BAND_ROWS);
+        for members in &mut band_stars[first..=last] {
+            members.push(i);
         }
     }
 
-    // Pass 2: calibrate each pixel at most once (on the star achieving max_w[idx]).
-    for (star, shape) in &active {
-        let snr_w = snr_weight(star.star.snr);
-        let core = 2.0 * shape.hwhm + 1.0;
-        let outer = core + feather;
-        let r = outer.ceil() as i32;
-        let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
-        for dy in -r..=r {
-            let y = iy + dy;
-            if y < 0 || y >= h {
-                continue;
-            }
-            for dx in -r..=r {
-                let x = ix + dx;
-                if x < 0 || x >= w {
-                    continue;
-                }
-                let d = ((x as f32 - shape.cx).powi(2) + (y as f32 - shape.cy).powi(2)).sqrt();
-                let w_f = (1.0 - smoothstep(core, outer, d)) * snr_w * sky_alpha(x as u32, y as u32);
-                let w_u8 = (w_f * 255.0).round().clamp(0.0, 255.0) as u8;
-                if w_u8 == 0 {
-                    continue;
-                }
-                let idx = y as usize * img_w as usize + x as usize;
-                if w_u8 != max_w[idx] {
-                    continue;
-                }
-                max_w[idx] = 0;
+    img.data
+        .par_chunks_mut(GAIN_BAND_ROWS * img_wu * 3)
+        .zip(max_w.par_chunks_mut(GAIN_BAND_ROWS * img_wu))
+        .zip(band_stars.par_iter())
+        .enumerate()
+        .for_each(|(band, ((data, band_w), members))| {
+            let y_lo = (band * GAIN_BAND_ROWS) as i32;
+            let y_hi = y_lo + (band_w.len() / img_wu) as i32;
+            // Pass 1: record the highest star-mask weight at every pixel so overlapping
+            // discs are only adjusted once (using the strongest star's weight).
+            // Pass 2: calibrate each pixel at most once (on the star achieving that weight).
+            for pass in 0..2 {
+                for &i in members {
+                    let (star, shape) = &active[i];
+                    let snr_w = snr_weight(star.star.snr);
+                    let core = 2.0 * shape.hwhm + 1.0;
+                    let outer = core + feather;
+                    let r = outer.ceil() as i32;
+                    let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
+                    for dy in -r..=r {
+                        let y = iy + dy;
+                        if y < y_lo || y >= y_hi {
+                            continue;
+                        }
+                        for dx in -r..=r {
+                            let x = ix + dx;
+                            if x < 0 || x >= w {
+                                continue;
+                            }
+                            let d = ((x as f32 - shape.cx).powi(2) + (y as f32 - shape.cy).powi(2)).sqrt();
+                            let w_f = (1.0 - smoothstep(core, outer, d)) * snr_w * sky_alpha(x as u32, y as u32);
+                            let w_u8 = (w_f * 255.0).round().clamp(0.0, 255.0) as u8;
+                            if w_u8 == 0 {
+                                continue;
+                            }
+                            let pix = (y - y_lo) as usize * img_wu + x as usize;
+                            if pass == 0 {
+                                band_w[pix] = band_w[pix].max(w_u8);
+                                continue;
+                            }
+                            if w_u8 != band_w[pix] {
+                                continue;
+                            }
+                            band_w[pix] = 0;
 
-                let rgb = img.get_rgb_f32(x as u32, y as u32);
-                let excess = [
-                    (rgb[0] - shape.bg[0]).max(0.0),
-                    (rgb[1] - shape.bg[1]).max(0.0),
-                    (rgb[2] - shape.bg[2]).max(0.0),
-                ];
-                if luma(excess) <= 1e-6 {
-                    continue;
+                            const INV: f32 = 1.0 / 65535.0;
+                            let px = &mut data[pix * 3..pix * 3 + 3];
+                            let rgb = [px[0] as f32 * INV, px[1] as f32 * INV, px[2] as f32 * INV];
+                            let excess = [
+                                (rgb[0] - shape.bg[0]).max(0.0),
+                                (rgb[1] - shape.bg[1]).max(0.0),
+                                (rgb[2] - shape.bg[2]).max(0.0),
+                            ];
+                            if luma(excess) <= 1e-6 {
+                                continue;
+                            }
+                            // Clipped highlights have lost their colour; fade gains out towards
+                            // them so a blown-out star core stays white instead of taking on a tint.
+                            let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+                            let keep = smoothstep(0.90, 0.99, peak);
+                            let blend = (1.0 - keep) * (w_u8 as f32 / 255.0);
+                            for c in 0..3 {
+                                let eff_g = 1.0 + (gain[c] - 1.0) * blend;
+                                px[c] = float_to_u16((rgb[c] + excess[c] * (eff_g - 1.0)).clamp(0.0, 1.0));
+                            }
+                        }
+                    }
                 }
-                // Clipped highlights have lost their colour; fade gains out towards them so a
-                // blown-out star core stays white instead of taking on a tint.
-                let peak = rgb[0].max(rgb[1]).max(rgb[2]);
-                let keep = smoothstep(0.90, 0.99, peak);
-                let blend = (1.0 - keep) * (w_u8 as f32 / 255.0);
-                let mut out = [0.0f32; 3];
-                for c in 0..3 {
-                    let eff_g = 1.0 + (gain[c] - 1.0) * blend;
-                    out[c] = (rgb[c] + excess[c] * (eff_g - 1.0)).clamp(0.0, 1.0);
-                }
-                img.set_rgb_f32(x as u32, y as u32, out);
             }
-        }
-    }
+        });
 }
 
 /// One-byte soft star mask (`255` = star) used to protect stars from chroma denoise.

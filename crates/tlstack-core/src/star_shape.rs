@@ -18,6 +18,7 @@ use crate::astro::{
     detect_astro_stars, luma, max_star_radius, measure_stars, sample_bilinear, snr_weight, AstroStar, StarShape,
 };
 use crate::image_buf::{LinearImage, SkyMask};
+use rayon::prelude::*;
 
 /// Stars narrower than this (half width at half maximum, pixels) cannot be measured
 /// reliably: their shape is mostly the pixel grid.
@@ -168,7 +169,112 @@ fn has_companion(img: &LinearImage, shape: &StarShape, radius: f32) -> bool {
     false
 }
 
+/// A correction worked out for one star: the resampled patch and where it goes.
+struct Plan {
+    ix: i32,
+    iy: i32,
+    r: i32,
+    radius: f32,
+    cx: f32,
+    cy: f32,
+    patch: Vec<[f32; 3]>,
+}
+
+/// What looking at one star found, and how far from the star's listed position the
+/// measurement read pixels (a conservative square half-width).
+struct Analysis {
+    plan: Option<Plan>,
+    read_reach: i32,
+}
+
+/// Stars per batch in a pass. A batch is analysed in parallel, then applied in order.
+const BATCH: usize = 256;
+
+/// Measure one star on `img` and work out its correction, without changing `img`.
+fn analyse_star(
+    img: &LinearImage,
+    star: &AstroStar,
+    shape: &StarShape,
+    rmax: f32,
+    strength: f32,
+    threshold: f32,
+) -> Analysis {
+    let (w, h) = (img.width as i32, img.height as i32);
+    // Measure generously first, then again inside the radius that fits the long axis.
+    let first_radius = patch_radius(shape, 2.0, rmax);
+    // Everything below reads within 2.5 radii of the star (patch centre within one radius,
+    // resampling up to 1.5 radii further out) plus a few pixels for neighbours.
+    let reach = |radius: f32| (2.5 * radius.max(first_radius)).ceil() as i32 + 3;
+    let skip = |radius: f32| Analysis { plan: None, read_reach: reach(radius) };
+    let Some(first) = star_moments(img, shape, first_radius) else {
+        return skip(first_radius);
+    };
+    let radius = patch_radius(shape, first.axis_ratio, rmax);
+    let Some(m) = star_moments(img, shape, radius) else {
+        return skip(radius);
+    };
+    if m.ellipticity() < threshold || has_companion(img, shape, radius) {
+        return skip(radius);
+    }
+    // Reading further out along the long axis by this factor makes the star round.
+    let squeeze = ((m.axis_ratio - 1.0) * strength * snr_weight(star.star.snr)).min(MAX_SQUEEZE);
+    if squeeze < 0.01 {
+        return skip(radius);
+    }
+    let (cos, sin) = (m.angle.cos(), m.angle.sin());
+    let r = radius.ceil() as i32;
+    let (ix, iy) = (m.cx.round() as i32, m.cy.round() as i32);
+    let side = (2 * r + 1) as usize;
+    let inside = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h;
+    let mut patch = vec![[0.0; 3]; side * side];
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if !inside(ix + dx, iy + dy) {
+                continue;
+            }
+            let (ex, ey) = ((ix + dx) as f32 - m.cx, (iy + dy) as f32 - m.cy);
+            let d = ex.hypot(ey);
+            let dst = (dy + r) as usize * side + (dx + r) as usize;
+            patch[dst] = if d >= radius {
+                img.get_rgb_f32((ix + dx) as u32, (iy + dy) as u32)
+            } else {
+                // Along the long axis only, fading to nothing at the rim of the patch.
+                let (u, v) = (ex * cos + ey * sin, -ex * sin + ey * cos);
+                let u = u * (1.0 + squeeze * (1.0 - (d / radius).powi(2)));
+                sample_bilinear(img, m.cx + u * cos - v * sin, m.cy + u * sin + v * cos)
+            };
+        }
+    }
+    Analysis {
+        plan: Some(Plan { ix, iy, r, radius, cx: m.cx, cy: m.cy, patch }),
+        read_reach: reach(radius),
+    }
+}
+
+/// Write a planned correction into `img`.
+fn apply_plan(img: &mut LinearImage, plan: &Plan) {
+    let (w, h) = (img.width as i32, img.height as i32);
+    let (ix, iy, r) = (plan.ix, plan.iy, plan.r);
+    let side = (2 * r + 1) as usize;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let d = ((ix + dx) as f32 - plan.cx).hypot((iy + dy) as f32 - plan.cy);
+            let (x, y) = (ix + dx, iy + dy);
+            if d < plan.radius && x >= 0 && y >= 0 && x < w && y < h {
+                let src = plan.patch[(dy + r) as usize * side + (dx + r) as usize];
+                img.set_rgb_f32(x as u32, y as u32, src);
+            }
+        }
+    }
+}
+
 /// One pass over all stars. Returns how many were corrected.
+///
+/// The result is exactly that of correcting one star after another. Stars are taken in
+/// batches: every star of a batch is measured in parallel on the image as it stands, then
+/// the corrections are written in order. A star whose measurement could have been affected
+/// by an earlier correction of the same batch (their areas touch) is measured again on the
+/// updated image, as the one-by-one order would have done.
 fn correct_pass(
     img: &mut LinearImage,
     stars: &[AstroStar],
@@ -187,61 +293,31 @@ fn correct_pass(
         .collect();
     order.sort_unstable_by(|a, b| a.0.star.flux.total_cmp(&b.0.star.flux));
 
-    let (w, h) = (img.width as i32, img.height as i32);
-    let mut patch: Vec<[f32; 3]> = Vec::new();
     let mut corrected = 0usize;
-    for (star, shape) in order {
-        // Measure generously first, then again inside the radius that fits the long axis.
-        let Some(first) = star_moments(img, &shape, patch_radius(&shape, 2.0, rmax)) else {
-            continue;
-        };
-        let radius = patch_radius(&shape, first.axis_ratio, rmax);
-        let Some(m) = star_moments(img, &shape, radius) else {
-            continue;
-        };
-        if m.ellipticity() < threshold || has_companion(img, &shape, radius) {
-            continue;
-        }
-        // Reading further out along the long axis by this factor makes the star round.
-        let squeeze = ((m.axis_ratio - 1.0) * strength * snr_weight(star.star.snr)).min(MAX_SQUEEZE);
-        if squeeze < 0.01 {
-            continue;
-        }
-        let (cos, sin) = (m.angle.cos(), m.angle.sin());
-        let r = radius.ceil() as i32;
-        let (ix, iy) = (m.cx.round() as i32, m.cy.round() as i32);
-        let side = (2 * r + 1) as usize;
-        let inside = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h;
-        patch.clear();
-        patch.resize(side * side, [0.0; 3]);
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if !inside(ix + dx, iy + dy) {
-                    continue;
-                }
-                let (ex, ey) = ((ix + dx) as f32 - m.cx, (iy + dy) as f32 - m.cy);
-                let d = ex.hypot(ey);
-                let dst = (dy + r) as usize * side + (dx + r) as usize;
-                patch[dst] = if d >= radius {
-                    img.get_rgb_f32((ix + dx) as u32, (iy + dy) as u32)
-                } else {
-                    // Along the long axis only, fading to nothing at the rim of the patch.
-                    let (u, v) = (ex * cos + ey * sin, -ex * sin + ey * cos);
-                    let u = u * (1.0 + squeeze * (1.0 - (d / radius).powi(2)));
-                    sample_bilinear(img, m.cx + u * cos - v * sin, m.cy + u * sin + v * cos)
-                };
+    for batch in order.chunks(BATCH) {
+        let analyses: Vec<Analysis> = batch
+            .par_iter()
+            .map(|(star, shape)| analyse_star(img, star, shape, rmax, strength, threshold))
+            .collect();
+        // Squares (centre x, centre y, half-width) already written in this batch.
+        let mut written: Vec<(i32, i32, i32)> = Vec::new();
+        for ((star, shape), analysis) in batch.iter().zip(analyses) {
+            let (sx, sy) = (shape.cx.round() as i32, shape.cy.round() as i32);
+            let touched = written.iter().any(|&(wx, wy, wr)| {
+                let reach = wr + analysis.read_reach;
+                (wx - sx).abs() <= reach && (wy - sy).abs() <= reach
+            });
+            let plan = if touched {
+                analyse_star(img, star, shape, rmax, strength, threshold).plan
+            } else {
+                analysis.plan
+            };
+            if let Some(plan) = plan {
+                apply_plan(img, &plan);
+                written.push((plan.ix, plan.iy, plan.r + 1));
+                corrected += 1;
             }
         }
-        for dy in -r..=r {
-            for dx in -r..=r {
-                let d = ((ix + dx) as f32 - m.cx).hypot((iy + dy) as f32 - m.cy);
-                if d < radius && inside(ix + dx, iy + dy) {
-                    let src = patch[(dy + r) as usize * side + (dx + r) as usize];
-                    img.set_rgb_f32((ix + dx) as u32, (iy + dy) as u32, src);
-                }
-            }
-        }
-        corrected += 1;
     }
     corrected
 }
