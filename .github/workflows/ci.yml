@@ -40,6 +40,9 @@ jobs:
       - name: GPU adapter used by the tests
         # --workspace keeps the feature set of the Test step, so nothing is rebuilt.
         run: cargo test --release --workspace --locked gpu_adapter_report -- --nocapture
+      # Prints the interactive-speed timings (measured but not enforced on shared runners).
+      - name: Interactive-speed timings
+        run: cargo test --release --workspace --locked -- --nocapture slider_and_curve_drag_on_the_proxy_stays_under_40_ms layer_slider_and_brush_edits_redraw_the_proxy_quickly
       - name: Build
         run: cargo build --release --workspace --locked
       - name: Third-party notices are up to date

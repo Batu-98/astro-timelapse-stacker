@@ -66,7 +66,6 @@ fn proxy_cache_follows_a_rerun_preview_and_hits_on_orientation_change() {
     assert_eq!(app.stage_cache.stats().misses, after.misses);
 }
 
-/// A star field the astro stage has something to do with.
 /// Whether interactive-speed budgets are asserted. They are release-build figures for a
 /// developer machine: unoptimised builds are several times slower, and shared CI
 /// runners (which set `CI`) are too uneven, so there the times are only printed.
@@ -74,6 +73,7 @@ fn timing_budgets_enforced() -> bool {
     !cfg!(debug_assertions) && std::env::var_os("CI").is_none()
 }
 
+/// A star field the astro stage has something to do with.
 fn starry_image() -> LinearImage {
     let (w, h) = (320u32, 240u32);
     let mut img = LinearImage::new_zeroed(w, h);

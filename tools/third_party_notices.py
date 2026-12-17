@@ -70,8 +70,12 @@ def render() -> str:
 
 
 def main() -> int:
+    args = sys.argv[1:]
+    if args not in ([], ["--check"]):
+        print(f"usage: {Path(sys.argv[0]).name} [--check]", file=sys.stderr)
+        return 2
     text = render()
-    if "--check" in sys.argv:
+    if args == ["--check"]:
         current = OUT.read_text(encoding="utf-8") if OUT.exists() else ""
         if current.replace("\r\n", "\n") != text:
             print("THIRD_PARTY_NOTICES.md is out of date: run python tools/third_party_notices.py")
