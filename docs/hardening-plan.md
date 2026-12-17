@@ -9,8 +9,8 @@ step finishes.
 | 1 | CI workflow | — | Done; green in PR #14 (about 14–16 min per run) |
 | 2 | Licence hygiene (`THIRD_PARTY_NOTICES`, Gaia check) | — | Done |
 | 3 | Manual GUI session | Maintainer + a real sequence | Waiting |
-| 4 | Real data (`tests/TL01`, Lightroom `.xmp`) | Maintainer's files | Waiting |
-| 5 | Parallelise the astro stage on CPU (optional) | Step 4 | Waiting |
+| 4 | Real data (`tests/TL01`, Lightroom `.xmp`) | Maintainer's files | Done (2026-12-17) |
+| 5 | Parallelise the astro stage on CPU (optional) | Step 4 | Done (2026-12-17); not committed yet |
 | 6 | Split `actions.rs` | — | Done |
 
 ## 1. CI
@@ -96,6 +96,18 @@ one filed as an issue.
   `#[ignore]` tests and the Phase 5 speed table.
 - A few `.xmp` files exported by Lightroom: the import check still open from Phase 3.
 
+**Result (2026-12-17, RTX 4070 / Vulkan):** the 3 `#[ignore]` NEF tests pass (D5300, 24 mm, ISO 3200, 10 s; smoke 3.02 s, W=5 benchmark 4.28 s, peak RAM 1756 MB). Automated pre-flight (both clippy forms, full test suite, notices check, GPU adapter report) is clean. `tlstack stack -i tests/TL01 -n 5 --horizon 0.8 --profile max`, 20 frames → 16 outputs, **no develop sidecar and no mask layers**, so it is not the same workload as the Phase 5 table:
+
+| | CPU | GPU |
+| :--- | :-: | :-: |
+| End-to-end | 20.42 s | 15.46 s |
+| `stack` stage | 9.22 s | 5.16 s |
+| Peak RAM | 1080 MB | 1583 MB |
+
+**Lightroom `.xmp` import (2026-12-17):** 58 real sidecars (Nikon Z6_2 NEFs, folder `Z6_topuklu`); 6 frame+`.xmp` pairs were copied to a scratch folder and run with `--import-xmp --save-sidecar`. It read 6 sidecars, 0 keyframes (the 6 were identical), and the run finished. `Exposure2012 +0.95` became `exposure=0.95`; `Temperature 4350` / `Tint +7` became `temperature=-32.04` / `tint=4.67` (the tool itself reports white balance as approximate); the 16-point tone curve was imported as the RGB curve. The 58 source `.xmp` files were unchanged afterwards (content hash and mtimes identical). Not covered: keyframes from differing sidecars, and a visual comparison against Lightroom.
+
+No regression is visible, but a like-for-like comparison against the Phase 5 table needs the original develop + 2 mask sidecar. The older note about an RTX A3000 in §1 does not match this machine (RTX 4070).
+
 ## 5. Parallelise the astro stage on CPU (optional)
 
 In the Phase 5 measurement, with the astro tools on, about 45 % of the time is spent in
@@ -104,6 +116,26 @@ this stage, on the CPU.
 - Profile first: find which tool takes the time, and parallelise only the most expensive.
 - The output must stay bit-identical ([ROADMAP_PLAN.md §14](../ROADMAP_PLAN.md#14-engineering-rules-and-quality-gates)).
 - Cannot be measured meaningfully without TL01; depends on step 4.
+
+**Result (2026-12-17, TL01 frame, 6000×4000, all five tools on, CPU):** profiling found
+two tools that ran on one thread and dominated the stage: star colour gain (~0.5 s per
+frame, ~12,900 star discs) and star shape correction (~0.45 s). Detection, measuring and
+chroma denoise were already cheap or parallel.
+
+- **Colour gain** (`astro.rs`): the frame is cut into bands of 64 rows; each band visits
+  its own stars in the original order and writes only its own rows, so every pixel sees
+  the same stars in the same order as before.
+- **Shape correction** (`star_shape.rs`): stars are taken in batches of 256, measured in
+  parallel, then written in order. A star whose measured area touches a correction
+  written earlier in the same batch is measured again on the updated image.
+- Per frame: colour gain 0.49 → 0.07 s, shape 0.45 → 0.11 s, all tools 1.25 → 0.52 s.
+- **Bit-identical:** 18 combinations (3 frames × 3 settings × with / without sky mask,
+  including a low threshold that corrects many stars) and the 16 TIFF outputs of a full
+  `tlstack stack` run with every astro tool on have the same hashes before and after.
+- The old and new full runs were timed on a busy machine (every stage was slower in the
+  old run), so the end-to-end figure (astro 61 s → 11 s) is only indicative; the
+  per-frame numbers above were measured back to back.
+
 
 ## 6. Split `actions.rs`
 

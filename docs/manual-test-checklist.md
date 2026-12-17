@@ -16,9 +16,9 @@ Reusable verification checklist for the end of each development phase and before
 
 ## 2. Sequence Loading, Sky Mask & Core Stacking
 
-- [ ] Open a real RAW sequence folder (drag-and-drop or *File ▸ Open Input Folder*); verify EXIF metadata summary, recent-folder entry, and non-blocking frame scan
-- [ ] Toggle frames in the Frames panel (`L`) and scrub along the bottom timeline; verify active window highlight and excluded-frame markers
-- [ ] Run **Preview Window** (`Space`): verify `Original` / `Split` (draggable divider) / `Stacked` (`V`), `F` (Fit), and `1` (true 1:1 pixel zoom)
+- [x] Open a real RAW sequence folder (drag-and-drop or *File ▸ Open Input Folder*); verify EXIF metadata summary, recent-folder entry, and non-blocking frame scan
+- [x] Toggle frames in the Frames panel (`L`) and scrub along the bottom timeline; verify active window highlight and excluded-frame markers
+- [x] Run **Preview Window** (`Space`): verify `Original` / `Split` (draggable divider) / `Stacked` (`V`), `F` (Fit), and `1` (true 1:1 pixel zoom)
 - [ ] Open **Freeze Ground & Sky Mask** (`B` / `E` / `H`): paint sky, erase ground, draw horizon line, adjust brush size (`[` / `]`), and undo (`Ctrl+Z`)
 - [ ] Verify Dark, Light, and System themes (`View ▸ Theme` and top-right switch) keep the preview canvas dark and readable
 
