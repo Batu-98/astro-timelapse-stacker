@@ -97,7 +97,7 @@ impl TlStackApp {
 
         sub_header(ui, "Colour");
         toggle_row(ui, "Star colour calibration", &mut self.cfg.astro.color_calibration_enabled).on_hover_text(
-            "Balances the overall colour cast from light pollution and atmosphere so the median star is neutral (no catalogue or plate solving needed)",
+            "Balances star colours so the median star is neutral without shifting the sky background or foreground (no catalogue or plate solving needed)",
         );
         toggle_row(ui, "Chroma denoise", &mut self.cfg.astro.chroma_denoise_enabled)
             .on_hover_text("Removes colour noise only; luminance detail and star colour are protected");

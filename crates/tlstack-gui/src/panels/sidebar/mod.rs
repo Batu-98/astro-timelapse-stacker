@@ -23,7 +23,10 @@ impl TlStackApp {
             .resizable(true)
             .frame(frame)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                     for s in Section::ALL {
                         let open = self.open_section == Some(s);
                         let summary = self.section_summary(s);

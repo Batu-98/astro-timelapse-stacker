@@ -4,6 +4,12 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-17
+
+### Fixed
+- Star colour calibration now adjusts only star discs above local sky background, leaving sky and foreground untouched.
+- Fixed Watermark panel controls overflowing the left sidebar and shifting layout when enabled.
+
 ### Changed
 - Added Windows CI workflow (`.github/workflows/ci.yml`) running clippy (with and without `gpu`), release tests, release build, and `THIRD_PARTY_NOTICES.md` check.
 - Added `tools/third_party_notices.py` and generated `THIRD_PARTY_NOTICES.md` (with `rawler` LGPL-2.1 and Gaia CC BY-NC 3.0 IGO notes).

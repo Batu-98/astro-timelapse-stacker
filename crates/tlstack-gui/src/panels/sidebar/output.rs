@@ -193,21 +193,23 @@ impl TlStackApp {
                         wm_changed = true;
                     }
                 }
-                if let Some(ref p) = self.cfg.watermark.image_path {
+                if let Some(ref p) = self.cfg.watermark.image_path.clone() {
                     let fname = p
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("watermark");
-                    ui.add(egui::Label::new(egui::RichText::new(fname).small()).truncate())
-                        .on_hover_text(p.display().to_string());
-                    if icon_button(ui, ph::X, "Clear watermark image", false).clicked() {
-                        self.cfg.watermark.image_path = None;
-                        self.watermark_cache_path = None;
-                        self.watermark_cache_img = None;
-                        wm_changed = true;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(ui, ph::X, "Clear watermark image", false).clicked() {
+                            self.cfg.watermark.image_path = None;
+                            self.watermark_cache_path = None;
+                            self.watermark_cache_img = None;
+                            wm_changed = true;
+                        }
+                        ui.add(egui::Label::new(egui::RichText::new(fname).small()).truncate())
+                            .on_hover_text(p.display().to_string());
+                    });
                 } else {
-                    ui.label(egui::RichText::new("No image selected").small().weak());
+                    ui.add(egui::Label::new(egui::RichText::new("No image selected").small().weak()).truncate());
                 }
             });
 
@@ -215,8 +217,11 @@ impl TlStackApp {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Anchor").weak());
                 egui::Grid::new("wm_anchor_grid")
+                    .min_col_width(22.0)
+                    .min_row_height(20.0)
                     .spacing(egui::vec2(2.0, 2.0))
                     .show(ui, |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(2.0, 2.0);
                         let grid = [
                             [WatermarkAnchor::TopLeft, WatermarkAnchor::TopCenter, WatermarkAnchor::TopRight],
                             [WatermarkAnchor::MiddleLeft, WatermarkAnchor::Center, WatermarkAnchor::MiddleRight],
@@ -242,7 +247,10 @@ impl TlStackApp {
                             ui.end_row();
                         }
                     });
-                ui.label(egui::RichText::new(self.cfg.watermark.anchor.label()).small().weak());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(self.cfg.watermark.anchor.label()).small().weak())
+                        .truncate(),
+                );
             });
 
             let prev_scale = self.cfg.watermark.scale_pct;
@@ -283,24 +291,33 @@ impl TlStackApp {
                 ui.label(egui::RichText::new("Presets").weak());
                 let mut picked_preset: Option<WatermarkPreset> = None;
                 let mut delete_name: Option<String> = None;
-                egui::ComboBox::from_id_salt("wm_presets_combo")
-                    .selected_text(if self.watermark_preset_name.trim().is_empty() {
-                        "Choose saved…"
-                    } else {
-                        self.watermark_preset_name.as_str()
-                    })
-                    .width(130.0)
-                    .show_ui(ui, |ui| {
-                        if self.watermark_presets.is_empty() {
-                            ui.label(egui::RichText::new("No saved presets").small().weak());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !self.watermark_preset_name.trim().is_empty()
+                        && self.watermark_presets.iter().any(|p| p.name == self.watermark_preset_name)
+                        && icon_button(ui, ph::TRASH, "Delete selected watermark preset", false).clicked()
+                    {
+                        delete_name = Some(self.watermark_preset_name.clone());
+                    }
+                    let combo_w = (ui.available_width() - 8.0).clamp(80.0, 160.0);
+                    egui::ComboBox::from_id_salt("wm_presets_combo")
+                        .selected_text(if self.watermark_preset_name.trim().is_empty() {
+                            "Choose saved…"
                         } else {
-                            for wp in &self.watermark_presets {
-                                if ui.selectable_label(self.watermark_preset_name == wp.name, &wp.name).clicked() {
-                                    picked_preset = Some(wp.clone());
+                            self.watermark_preset_name.as_str()
+                        })
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            if self.watermark_presets.is_empty() {
+                                ui.label(egui::RichText::new("No saved presets").small().weak());
+                            } else {
+                                for wp in &self.watermark_presets {
+                                    if ui.selectable_label(self.watermark_preset_name == wp.name, &wp.name).clicked() {
+                                        picked_preset = Some(wp.clone());
+                                    }
                                 }
                             }
-                        }
-                    });
+                        });
+                });
                 if let Some(wp) = picked_preset {
                     self.watermark_preset_name = wp.name.clone();
                     self.cfg.watermark = wp.config;
@@ -308,12 +325,6 @@ impl TlStackApp {
                     self.watermark_cache_path = None;
                     wm_changed = true;
                     self.notify(ToastKind::Success, format!("Loaded watermark preset '{}'", wp.name));
-                }
-                if !self.watermark_preset_name.trim().is_empty()
-                    && self.watermark_presets.iter().any(|p| p.name == self.watermark_preset_name)
-                    && icon_button(ui, ph::TRASH, "Delete selected watermark preset", false).clicked()
-                {
-                    delete_name = Some(self.watermark_preset_name.clone());
                 }
                 if let Some(name) = delete_name {
                     match delete_watermark_preset(&name) {
@@ -327,32 +338,35 @@ impl TlStackApp {
                 }
             });
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.watermark_preset_name)
-                        .hint_text("Preset name…")
-                        .desired_width(ui.available_width() - 62.0),
-                );
-                let can_save = !self.watermark_preset_name.trim().is_empty();
-                if ui
-                    .add_enabled(can_save, egui::Button::new("Save"))
-                    .on_hover_text(format!("Save to {}", watermark_presets_dir().display()))
-                    .clicked()
-                {
-                    let preset = WatermarkPreset {
-                        name: self.watermark_preset_name.trim().to_string(),
-                        config: self.cfg.watermark.clone(),
-                    };
-                    match save_watermark_preset(&preset) {
-                        Ok(_) => {
-                            self.watermark_presets = list_watermark_presets();
-                            self.notify(
-                                ToastKind::Success,
-                                format!("Saved watermark preset '{}'", preset.name),
-                            );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_save = !self.watermark_preset_name.trim().is_empty();
+                    if ui
+                        .add_enabled(can_save, egui::Button::new("Save"))
+                        .on_hover_text(format!("Save to {}", watermark_presets_dir().display()))
+                        .clicked()
+                    {
+                        let preset = WatermarkPreset {
+                            name: self.watermark_preset_name.trim().to_string(),
+                            config: self.cfg.watermark.clone(),
+                        };
+                        match save_watermark_preset(&preset) {
+                            Ok(_) => {
+                                self.watermark_presets = list_watermark_presets();
+                                self.notify(
+                                    ToastKind::Success,
+                                    format!("Saved watermark preset '{}'", preset.name),
+                                );
+                            }
+                            Err(e) => self.notify(ToastKind::Error, format!("Failed saving watermark preset: {e}")),
                         }
-                        Err(e) => self.notify(ToastKind::Error, format!("Failed saving watermark preset: {e}")),
                     }
-                }
+                    let field_w = ui.available_width().max(40.0);
+                    let field_h = ui.spacing().interact_size.y;
+                    ui.add_sized(
+                        [field_w, field_h],
+                        egui::TextEdit::singleline(&mut self.watermark_preset_name).hint_text("Preset name…"),
+                    );
+                });
             });
         }
         if wm_changed {

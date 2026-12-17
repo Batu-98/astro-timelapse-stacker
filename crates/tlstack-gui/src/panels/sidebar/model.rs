@@ -470,4 +470,46 @@ mod tests {
         a.recent_status.lock().unwrap().insert(ghost.clone(), false);
         assert!(!a.recent_is_missing(&ghost));
     }
+
+    #[test]
+    fn toggling_watermark_does_not_shift_sidebar_width() {
+        let mut a = TlStackApp::new_for_test();
+        a.open_section = Some(Section::Output);
+        let ctx = egui::Context::default();
+        crate::ui::icons::install_fonts(&ctx);
+        crate::ui::theme::install(&ctx, crate::ui::theme::ThemeChoice::Dark);
+
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let run_frame = |app: &mut TlStackApp| -> f32 {
+            let mut width = 0.0;
+            let _ = ctx.run(raw(), |ctx| {
+                app.show_sidebar(ctx);
+                width = ctx.used_rect().width();
+            });
+            width
+        };
+
+        let mut base_w = 0.0;
+        for _ in 0..3 {
+            base_w = run_frame(&mut a);
+        }
+
+        a.cfg.watermark.enabled = true;
+        let first_wm_w = run_frame(&mut a);
+        let mut last_wm_w = first_wm_w;
+        for _ in 0..4 {
+            last_wm_w = run_frame(&mut a);
+        }
+
+        assert!(
+            (first_wm_w - base_w).abs() < 0.5 && (last_wm_w - base_w).abs() < 0.5,
+            "sidebar width shifted when watermark was enabled: base={base_w}, frame1={first_wm_w}, frame5={last_wm_w}"
+        );
+    }
 }

@@ -355,7 +355,7 @@ pub fn apply_astro(
     if cfg.color_calibration_enabled {
         let estimate = estimate_star_white_balance(img, &stars, &shapes);
         let gain = state.advance_color_gain(estimate);
-        apply_channel_gain(img, gain);
+        apply_star_color_gain(img, mask, &stars, &shapes, cfg.star_mask_feather, gain);
     }
     state.frames_seen += 1;
 
@@ -414,8 +414,9 @@ impl AstroState {
 ///
 /// The light of a field of stars averages out close to white, while skyglow, light pollution
 /// and atmospheric extinction tint everything alike. The median star colour (background
-/// subtracted, unsaturated stars only) therefore measures the overall cast. Gains are
-/// normalised so luminance is unchanged.
+/// subtracted, unsaturated stars only) therefore measures the cast on star light. Gains are
+/// normalised so luminance is unchanged, and [`apply_star_color_gain`] applies them only to
+/// star excess light above the local sky background so sky and foreground remain untouched.
 fn estimate_star_white_balance(
     img: &LinearImage,
     stars: &[AstroStar],
@@ -462,22 +463,124 @@ fn estimate_star_white_balance(
     Some([gr * norm, norm, gb * norm])
 }
 
-fn apply_channel_gain(img: &mut LinearImage, gain: [f32; 3]) {
+/// Apply `gain` strictly to star discs (excess light above each star's local sky background),
+/// leaving the sky background, foreground/ground, and clipped star cores untouched.
+fn apply_star_color_gain(
+    img: &mut LinearImage,
+    mask: Option<&SkyMask>,
+    stars: &[AstroStar],
+    shapes: &[Option<StarShape>],
+    feather_ref_px: f32,
+    gain: [f32; 3],
+) {
     if gain.iter().all(|g| (g - 1.0).abs() < 1e-4) {
         return;
     }
-    img.data.par_chunks_mut(3 * 4096).for_each(|chunk| {
-        for px in chunk.chunks_mut(3) {
-            // Clipped highlights have lost their colour; fade the gains out towards them so a
-            // blown-out moon, lamp or star core stays white instead of taking on a tint.
-            let peak = px[0].max(px[1]).max(px[2]) as f32 / 65535.0;
-            let keep = smoothstep(0.90, 0.99, peak);
-            for c in 0..3 {
-                let g = gain[c] + (1.0 - gain[c]) * keep;
-                px[c] = (px[c] as f32 * g + 0.5).min(65535.0) as u16;
+    let (img_w, img_h) = (img.width, img.height);
+    let (w, h) = (img_w as i32, img_h as i32);
+    let feather = ScaledRadius::from_px_at_ref(feather_ref_px.max(0.0), ScaledRadius::DEFAULT_REF_DIM)
+        .px_for(img_w, img_h)
+        .max(1.0);
+    let sky_alpha = |x: u32, y: u32| -> f32 {
+        match mask {
+            Some(m) if m.width > 0 && m.height > 0 => {
+                let mx = (x as f32 + 0.5) * (m.width as f32 / img_w as f32) - 0.5;
+                let my = (y as f32 + 0.5) * (m.height as f32 / img_h as f32) - 0.5;
+                m.sample_bilinear(mx, my).clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        }
+    };
+
+    let mut max_w = vec![0u8; img_w as usize * img_h as usize];
+    let active: Vec<(&AstroStar, StarShape)> = stars
+        .iter()
+        .zip(shapes)
+        .filter(|(s, _)| snr_weight(s.star.snr) > 0.0)
+        .filter_map(|(s, sh)| sh.map(|shape| (s, shape)))
+        .collect();
+
+    // Pass 1: record the highest star-mask weight at every pixel so overlapping discs
+    // are only adjusted once (using the strongest star's weight).
+    for (star, shape) in &active {
+        let snr_w = snr_weight(star.star.snr);
+        let core = 2.0 * shape.hwhm + 1.0;
+        let outer = core + feather;
+        let r = outer.ceil() as i32;
+        let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
+        for dy in -r..=r {
+            let y = iy + dy;
+            if y < 0 || y >= h {
+                continue;
+            }
+            for dx in -r..=r {
+                let x = ix + dx;
+                if x < 0 || x >= w {
+                    continue;
+                }
+                let d = ((x as f32 - shape.cx).powi(2) + (y as f32 - shape.cy).powi(2)).sqrt();
+                let w_f = (1.0 - smoothstep(core, outer, d)) * snr_w * sky_alpha(x as u32, y as u32);
+                let w_u8 = (w_f * 255.0).round().clamp(0.0, 255.0) as u8;
+                if w_u8 > 0 {
+                    let idx = y as usize * img_w as usize + x as usize;
+                    max_w[idx] = max_w[idx].max(w_u8);
+                }
             }
         }
-    });
+    }
+
+    // Pass 2: calibrate each pixel at most once (on the star achieving max_w[idx]).
+    for (star, shape) in &active {
+        let snr_w = snr_weight(star.star.snr);
+        let core = 2.0 * shape.hwhm + 1.0;
+        let outer = core + feather;
+        let r = outer.ceil() as i32;
+        let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
+        for dy in -r..=r {
+            let y = iy + dy;
+            if y < 0 || y >= h {
+                continue;
+            }
+            for dx in -r..=r {
+                let x = ix + dx;
+                if x < 0 || x >= w {
+                    continue;
+                }
+                let d = ((x as f32 - shape.cx).powi(2) + (y as f32 - shape.cy).powi(2)).sqrt();
+                let w_f = (1.0 - smoothstep(core, outer, d)) * snr_w * sky_alpha(x as u32, y as u32);
+                let w_u8 = (w_f * 255.0).round().clamp(0.0, 255.0) as u8;
+                if w_u8 == 0 {
+                    continue;
+                }
+                let idx = y as usize * img_w as usize + x as usize;
+                if w_u8 != max_w[idx] {
+                    continue;
+                }
+                max_w[idx] = 0;
+
+                let rgb = img.get_rgb_f32(x as u32, y as u32);
+                let excess = [
+                    (rgb[0] - shape.bg[0]).max(0.0),
+                    (rgb[1] - shape.bg[1]).max(0.0),
+                    (rgb[2] - shape.bg[2]).max(0.0),
+                ];
+                if luma(excess) <= 1e-6 {
+                    continue;
+                }
+                // Clipped highlights have lost their colour; fade gains out towards them so a
+                // blown-out star core stays white instead of taking on a tint.
+                let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+                let keep = smoothstep(0.90, 0.99, peak);
+                let blend = (1.0 - keep) * (w_u8 as f32 / 255.0);
+                let mut out = [0.0f32; 3];
+                for c in 0..3 {
+                    let eff_g = 1.0 + (gain[c] - 1.0) * blend;
+                    out[c] = (rgb[c] + excess[c] * (eff_g - 1.0)).clamp(0.0, 1.0);
+                }
+                img.set_rgb_f32(x as u32, y as u32, out);
+            }
+        }
+    }
 }
 
 /// One-byte soft star mask (`255` = star) used to protect stars from chroma denoise.
@@ -1102,24 +1205,42 @@ mod tests {
 
     #[test]
     fn colour_calibration_leaves_clipped_highlights_white() {
+        let bg = [0.05f32; 3];
         let mut img = LinearImage::new_zeroed(64, 64);
-        for px in img.data.chunks_mut(3) {
-            px.copy_from_slice(&[65535, 65535, 65535]);
+        for y in 0..64 {
+            for x in 0..64 {
+                let d = ((x as f32 - 32.0).powi(2) + (y as f32 - 32.0).powi(2)).sqrt();
+                let v = bg[0] + 1.2 * (-d * d / (2.0 * 1.4 * 1.4)).exp();
+                img.set_rgb_f32(x, y, [v.min(1.0), v.min(1.0), v.min(1.0)]);
+            }
         }
-        img.set_rgb_f32(3, 3, [0.2, 0.2, 0.2]);
-        apply_channel_gain(&mut img, [0.7, 1.0, 1.4]);
-        assert_eq!(img.get_rgb_f32(10, 10), [1.0, 1.0, 1.0]);
-        let p = img.get_rgb_f32(3, 3);
-        assert!((p[0] - 0.14).abs() < 1e-3 && (p[2] - 0.28).abs() < 1e-3, "{p:?}");
+        let src = img.clone();
+        let star = AstroStar {
+            star: Star { x: 32.0, y: 32.0, flux: 5.0, peak: 1.0, snr: 50.0 },
+            search: 0,
+        };
+        let shapes = vec![Some(StarShape { cx: 32.0, cy: 32.0, bg, hwhm: 1.6 })];
+        apply_star_color_gain(&mut img, None, &[star], &shapes, 3.0, [0.7, 1.0, 1.4]);
+
+        // Clipped core stays neutral white.
+        assert_eq!(img.get_rgb_f32(32, 32), [1.0, 1.0, 1.0]);
+        // Unsaturated wing pixel is calibrated on its excess above bg.
+        let before_wing = src.get_rgb_f32(34, 32);
+        let after_wing = img.get_rgb_f32(34, 32);
+        assert!(after_wing[0] < before_wing[0] - 0.02, "wing R {before_wing:?} -> {after_wing:?}");
+        assert!(after_wing[2] > before_wing[2] + 0.02, "wing B {before_wing:?} -> {after_wing:?}");
+        // Sky outside the star disc is untouched.
+        assert_eq!(img.get_rgb_f32(3, 3), src.get_rgb_f32(3, 3));
     }
 
     #[test]
     fn colour_calibration_removes_a_cast_and_is_smoothed_over_time() {
         let cast = [1.35f32, 1.0, 0.7];
+        let bg = [0.05 * cast[0], 0.05, 0.05 * cast[2]];
         let tinted = |shift: f32| {
             star_field(
                 1,
-                [0.05 * cast[0], 0.05, 0.05 * cast[2]],
+                bg,
                 |i| {
                     // Star colours scattered around white, then tinted by the cast.
                     let t = (i % 7) as f32 / 6.0 - 0.5;
@@ -1130,13 +1251,25 @@ mod tests {
         };
         let cfg = only(|c| c.color_calibration_enabled = true);
         let mut state = AstroState::default();
-        let mut img = tinted(0.0);
+        let src = tinted(0.0);
+        let mut img = src.clone();
         apply_astro(&mut img, None, &cfg, &mut state);
         let gain = state.color_gain().expect("enough stars for an estimate");
         let neutral = [gain[0] * cast[0], gain[1], gain[2] * cast[2]];
         assert!((neutral[0] / neutral[1] - 1.0).abs() < 0.05, "R/G {neutral:?}");
         assert!((neutral[2] / neutral[1] - 1.0).abs() < 0.05, "B/G {neutral:?}");
         assert!((luma(gain) - 1.0).abs() < 1e-3, "luminance-neutral gains");
+
+        // Sky between stars is bit-identical, while the star disc itself is neutralised.
+        for (x, y) in [(3u32, 3u32), (36, 36), (120, 37), (200, 170)] {
+            assert_eq!(img.get_rgb_f32(x, y), src.get_rgb_f32(x, y), "sky ({x},{y}) changed");
+        }
+        // Star index 17 (gx=3, gy=2 -> 3+14=17; t = (17%7)/6 - 0.5 = 0) has neutral base colour.
+        let (cx, cy) = (20 + 3 * 33, 20 + 2 * 33);
+        let p = img.get_rgb_f32(cx, cy);
+        let ex = [p[0] - bg[0], p[1] - bg[1], p[2] - bg[2]];
+        assert!((ex[0] / ex[1] - 1.0).abs() < 0.08, "star R/G excess {ex:?}");
+        assert!((ex[2] / ex[1] - 1.0).abs() < 0.08, "star B/G excess {ex:?}");
 
         // A different estimate on the next frame only moves the gains part of the way.
         let mut next = tinted(0.4);
@@ -1150,6 +1283,66 @@ mod tests {
         apply_astro(&mut empty, None, &cfg, &mut state);
         let relaxed = state.color_gain().unwrap();
         assert!((relaxed[0] - 1.0).abs() < (moved[0] - 1.0).abs());
+    }
+
+    #[test]
+    fn colour_calibration_leaves_sky_and_ground_untouched() {
+        let cast = [1.4f32, 1.0, 0.7];
+        let bg = [0.06 * cast[0], 0.06, 0.06 * cast[2]];
+        let src = star_field(1, bg, |_| [cast[0], 1.0, cast[2]], 0.0);
+        let mut mask = SkyMask::full_sky(240, 180);
+        for y in 90..180 {
+            for x in 0..240 {
+                mask.alpha[y * 240 + x] = 0.0;
+            }
+        }
+        let cfg = only(|c| c.color_calibration_enabled = true);
+        let mut img = src.clone();
+        apply_astro(&mut img, Some(&mask), &cfg, &mut AstroState::default());
+
+        // Sky between stars is unchanged, sky star is calibrated, and all ground rows are bit-identical.
+        assert_eq!(img.get_rgb_f32(36, 36), src.get_rgb_f32(36, 36));
+        let (cx, cy) = (20 + 3 * 33, 20 + 33);
+        let p = img.get_rgb_f32(cx, cy);
+        let ex = [p[0] - bg[0], p[1] - bg[1], p[2] - bg[2]];
+        assert!((ex[0] / ex[1] - 1.0).abs() < 0.06 && (ex[2] / ex[1] - 1.0).abs() < 0.06, "{ex:?}");
+        for y in 105..180 {
+            let s = y * 240 * 3;
+            assert_eq!(img.data[s..s + 240 * 3], src.data[s..s + 240 * 3], "ground row {y} changed");
+        }
+    }
+
+    #[test]
+    fn colour_calibration_does_not_double_apply_on_overlapping_stars() {
+        let bg = [0.05f32; 3];
+        let mut img = LinearImage::new_zeroed(80, 64);
+        for y in 0..64 {
+            for x in 0..80 {
+                let d1 = ((x as f32 - 38.0).powi(2) + (y as f32 - 32.0).powi(2)).sqrt();
+                let d2 = ((x as f32 - 41.0).powi(2) + (y as f32 - 32.0).powi(2)).sqrt();
+                let v = 0.20 * ((-d1 * d1 / 4.0).exp() + (-d2 * d2 / 4.0).exp());
+                img.set_rgb_f32(x, y, [bg[0] + v, bg[1] + v, bg[2] + v]);
+            }
+        }
+        let src = img.clone();
+        let stars = [
+            AstroStar { star: Star { x: 38.0, y: 32.0, flux: 1.0, peak: 0.4, snr: 40.0 }, search: 0 },
+            AstroStar { star: Star { x: 41.0, y: 32.0, flux: 1.0, peak: 0.4, snr: 40.0 }, search: 0 },
+        ];
+        let shapes = [
+            Some(StarShape { cx: 38.0, cy: 32.0, bg, hwhm: 1.5 }),
+            Some(StarShape { cx: 41.0, cy: 32.0, bg, hwhm: 1.5 }),
+        ];
+        let gain = [0.75, 1.0, 1.35];
+        apply_star_color_gain(&mut img, None, &stars, &shapes, 3.0, gain);
+
+        // Overlap pixel at (39, 32) is within the core of both stars (weight 1.0): must receive gain once, not gain^2.
+        let b = src.get_rgb_f32(39, 32);
+        let a = img.get_rgb_f32(39, 32);
+        let expected_r = bg[0] + (b[0] - bg[0]) * gain[0];
+        let expected_b = bg[2] + (b[2] - bg[2]) * gain[2];
+        assert!((a[0] - expected_r).abs() < 0.004, "overlap R {} vs expected {}", a[0], expected_r);
+        assert!((a[2] - expected_b).abs() < 0.004, "overlap B {} vs expected {}", a[2], expected_b);
     }
 
     #[test]

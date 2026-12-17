@@ -350,7 +350,7 @@ enum Commands {
         #[arg(long)]
         star_reduction: Option<f32>,
 
-        /// Enable catalog-free star colour calibration
+        /// Enable catalog-free star colour calibration (stars only; leaves sky and ground untouched)
         #[arg(long)]
         star_color_calibration: bool,
 
