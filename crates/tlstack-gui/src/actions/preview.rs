@@ -1,0 +1,519 @@
+//! Preview images: proxies, the astro / develop / mask stages, textures.
+
+use crate::prelude::*;
+
+impl TlStackApp {
+    /// Schedule a debounced (~180 ms) proxy preview refresh when `Auto` is enabled,
+    /// or mark a pending refresh waiting for manual `Refresh` when `Auto` is off.
+    pub(crate) fn schedule_preview_refresh(&mut self) {
+        self.preview_full_res = false;
+        self.pending_preview_since = Some(self.now);
+    }
+
+    /// Force an immediate full-resolution preview refresh with all active settings
+    /// (never inserted into `StageCache`).
+    pub(crate) fn refresh_preview_now(&mut self) {
+        self.preview_full_res = true;
+        self.pending_preview_since = None;
+        self.textures_dirty = true;
+        self.mask_tex_dirty = true;
+    }
+
+    pub(super) fn resolve_loaded_watermark(&mut self) -> Option<Arc<LoadedWatermark>> {
+        if !self.cfg.watermark.is_active() {
+            return None;
+        }
+        let path = self.cfg.watermark.image_path.as_ref()?.clone();
+        if self.watermark_cache_path.as_ref() == Some(&path) {
+            return self.watermark_cache_img.clone();
+        }
+        self.watermark_cache_path = Some(path.clone());
+        match LoadedWatermark::load_from_path(&path) {
+            Ok(loaded) => {
+                let arc = Arc::new(loaded);
+                self.watermark_cache_img = Some(Arc::clone(&arc));
+                Some(arc)
+            }
+            Err(e) => {
+                self.watermark_cache_img = None;
+                self.notify(ToastKind::Warning, format!("Watermark load failed: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Oriented proxy of the frame currently held in `current_image` (cached per image generation).
+    #[cfg(test)]
+    pub(crate) fn current_oriented_proxy(&mut self) -> Option<Arc<LinearImage>> {
+        let img = self.current_image.as_ref()?;
+        Some(oriented_proxy(
+            &mut self.stage_cache,
+            StageId::DecodedProxy,
+            self.current_image_gen,
+            self.compute.effective_proxy_max_dim(),
+            self.cfg.orientation,
+            img,
+        ))
+    }
+
+    /// Oriented proxy of the stacked preview currently held in `stacked_preview`.
+    #[cfg(test)]
+    pub(crate) fn stacked_oriented_proxy(&mut self) -> Option<Arc<LinearImage>> {
+        let stk = self.stacked_preview.clone()?;
+        let max_dim = self.compute.effective_proxy_max_dim();
+        Some(self.stacked_proxy_with_astro(&stk, max_dim))
+    }
+
+    /// The sky mask the astro stage sees (none in all-sky mode), as in the export.
+    pub(super) fn astro_mask(&self) -> Option<&SkyMask> {
+        self.sky_mask
+            .as_ref()
+            .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky)
+    }
+
+    /// Oriented proxy of the stacked frame `stk`, with the astro stage applied when it is on.
+    pub(super) fn stacked_proxy_with_astro(&mut self, stk: &LinearImage, max_dim: u32) -> Arc<LinearImage> {
+        if !self.cfg.astro.is_active() {
+            return oriented_proxy(
+                &mut self.stage_cache,
+                StageId::StackedProxy,
+                self.stacked_preview_gen,
+                max_dim,
+                self.cfg.orientation,
+                stk,
+            );
+        }
+        // Hashing a full-resolution mask is too slow to repeat on every slider step.
+        if self.mask_tex_dirty {
+            self.astro_mask_key = None;
+        }
+        let mask = self
+            .sky_mask
+            .as_ref()
+            .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky);
+        let mask_key = mask.map(|m| {
+            *self.astro_mask_key.get_or_insert_with(|| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (m.width, m.height).hash(&mut h);
+                for a in &m.alpha {
+                    h.write_u32(a.to_bits());
+                }
+                h.finish()
+            })
+        });
+        astro_oriented_proxy(
+            &mut self.stage_cache,
+            self.stacked_preview_gen,
+            max_dim,
+            self.cfg.orientation,
+            stk,
+            (&self.cfg.astro, mask, mask_key),
+            &self.compute,
+        )
+    }
+
+    /// `img` with the develop stage applied, or `None` when the stage is off or neutral.
+    ///
+    /// `base_slot` names a cache slot and a key identifying `img`: the blurred planes the
+    /// local tools need are built once per image and reused while sliders are dragged. The
+    /// develop stage commutes with rotation and mirroring, so it can run on the oriented
+    /// proxy and still match the export (which develops before orienting).
+    pub(super) fn developed(
+        &mut self,
+        img: &LinearImage,
+        base_slot: Option<(usize, u64)>,
+        orientation: Orientation,
+    ) -> Option<LinearImage> {
+        let (develop_on, masks_on) = (self.cfg.develop.is_active(), self.cfg.masks.is_active());
+        if !develop_on && !masks_on {
+            return None;
+        }
+        let mut out = img.clone();
+        // Full-res Refresh (`base_slot.is_none()`) uses the fused GPU Develop+Masks backend
+        // (with safe CPU fallback & warning Toast on error). Interactive Proxy drags
+        // (`base_slot.is_some()`, <= 1600 px) always keep the cached CPU `DetailBase` path
+        // so slider drags stay ~10-20 ms even when `ComputeMode::Gpu` is selected.
+        if base_slot.is_none() {
+            let develop = if develop_on {
+                self.cfg.develop.clone()
+            } else {
+                DevelopConfig::default()
+            };
+            let planes_opt = if masks_on {
+                let (sw, sh) = if orientation.rotation_quarter_turns % 2 == 1 {
+                    (img.height, img.width)
+                } else {
+                    (img.width, img.height)
+                };
+                Some(self.layer_planes_for(sw, sh, base_slot.is_some()))
+            } else {
+                None
+            };
+            let stack = self.cfg.masks.clone();
+            let mode = self.compute.compute_mode;
+            let info = self.compute.run_in_pool(|| {
+                let mask_arg = planes_opt
+                    .as_deref()
+                    .map(|p| (&stack, p, orientation));
+                apply_develop_and_masks_with_compute(&mut out, &develop, None, mask_arg, mode)
+            });
+            if let Some(warn) = info.fallback_warning {
+                self.notify(ToastKind::Warning, warn);
+            }
+            return Some(out);
+        }
+
+        let develop = develop_on.then(|| self.cfg.develop.clone());
+        let base = match (&develop, base_slot) {
+            (Some(dev), Some((slot, key))) if dev.needs_detail() => {
+                let hit = self.develop_bases[slot]
+                    .as_ref()
+                    .filter(|(k, b)| *k == key && b.matches(img))
+                    .map(|(_, b)| Arc::clone(b));
+                Some(hit.unwrap_or_else(|| {
+                    let built = Arc::new(self.compute.run_in_pool(|| DetailBase::build(img, DetailNeeds::ALL)));
+                    self.develop_bases[slot] = Some((key, Arc::clone(&built)));
+                    built
+                }))
+            }
+            _ => None,
+        };
+        let planes = if masks_on {
+            // Layers are defined on the sensor frame: `img` may already be turned.
+            let (sw, sh) = if orientation.rotation_quarter_turns % 2 == 1 {
+                (img.height, img.width)
+            } else {
+                (img.width, img.height)
+            };
+            Some(self.layer_planes_for(sw, sh, base_slot.is_some()))
+        } else {
+            None
+        };
+        let stack = masks_on.then(|| self.cfg.masks.clone());
+        self.compute.run_in_pool(|| {
+            if let Some(dev) = &develop {
+                apply_develop(&mut out, dev, base.as_deref());
+            }
+            if let (Some(p), Some(s)) = (&planes, &stack) {
+                p.apply(&mut out, s, orientation);
+            }
+        });
+        Some(out)
+    }
+
+    /// The sky mask as mask layers see it: `None` (all sky) in All-Sky mode.
+    pub(crate) fn layer_sky_mask(&self) -> Option<&SkyMask> {
+        self.astro_mask()
+    }
+
+    /// Content hash of the sky mask in effect, cached until the mask is edited.
+    pub(crate) fn sky_mask_key(&mut self) -> Option<u64> {
+        if self.mask_tex_dirty {
+            self.astro_mask_key = None;
+        }
+        let mask = self
+            .sky_mask
+            .as_ref()
+            .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky)?;
+        Some(*self.astro_mask_key.get_or_insert_with(|| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (mask.width, mask.height).hash(&mut h);
+            for a in &mask.alpha {
+                h.write_u32(a.to_bits());
+            }
+            h.finish()
+        }))
+    }
+
+    /// Alpha planes of the mask layers for a `w` x `h` sensor frame. They depend on where
+    /// the layers are, not on what they do, so slider drags reuse them; `keep` stores the
+    /// result (proxy previews) or leaves the cache alone (full-resolution Refresh).
+    pub(super) fn layer_planes_for(&mut self, w: u32, h: u32, keep: bool) -> Arc<MaskPlanes> {
+        let uses_sky = self
+            .cfg
+            .masks
+            .layers
+            .iter()
+            .any(|l| l.enabled && matches!(l.shape, MaskShape::Sky | MaskShape::Foreground));
+        let sky_key = if uses_sky { self.sky_mask_key() } else { None };
+        let key = hash_stage_key(&(self.cfg.masks.geometry_key(), w, h, uses_sky, sky_key));
+        if let Some((k, planes)) = &self.layer_planes {
+            if *k == key && planes.matches(&self.cfg.masks, w, h) {
+                return Arc::clone(planes);
+            }
+        }
+        let sky = if uses_sky { self.layer_sky_mask() } else { None };
+        let built = Arc::new(
+            self.compute
+                .run_in_pool(|| MaskPlanes::build(&self.cfg.masks, w, h, sky)),
+        );
+        if keep {
+            self.layer_planes = Some((key, Arc::clone(&built)));
+        }
+        built
+    }
+
+
+    /// RGB8 preview of the stacked frame. Stage order matches the export:
+    /// stack -> astro -> develop -> orientation -> watermark, on the Proxy or (Refresh) at
+    /// full resolution.
+    pub(crate) fn build_stacked_preview_rgb(
+        &mut self,
+        source: &LinearImage,
+        max_tex_side: u32,
+        wm_loaded: Option<&LoadedWatermark>,
+    ) -> (u32, u32, Vec<u8>) {
+        if !self.cfg.astro.is_active() {
+            return self.build_preview_rgb(
+                StageId::StackedProxy,
+                self.stacked_preview_gen,
+                source,
+                max_tex_side,
+                wm_loaded,
+            );
+        }
+        let wm_cfg = self.cfg.watermark.clone();
+        let (w, h, mut rgb) = if self.preview_full_res {
+            // Full-resolution Refresh: nothing full-size enters the StageCache.
+            let mut img = source.clone();
+            let astro = self.cfg.astro;
+            let mask = self.astro_mask();
+            self.compute
+                .run_in_pool(|| apply_astro(&mut img, mask, &astro, &mut AstroState::default()));
+            if let Some(dev) = self.developed(&img, None, Orientation::IDENTITY) {
+                img = dev;
+            }
+            if !self.cfg.orientation.is_identity() {
+                img = self.cfg.orientation.apply_to_image(&img);
+            }
+            img.to_srgb_u8_preview(max_tex_side.max(64), self.preview_exposure)
+        } else {
+            let max_dim = self.compute.effective_proxy_max_dim().min(max_tex_side.max(64));
+            let proxy = self.stacked_proxy_with_astro(source, max_dim);
+            let key = hash_stage_key(&(
+                StageId::AstroProxy,
+                self.stacked_preview_gen,
+                max_dim,
+                self.cfg.orientation,
+                self.cfg.astro.cache_key(),
+                self.astro_mask_key,
+            ));
+            match self.developed(&proxy, Some((1, key)), self.cfg.orientation) {
+                Some(img) => img.to_srgb_u8_preview(max_dim, self.preview_exposure),
+                None => proxy.to_srgb_u8_preview(max_dim, self.preview_exposure),
+            }
+        };
+        if let Some(wm) = wm_loaded {
+            composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg, OutputGamma::Srgb);
+        }
+        (w, h, rgb)
+    }
+
+    /// Render an RGB8 preview buffer for `source` using either the full-resolution Refresh path
+    /// (clamped only to `max_tex_side`, bypassing `StageCache`) or the Proxy `StageCache` path.
+    pub(crate) fn build_preview_rgb(
+        &mut self,
+        stage: StageId,
+        image_gen: u64,
+        source: &LinearImage,
+        max_tex_side: u32,
+        wm_loaded: Option<&LoadedWatermark>,
+    ) -> (u32, u32, Vec<u8>) {
+        let wm_cfg = self.cfg.watermark.clone();
+        let (w, h, mut rgb) = if self.preview_full_res {
+            // Full-resolution Refresh: bypass StageCache completely so full-res frames never enter cache.
+            let oriented_owned = if self.cfg.orientation.is_identity() {
+                None
+            } else {
+                Some(self.cfg.orientation.apply_to_image(source))
+            };
+            let target = oriented_owned.as_ref().unwrap_or(source);
+            let cap = max_tex_side.max(64);
+            match self.developed(target, None, self.cfg.orientation) {
+                Some(img) => img.to_srgb_u8_preview(cap, self.preview_exposure),
+                None => target.to_srgb_u8_preview(cap, self.preview_exposure),
+            }
+        } else {
+            let max_dim = self.compute.effective_proxy_max_dim().min(max_tex_side.max(64));
+            let proxy = oriented_proxy(
+                &mut self.stage_cache,
+                stage,
+                image_gen,
+                max_dim,
+                self.cfg.orientation,
+                source,
+            );
+            let key = hash_stage_key(&(stage, image_gen, max_dim, self.cfg.orientation));
+            // One slot per pane, so the two previews do not evict each other's planes.
+            let slot = usize::from(stage == StageId::StackedProxy);
+            match self.developed(&proxy, Some((slot, key)), self.cfg.orientation) {
+                Some(img) => img.to_srgb_u8_preview(max_dim, self.preview_exposure),
+                None => proxy.to_srgb_u8_preview(max_dim, self.preview_exposure),
+            }
+        };
+        if let Some(wm) = wm_loaded {
+            composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg, OutputGamma::Srgb);
+        }
+        (w, h, rgb)
+    }
+
+    pub(crate) fn rebuild_textures_if_needed(&mut self, ctx: &egui::Context) {
+        let stacked_redrawn = self.textures_dirty;
+        if self.textures_dirty {
+            self.textures_dirty = false;
+            let max_tex_side = (ctx.input(|i| i.max_texture_side) as u32).clamp(600, 16384);
+            let wm_loaded = self.resolve_loaded_watermark();
+
+            if let Some(img) = self.current_image.clone() {
+                let (w, h, rgb) = self.build_preview_rgb(
+                    StageId::DecodedProxy,
+                    self.current_image_gen,
+                    &img,
+                    max_tex_side,
+                    wm_loaded.as_deref(),
+                );
+                let color_img = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
+                self.orig_tex = Some(ctx.load_texture(
+                    "orig_frame",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            if let Some(stk) = self.stacked_preview.clone() {
+                let (w, h, rgb) = self.build_stacked_preview_rgb(&stk, max_tex_side, wm_loaded.as_deref());
+                let color_img = egui::ColorImage::from_rgb([w as usize, h as usize], &rgb);
+                self.stacked_tex = Some(ctx.load_texture(
+                    "stacked_frame",
+                    color_img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            } else {
+                self.stacked_tex = None;
+            }
+        }
+
+        if self.mask_tex_dirty {
+            self.mask_tex_dirty = false;
+            self.astro_mask_key = None;
+            // The astro stage only works on the sky, so an edited mask changes the stacked
+            // preview too: redraw it (debounced, so a brush stroke stays smooth).
+            let layers_follow_sky = self.cfg.masks.is_active()
+                && self.cfg.masks.layers.iter().any(|l| {
+                    l.is_active() && matches!(l.shape, MaskShape::Sky | MaskShape::Foreground)
+                });
+            if (self.cfg.astro.is_active() && self.stacked_preview.is_some() && !stacked_redrawn) || layers_follow_sky {
+                self.schedule_preview_refresh();
+            }
+            if let Some(mask) = &self.sky_mask {
+                let mut rgba = vec![0u8; (mask.width as usize) * (mask.height as usize) * 4];
+                for (i, &a) in mask.alpha.iter().enumerate() {
+                    let base = i * 4;
+                    if a > 0.02 {
+                        // Soft cyan highlight for Sky region
+                        rgba[base] = 56;
+                        rgba[base + 1] = 189;
+                        rgba[base + 2] = 248;
+                        rgba[base + 3] = (a.clamp(0.0, 1.0) * 85.0) as u8;
+                    }
+                }
+                let (oriented_rgba, ow, oh) =
+                    self.cfg.orientation.apply_to_rgba8(&rgba, mask.width, mask.height);
+                let ci = egui::ColorImage::from_rgba_unmultiplied(
+                    [ow as usize, oh as usize],
+                    &oriented_rgba,
+                );
+                self.mask_tex = Some(ctx.load_texture(
+                    "sky_mask",
+                    ci,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
+}
+
+/// Downsampled + oriented proxy of `source`, served from `cache` when possible.
+///
+/// `image_gen` identifies the pixels in `source` (it changes whenever the owning slot is
+/// reassigned), so a cached proxy is never returned for a different image. Borrows `source`
+/// instead of cloning it: a 24 MP frame is ~144 MB.
+pub(super) fn oriented_proxy(
+    cache: &mut StageCache,
+    stage: StageId,
+    image_gen: u64,
+    max_dim: u32,
+    orient: Orientation,
+    source: &LinearImage,
+) -> Arc<LinearImage> {
+    let base_key = hash_stage_key(&(stage, image_gen, max_dim));
+    if orient.is_identity() {
+        if let Some(hit) = cache.get(stage, base_key) {
+            return hit;
+        }
+        let ds = Arc::new(downsample_proxy(source, max_dim));
+        cache.insert(stage, base_key, Arc::clone(&ds));
+        return ds;
+    }
+    let orient_key = hash_stage_key(&(stage, image_gen, max_dim, orient));
+    if let Some(hit) = cache.get(StageId::OrientedProxy, orient_key) {
+        return hit;
+    }
+    let base_proxy = if let Some(hit) = cache.get(stage, base_key) {
+        hit
+    } else {
+        let ds = Arc::new(downsample_proxy(source, max_dim));
+        cache.insert(stage, base_key, Arc::clone(&ds));
+        ds
+    };
+    let oriented = Arc::new(orient.apply_to_image(&base_proxy));
+    cache.insert(StageId::OrientedProxy, orient_key, Arc::clone(&oriented));
+    oriented
+}
+
+/// Stacked proxy with the astro stage applied, then oriented.
+///
+/// Stage order matches the export: stack -> astro -> orientation. The astro result is cached
+/// on the settings and the sky mask, so turning the image or changing the watermark reuses it
+/// and only an astro control (or the mask) recomputes it.
+pub(super) fn astro_oriented_proxy(
+    cache: &mut StageCache,
+    image_gen: u64,
+    max_dim: u32,
+    orient: Orientation,
+    source: &LinearImage,
+    (astro, mask, mask_key): (&AstroConfig, Option<&SkyMask>, Option<u64>),
+    compute: &ComputeSettings,
+) -> Arc<LinearImage> {
+    let astro_key = hash_stage_key(&(StageId::AstroProxy, image_gen, max_dim, astro.cache_key(), mask_key));
+    let oriented_key = hash_stage_key(&(astro_key, orient));
+    if !orient.is_identity() {
+        if let Some(hit) = cache.get(StageId::OrientedProxy, oriented_key) {
+            return hit;
+        }
+    }
+    let processed = if let Some(hit) = cache.get(StageId::AstroProxy, astro_key) {
+        hit
+    } else {
+        let base = oriented_proxy(
+            cache,
+            StageId::StackedProxy,
+            image_gen,
+            max_dim,
+            Orientation::IDENTITY,
+            source,
+        );
+        let mut img = (*base).clone();
+        compute.run_in_pool(|| apply_astro(&mut img, mask, astro, &mut AstroState::default()));
+        let img = Arc::new(img);
+        cache.insert(StageId::AstroProxy, astro_key, Arc::clone(&img));
+        img
+    };
+    if orient.is_identity() {
+        return processed;
+    }
+    let oriented = Arc::new(orient.apply_to_image(&processed));
+    cache.insert(StageId::OrientedProxy, oriented_key, Arc::clone(&oriented));
+    oriented
+}

@@ -1,0 +1,202 @@
+//! Per-sequence adjustments: keyframes, the sidecar file and XMP import.
+
+use crate::prelude::*;
+
+impl TlStackApp {
+    /// File name of the frame under the scrubber, as keyframes address it.
+    pub(crate) fn current_frame_key(&self) -> Option<String> {
+        self.input_frames.get(self.current_frame_idx).map(|p| frame_key(p))
+    }
+
+    /// With keyframes present, load the values interpolated for the current frame into the
+    /// sliders, so what is shown is what that frame gets on export.
+    pub(crate) fn sync_develop_to_frame(&mut self) {
+        if self.cfg.keyframes.keyframes.is_empty() {
+            return;
+        }
+        let (resolved, enabled) = self.keyframes_as_exported();
+        if resolved.is_empty() {
+            return;
+        }
+        // An excluded frame is not exported; show what its nearest exported neighbour gets.
+        let Some(pos) = enabled
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, orig)| orig.abs_diff(self.current_frame_idx))
+            .map(|(pos, _)| pos)
+        else {
+            return;
+        };
+        let next = resolved.develop_for(&self.cfg.develop, pos);
+        if next != self.cfg.develop {
+            self.cfg.develop = next;
+            self.textures_dirty = true;
+        }
+    }
+
+    /// Keyframes resolved exactly as a run resolves them: against the enabled frames only,
+    /// so excluding frames between two keyframes changes preview and export alike. Returns
+    /// the resolved keyframes and the original index of every enabled frame.
+    pub(super) fn keyframes_as_exported(&self) -> (tlstack_core::ResolvedKeyframes, Vec<usize>) {
+        let enabled: Vec<usize> = (0..self.input_frames.len())
+            .filter(|i| self.frame_enabled.get(*i).copied().unwrap_or(true))
+            .collect();
+        let frames: Vec<PathBuf> = enabled.iter().map(|i| self.input_frames[*i].clone()).collect();
+        (self.cfg.keyframes.resolve(&frames), enabled)
+    }
+
+    /// Original frame indices that carry a keyframe the export will use (scrubber markers).
+    pub(crate) fn keyframe_frame_indices(&self) -> Vec<usize> {
+        if self.cfg.keyframes.keyframes.is_empty() {
+            return Vec::new();
+        }
+        let (resolved, enabled) = self.keyframes_as_exported();
+        resolved.indices().into_iter().filter_map(|i| enabled.get(i).copied()).collect()
+    }
+
+    /// `Reset all`: neutral adjustments and curves. Keyframes are kept and not touched, so
+    /// the values they control are re-read from them.
+    pub(crate) fn reset_develop(&mut self) {
+        self.cfg.develop.reset();
+        self.sync_develop_to_frame();
+        self.preview_full_res = false;
+        self.textures_dirty = true;
+    }
+
+    /// Pin the keyframed values of the current settings on the current frame.
+    pub(crate) fn set_keyframe_here(&mut self) {
+        if let Some(name) = self.current_frame_key() {
+            let key = Keyframe::capture(&name, &self.cfg.develop);
+            self.cfg.keyframes.set(key);
+        }
+    }
+
+    /// Called after the card changed `cfg.develop` (`before` is the previous value).
+    pub(crate) fn on_develop_edited(&mut self, before: &DevelopConfig) {
+        // Cheap enough to redraw at once instead of waiting for the debounce.
+        self.preview_full_res = false;
+        self.textures_dirty = true;
+        let d = &self.cfg.develop;
+        let keyed_changed = d.exposure != before.exposure
+            || d.temperature != before.temperature
+            || d.tint != before.tint
+            || d.curves.rgb != before.curves.rgb;
+        if keyed_changed && !self.cfg.keyframes.keyframes.is_empty() {
+            self.set_keyframe_here();
+        }
+    }
+
+    pub(super) fn current_sidecar(&self) -> Sidecar {
+        Sidecar {
+            develop: self.cfg.develop.clone(),
+            keyframes: self.cfg.keyframes.clone(),
+            masks: self.cfg.masks.clone(),
+        }
+    }
+
+    /// True when adjustments or keyframes differ from what the sidecar holds. Values that
+    /// only follow the scrubber between keyframes do not count as a change.
+    pub(crate) fn sidecar_is_unsaved(&self) -> bool {
+        let mut now = self.current_sidecar();
+        let mut saved = self.sidecar_baseline.clone();
+        if !now.keyframes.keyframes.is_empty() {
+            for d in [&mut now.develop, &mut saved.develop] {
+                d.exposure = 0.0;
+                d.temperature = 0.0;
+                d.tint = 0.0;
+                d.curves.rgb = CurvePoints::default();
+            }
+        }
+        now != saved
+    }
+
+    /// Load `sequence.tlstack.xml` from `dir` if it exists. A sidecar wins over whatever is
+    /// set at the moment; without one, a newly opened folder starts with no keyframes.
+    pub(crate) fn load_sidecar_for(&mut self, dir: &Path, new_folder: bool) {
+        match Sidecar::load_for_dir(dir) {
+            Ok(Some(side)) => {
+                if new_folder || side != self.sidecar_baseline {
+                    self.cfg.develop = side.develop.clone();
+                    self.cfg.keyframes = side.keyframes.clone();
+                    self.cfg.masks = side.masks.clone();
+                    self.reset_layer_session();
+                    self.notify(
+                        ToastKind::Info,
+                        format!(
+                            "Loaded adjustments from {SIDECAR_FILE_NAME} ({} keyframes, {} mask layers)",
+                            side.keyframes.keyframes.len(),
+                            side.masks.layers.len()
+                        ),
+                    );
+                }
+                self.sidecar_baseline = side;
+            }
+            Ok(None) => {
+                if new_folder {
+                    // Keyframes and mask layers belong to the sequence that was open before.
+                    self.cfg.keyframes.keyframes.clear();
+                    self.cfg.masks.layers.clear();
+                    self.reset_layer_session();
+                    self.sidecar_baseline = self.current_sidecar();
+                }
+            }
+            Err(e) => {
+                if new_folder {
+                    // Never carry another sequence's keyframes or layers over an unreadable sidecar.
+                    self.cfg.keyframes.keyframes.clear();
+                    self.cfg.masks.layers.clear();
+                    self.reset_layer_session();
+                    self.sidecar_baseline = self.current_sidecar();
+                }
+                self.notify(
+                    ToastKind::Warning,
+                    format!("Could not read {SIDECAR_FILE_NAME}: {e}. Saving the sidecar will replace it."),
+                );
+            }
+        }
+        self.develop_bases = [None, None];
+        self.textures_dirty = true;
+    }
+
+    /// Write the adjustments and keyframes next to the photos (never into them).
+    pub(crate) fn save_sidecar(&mut self) {
+        let Some(dir) = self.input_dir.clone() else {
+            return;
+        };
+        let side = self.current_sidecar();
+        match side.save_for_dir(&dir) {
+            Ok(path) => {
+                self.sidecar_baseline = side;
+                self.notify(ToastKind::Success, format!("Saved {}", path.display()));
+            }
+            Err(e) => self.notify(ToastKind::Error, format!("Could not save the sidecar: {e}")),
+        }
+    }
+
+    /// Import Lightroom / Camera Raw `.xmp` sidecars found next to the frames (read only).
+    pub(crate) fn import_xmp(&mut self) {
+        match import_xmp_sequence(&self.input_frames, &self.cfg.develop) {
+            Ok(Some(import)) => {
+                self.cfg.develop = import.develop;
+                let keys = import.keyframes.len();
+                if keys > 0 {
+                    self.cfg.keyframes.keyframes = import.keyframes;
+                }
+                self.sync_develop_to_frame();
+                self.textures_dirty = true;
+                self.notify(
+                    ToastKind::Success,
+                    format!(
+                        "Imported {} .xmp file(s), {keys} keyframe(s). White balance is an approximation: check it by eye.",
+                        import.files_read
+                    ),
+                );
+            }
+            Ok(None) => self.notify(
+                ToastKind::Info,
+                "No .xmp files with white balance, exposure or tone curve next to these photos",
+            ),
+            Err(e) => self.notify(ToastKind::Error, format!("XMP import failed: {e}")),
+        }
+    }
+}

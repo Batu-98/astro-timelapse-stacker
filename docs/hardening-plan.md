@@ -11,7 +11,7 @@ güncellenir.
 | 3 | Elle arayüz denemesi | Kullanıcı + gerçek sekans | Bekliyor |
 | 4 | Gerçek veri (`tests/TL01`, Lightroom `.xmp`) | Kullanıcının dosyaları | Bekliyor |
 | 5 | Astro aşaması CPU paralelleştirme (isteğe bağlı) | Adım 4 | Bekliyor |
-| 6 | `actions.rs` bölme (isteğe bağlı) | — | Bekliyor |
+| 6 | `actions.rs` bölme | — | Tamamlandı |
 
 ## 1. CI
 
@@ -100,10 +100,19 @@ Faz 5 ölçümünde astro araçları açıkken sürenin ~%45'i bu aşamada ve CP
 - Çıktı bit düzeyinde aynı kalmalı (ROADMAP §14).
 - TL01 olmadan anlamlı ölçülemez; adım 4'e bağlı.
 
-## 6. `actions.rs` bölme (isteğe bağlı)
+## 6. `actions.rs` bölme
 
-~2.850 satır. Davranış değiştirmeden konuya göre modüllere ayrılır (önizleme, sidecar,
-kuyruk/export, testler). Faz 6 arayüz işinden hemen önce yapılırsa en az çakışma olur.
+Tamamlandı. ~2.850 satırlık dosya, davranış değiştirilmeden `actions/` klasörüne ayrıldı:
+
+| Dosya | İçerik | Satır |
+| :--- | :--- | :-: |
+| `mod.rs` | Ayarlar, presetler, diyaloglar, bildirimler, oturum, kare gezinme | ~490 |
+| `runs.rs` | Klasör yükleme, kalibrasyon master'ları, önizleme ve toplu çalıştırma, kuyruk | ~680 |
+| `preview.rs` | Proxy'ler, astro / develop / maske aşamaları, dokular | ~520 |
+| `sidecar.rs` | Keyframe'ler, sidecar dosyası, XMP içe aktarma | ~200 |
+| `tests.rs` | Bu modülün testleri | ~985 |
+
+Tek kod değişikliği görünürlük: modüller arası çağrılan özel fonksiyonlar `pub(super)` oldu.
 
 ## Sıra
 
