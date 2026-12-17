@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: clippy, test, build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned: a new stable brings new clippy lints, which -D warnings turns into failures.
+      # Raise it deliberately, together with any lint fixes.
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy (core without GPU)
+        run: cargo clippy -p tlstack-core --no-default-features --all-targets --locked -- -D warnings
+      # Tests that need the tests/TL01 NEF set are #[ignore]d and stay local.
+      # Interactive-speed budgets are measured but not enforced here (see timing_budgets_enforced).
+      - name: Test
+        run: cargo test --release --workspace --locked
+      # Shows whether the GPU parity tests ran on an adapter or were skipped on this runner.
+      - name: GPU adapter used by the tests
+        # --workspace keeps the feature set of the Test step, so nothing is rebuilt.
+        run: cargo test --release --workspace --locked gpu_adapter_report -- --nocapture
+      # Prints the interactive-speed timings (measured but not enforced on shared runners).
+      - name: Interactive-speed timings
+        run: cargo test --release --workspace --locked -- --nocapture slider_and_curve_drag_on_the_proxy_stays_under_40_ms layer_slider_and_brush_edits_redraw_the_proxy_quickly
+      - name: Build
+        run: cargo build --release --workspace --locked
+      - name: Third-party notices are up to date
+        run: python tools/third_party_notices.py --check

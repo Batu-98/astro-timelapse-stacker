@@ -1,0 +1,984 @@
+use super::*;
+
+fn flat_image(value: u16) -> LinearImage {
+    let mut img = LinearImage::new_zeroed(8, 4);
+    img.data.fill(value);
+    img
+}
+
+#[test]
+fn proxy_cache_never_serves_a_previous_frame() {
+    let mut app = TlStackApp::new_for_test();
+    app.input_frames = vec![PathBuf::from("a.tif"), PathBuf::from("b.tif")];
+    app.current_frame_idx = 0;
+    app.tx.send(WorkerMsg::FrameLoaded { session_id: app.session_id, index: 0, image: flat_image(100) }).unwrap();
+    app.poll_messages(&egui::Context::default());
+    assert_eq!(app.current_oriented_proxy().unwrap().data[0], 100);
+
+    // The user moves to frame 1; a refresh fires while frame 0 is still on screen.
+    app.current_frame_idx = 1;
+    assert_eq!(app.current_oriented_proxy().unwrap().data[0], 100);
+    // Frame 1 arrives: the proxy must show it, not the entry cached during the load.
+    app.tx.send(WorkerMsg::FrameLoaded { session_id: app.session_id, index: 1, image: flat_image(200) }).unwrap();
+    app.poll_messages(&egui::Context::default());
+    assert_eq!(app.current_oriented_proxy().unwrap().data[0], 200);
+}
+
+#[test]
+fn proxy_cache_follows_a_rerun_preview_and_hits_on_orientation_change() {
+    let mut app = TlStackApp::new_for_test();
+    let preview = |v: u16| WorkerMsg::PreviewDone {
+        session_id: 1,
+        result: Ok(tlstack_core::pipeline::PreviewResult {
+            reference_image: flat_image(v),
+            stacked_image: flat_image(v + 1),
+            reference_stars: Vec::new(),
+            avg_inliers: 0,
+            avg_rms_px: 0.0,
+            alignment_failures: 0,
+            elapsed_secs: 0.0,
+            passthrough: false,
+            compute_backend_used: "CPU".to_string(),
+            gpu_fallback_warning: None,
+        }),
+    };
+    app.tx.send(preview(10)).unwrap();
+    app.poll_messages(&egui::Context::default());
+    assert_eq!(app.current_oriented_proxy().unwrap().data[0], 10);
+    assert_eq!(app.stacked_oriented_proxy().unwrap().data[0], 11);
+
+    // Same frame, same dimensions, different pixels: both sides must update.
+    app.tx.send(preview(50)).unwrap();
+    app.poll_messages(&egui::Context::default());
+    assert_eq!(app.current_oriented_proxy().unwrap().data[0], 50);
+    assert_eq!(app.stacked_oriented_proxy().unwrap().data[0], 51);
+
+    // Rotating reuses the cached downsample (upstream is not recomputed)...
+    let before = app.stage_cache.stats();
+    app.cfg.orientation.rotate_cw();
+    let rotated = app.stacked_oriented_proxy().unwrap();
+    assert_eq!((rotated.width, rotated.height), (4, 8));
+    let after = app.stage_cache.stats();
+    assert_eq!(after.hits, before.hits + 1);
+    // ...and asking again is a pure hit on the oriented entry.
+    app.stacked_oriented_proxy().unwrap();
+    assert_eq!(app.stage_cache.stats().hits, after.hits + 1);
+    assert_eq!(app.stage_cache.stats().misses, after.misses);
+}
+
+/// Whether interactive-speed budgets are asserted. They are release-build figures for a
+/// developer machine: unoptimised builds are several times slower, and shared CI
+/// runners (which set `CI`) are too uneven, so there the times are only printed.
+fn timing_budgets_enforced() -> bool {
+    !cfg!(debug_assertions) && std::env::var_os("CI").is_none()
+}
+
+/// A star field the astro stage has something to do with.
+fn starry_image() -> LinearImage {
+    let (w, h) = (320u32, 240u32);
+    let mut img = LinearImage::new_zeroed(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let mut v = 0.05f32;
+            for gy in 0..5u32 {
+                for gx in 0..7u32 {
+                    let (cx, cy) = (30.0 + gx as f32 * 43.0, 30.0 + gy as f32 * 45.0);
+                    let d2 = (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2);
+                    v += 0.3 * (-d2 / (2.0 * 1.6 * 1.6)).exp();
+                }
+            }
+            img.set_rgb_f32(x, y, [v, v * 0.8, v * 0.6]);
+        }
+    }
+    img
+}
+
+#[test]
+fn astro_stage_shows_in_the_stacked_proxy_and_is_cached_across_orientation() {
+    let mut app = TlStackApp::new_for_test();
+    app.stacked_preview = Some(starry_image());
+    app.stacked_preview_gen = 1;
+    let plain = app.stacked_oriented_proxy().unwrap();
+
+    app.cfg.astro.star_reduction_enabled = true;
+    app.cfg.astro.star_reduction_strength = 1.0;
+    let reduced = app.stacked_oriented_proxy().unwrap();
+    assert!(reduced.data != plain.data, "astro settings must change the preview");
+
+    // Same settings again: served from the cache, bit-identical.
+    let hits = app.stage_cache.stats().hits;
+    let again = app.stacked_oriented_proxy().unwrap();
+    assert!(Arc::ptr_eq(&reduced, &again));
+    assert_eq!(app.stage_cache.stats().hits, hits + 1);
+
+    // Turning the image reuses the astro result instead of recomputing it.
+    app.cfg.orientation.rotate_cw();
+    let turned = app.stacked_oriented_proxy().unwrap();
+    assert_eq!((turned.width, turned.height), (reduced.height, reduced.width));
+    assert!(turned.data == app.cfg.orientation.apply_to_image(&reduced).data);
+
+    // A different setting is a different image; switching everything off restores the plain proxy.
+    app.cfg.orientation = Orientation::IDENTITY;
+    app.cfg.astro.star_reduction_strength = 0.3;
+    let lighter = app.stacked_oriented_proxy().unwrap();
+    assert!(lighter.data != reduced.data);
+
+    // The texture path uses the same image, on the Proxy and on a full-resolution Refresh.
+    app.preview_exposure = 0.0;
+    let shown = app.build_stacked_preview_rgb(&starry_image(), 4096, None);
+    assert!(shown.2 == lighter.to_srgb_u8_preview(4096, 0.0).2);
+    app.preview_full_res = true;
+    assert!(app.build_stacked_preview_rgb(&starry_image(), 4096, None).2 == shown.2);
+    app.preview_full_res = false;
+    app.cfg.astro.star_reduction_enabled = false;
+    assert!(app.stacked_oriented_proxy().unwrap().data == plain.data);
+
+    // The sky mask is part of the key: masking the stars out leaves them untouched.
+    app.cfg.astro.star_reduction_enabled = true;
+    app.sky_mask = Some(SkyMask::empty(320, 240));
+    app.mask_tex_dirty = true;
+    assert!(app.stacked_oriented_proxy().unwrap().data == plain.data);
+}
+
+/// 1600 px proxy with a gradient and some structure, like a real preview frame.
+fn proxy_sized_image() -> LinearImage {
+    let (w, h) = (1600u32, 1067u32);
+    let mut img = LinearImage::new_zeroed(w, h);
+    for (i, px) in img.data.chunks_mut(3).enumerate() {
+        let (x, y) = ((i as u32 % w) as f32, (i as u32 / w) as f32);
+        let v = 0.02 + 0.6 * (x / w as f32) * (y / h as f32) + 0.02 * ((x * 0.37).sin() * (y * 0.29).cos());
+        let v = (v.clamp(0.0, 1.0) * 65535.0) as u16;
+        px[0] = v;
+        px[1] = (v as f32 * 0.9) as u16;
+        px[2] = (v as f32 * 0.8) as u16;
+    }
+    img
+}
+
+#[test]
+fn develop_shows_in_both_previews_and_follows_the_master_switch() {
+    let mut app = TlStackApp::new_for_test();
+    app.preview_exposure = 0.0;
+    let img = starry_image();
+    app.stacked_preview_gen = 1;
+    let plain_cur = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+    let plain_stk = app.build_stacked_preview_rgb(&img, 4096, None);
+
+    app.cfg.develop.enabled = true;
+    app.cfg.develop.exposure = 1.0;
+    app.cfg.develop.clarity = 40.0;
+    app.cfg.develop.curves.rgb = CurvePoints(vec![[0.0, 0.0], [0.4, 0.55], [1.0, 1.0]]);
+    let dev_cur = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+    let dev_stk = app.build_stacked_preview_rgb(&img, 4096, None);
+    let mean = |v: &[u8]| v.iter().map(|b| *b as f64).sum::<f64>() / v.len() as f64;
+    assert!(mean(&dev_cur.2) > mean(&plain_cur.2) * 1.2, "current frame must be developed");
+    assert!(mean(&dev_stk.2) > mean(&plain_stk.2) * 1.2, "stacked frame must be developed");
+    assert!(app.develop_bases[0].is_some() && app.develop_bases[1].is_some());
+
+    // What the preview shows is what the export stage produces.
+    let mut expected = img.clone();
+    apply_develop(&mut expected, &app.cfg.develop, None);
+    assert!(dev_stk.2 == expected.to_srgb_u8_preview(4096, 0.0).2);
+
+    // Develop runs before orientation in the export; the preview may run it after.
+    app.cfg.orientation.rotate_cw();
+    let turned = app.build_stacked_preview_rgb(&img, 4096, None);
+    let want = app.cfg.orientation.apply_to_image(&expected).to_srgb_u8_preview(4096, 0.0);
+    assert_eq!((turned.0, turned.1), (want.0, want.1));
+    assert!(turned.2 == want.2, "develop must commute with orientation");
+    app.cfg.orientation = Orientation::IDENTITY;
+
+    // Full-resolution Refresh shows the same stage.
+    app.preview_full_res = true;
+    assert!(app.build_stacked_preview_rgb(&img, 4096, None).2 == dev_stk.2);
+    assert!(app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None).2 == dev_cur.2);
+    app.preview_full_res = false;
+
+    // Master switch off: exactly the undeveloped preview, values kept.
+    app.cfg.develop.enabled = false;
+    assert!(app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None).2 == plain_cur.2);
+    assert!(app.build_stacked_preview_rgb(&img, 4096, None).2 == plain_stk.2);
+    assert_eq!(app.cfg.develop.exposure, 1.0);
+}
+
+/// Roadmap criterion: dragging a slider or a curve point redraws a 1600 px proxy in < 40 ms.
+#[test]
+fn slider_and_curve_drag_on_the_proxy_stays_under_40_ms() {
+    let mut app = TlStackApp::new_for_test();
+    app.compute.proxy_max_dim = 1600;
+    let img = proxy_sized_image();
+    app.cfg.develop.enabled = true;
+    app.cfg.develop.contrast = 25.0;
+    app.cfg.develop.shadows = 30.0;
+    app.cfg.develop.clarity = 30.0;
+    app.cfg.develop.texture = 20.0;
+    app.cfg.develop.vibrance = 20.0;
+    // First draw builds the proxy and the blurred planes; a drag only repeats what follows.
+    let _ = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+    let mut best = f64::MAX;
+    for step in 0..12 {
+        app.cfg.develop.exposure = 0.1 * step as f32;
+        app.cfg.develop.curves.rgb = CurvePoints(vec![[0.0, 0.0], [0.4, 0.45 + 0.01 * step as f32], [1.0, 1.0]]);
+        let t = std::time::Instant::now();
+        let out = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+        best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(out.0, 1600);
+    }
+    eprintln!("develop proxy redraw (1600 px, curve + sliders + local tools): best {best:.1} ms");
+    if timing_budgets_enforced() {
+        assert!(best < 40.0, "proxy redraw took {best:.1} ms");
+    }
+}
+
+#[test]
+fn sidecar_is_loaded_with_the_folder_and_saved_only_on_request() {
+    let dir = temp_frames_dir("sidecar", &["a1.png", "a2.png", "a3.png"]);
+    let mut develop = DevelopConfig { enabled: true, contrast: 30.0, ..Default::default() };
+    develop.curves.blue = CurvePoints(vec![[0.0, 0.0], [0.5, 0.4], [1.0, 1.0]]);
+    let mut side = Sidecar { develop, ..Default::default() };
+    side.keyframes.exif_compensation = true;
+    side.keyframes.set(Keyframe { frame: "a1.png".into(), exposure: 0.0, ..Default::default() });
+    side.keyframes.set(Keyframe { frame: "a3.png".into(), exposure: 2.0, ..Default::default() });
+    side.save_for_dir(&dir).unwrap();
+    let source_before = std::fs::read(dir.join("a2.png")).unwrap();
+
+    // Opening the folder applies the sidecar, whatever was set before.
+    let mut app = TlStackApp::new_for_test();
+    app.cfg.develop.saturation = 50.0;
+    app.load_input_dir(dir.clone());
+    assert_eq!(app.input_frames.len(), 3, "the sidecar is not mistaken for a frame");
+    assert!(app.cfg.develop.enabled && app.cfg.develop.contrast == 30.0);
+    assert_eq!(app.cfg.develop.saturation, 0.0);
+    assert_eq!(app.cfg.develop.curves.blue, side.develop.curves.blue);
+    assert!(app.cfg.keyframes.exif_compensation);
+    assert_eq!(app.cfg.keyframes.keyframes.len(), 2);
+    // The middle frame is selected: its sliders show the interpolated value.
+    assert_eq!(app.current_frame_idx, 1);
+    assert!((app.cfg.develop.exposure - 1.0).abs() < 1e-3, "{}", app.cfg.develop.exposure);
+    assert!(!app.sidecar_is_unsaved(), "scrubbing between keyframes is not an edit");
+    // The run gets the keyframes although presets do not carry them.
+    assert_eq!(app.build_effective_config().keyframes, app.cfg.keyframes);
+    assert_eq!(app.build_effective_config().develop, app.cfg.develop);
+
+    // Scrubbing follows the ramp; editing a keyed value pins a keyframe on this frame.
+    app.select_frame(2);
+    assert!((app.cfg.develop.exposure - 2.0).abs() < 1e-3);
+    app.select_frame(1);
+    let before = app.cfg.develop.clone();
+    app.cfg.develop.exposure = 0.25;
+    app.on_develop_edited(&before);
+    assert!(app.cfg.keyframes.has("a2.png"));
+    assert!(app.sidecar_is_unsaved());
+    // A non-keyed slider does not create keyframes.
+    app.select_frame(0);
+    let before = app.cfg.develop.clone();
+    app.cfg.develop.contrast = 10.0;
+    app.on_develop_edited(&before);
+    assert_eq!(app.cfg.keyframes.keyframes.len(), 3);
+
+    // Rescanning the folder keeps unsaved edits; nothing is written until Save.
+    app.load_input_dir(dir.clone());
+    assert_eq!(app.cfg.develop.contrast, 10.0);
+    assert_eq!(app.cfg.keyframes.keyframes.len(), 3);
+    assert_eq!(Sidecar::load_for_dir(&dir).unwrap().unwrap(), side);
+    app.save_sidecar();
+    let stored = Sidecar::load_for_dir(&dir).unwrap().unwrap();
+    assert_eq!(stored.keyframes.keyframes.len(), 3);
+    assert_eq!(stored.develop.contrast, 10.0);
+    assert!(!app.sidecar_is_unsaved());
+    assert_eq!(std::fs::read(dir.join("a2.png")).unwrap(), source_before, "frames are never written");
+
+    // A stacking preset changes neither the look nor the keyframes.
+    app.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+    assert_eq!(app.cfg.develop.contrast, 10.0);
+    assert_eq!(app.cfg.keyframes.keyframes.len(), 3);
+    assert!(!app.preset_is_modified());
+
+    // Another folder without a sidecar keeps the look but not this sequence's keyframes.
+    let other = temp_frames_dir("sidecar_other", &["b1.png", "b2.png"]);
+    app.load_input_dir(other.clone());
+    assert!(app.cfg.keyframes.keyframes.is_empty());
+    assert_eq!(app.cfg.develop.contrast, 10.0);
+    assert!(!sidecar_path_for_dir(&other).exists());
+
+    // Queueing the first folder picks up its own sidecar.
+    app.add_folders_to_queue(vec![dir.clone()]);
+    assert_eq!(app.batch_queue.last().unwrap().cfg.keyframes.keyframes.len(), 3);
+
+    // The look survives a restart through the persisted state.
+    let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+    let saved: PersistedGuiState = serde_json::from_str(&json).unwrap();
+    let mut restored = TlStackApp::new_for_test();
+    restored.restore_persisted(saved);
+    assert_eq!(restored.cfg.develop, app.cfg.develop);
+    assert!(restored.cfg.keyframes.exif_compensation);
+}
+
+#[test]
+fn keyframes_follow_the_exported_frames_and_survive_reset_and_bad_sidecars() {
+    let dir = temp_frames_dir("kf_excluded", &["a1.png", "a2.png", "a3.png", "a4.png", "a5.png"]);
+    let mut app = TlStackApp::new_for_test();
+    app.load_input_dir(dir.clone());
+    app.cfg.develop.enabled = true;
+    app.cfg.keyframes.set(Keyframe { frame: "a1.png".into(), exposure: 0.0, ..Default::default() });
+    app.cfg.keyframes.set(Keyframe { frame: "a5.png".into(), exposure: 3.0, ..Default::default() });
+    // a2 is excluded: the export sees a1, a3, a4, a5, so a3 sits one third along the ramp.
+    app.frame_enabled[1] = false;
+    app.current_frame_idx = 0;
+    app.select_frame(2);
+    let run_frames = app.enabled_frames();
+    let want = app
+        .cfg
+        .keyframes
+        .resolve(&run_frames)
+        .develop_for(&app.cfg.develop, 1)
+        .exposure;
+    assert!((app.cfg.develop.exposure - want).abs() < 1e-6);
+    assert!((want - 1.5).abs() > 0.2, "must differ from the all-frames position ({want})");
+    assert_eq!(app.keyframe_frame_indices(), vec![0, 4], "markers sit on the original frames");
+
+    // Reset all neither adds a keyframe nor changes the keyed value of this frame.
+    app.cfg.develop.contrast = 40.0;
+    app.reset_develop();
+    assert_eq!(app.cfg.keyframes.keyframes.len(), 2);
+    assert_eq!(app.cfg.develop.contrast, 0.0);
+    assert!((app.cfg.develop.exposure - want).abs() < 1e-6);
+
+    // An unreadable sidecar in a newly opened folder does not inherit these keyframes.
+    let broken = temp_frames_dir("kf_broken", &["b1.png", "b2.png"]);
+    std::fs::write(sidecar_path_for_dir(&broken), b"<tlstack><develop").unwrap();
+    app.load_input_dir(broken.clone());
+    assert!(app.cfg.keyframes.keyframes.is_empty());
+    assert_eq!(std::fs::read(sidecar_path_for_dir(&broken)).unwrap(), b"<tlstack><develop");
+}
+
+/// Radial, brush and foreground layers placed off-centre, so a wrong orientation shows.
+fn off_centre_layers(app: &mut TlStackApp, w: u32, h: u32) {
+    let mut brush = BrushMask::for_frame(w, h);
+    brush.stroke((0.1, 0.85), (0.35, 0.6), 0.06, 0.9, false);
+    app.cfg.masks.add(MaskShape::Radial(RadialMask {
+        cx: 0.8,
+        cy: 0.25,
+        rx: 0.3,
+        ry: 0.12,
+        angle_deg: 30.0,
+    }));
+    app.cfg.masks.add(MaskShape::Brush(brush));
+    app.cfg.masks.add(MaskShape::Foreground);
+    app.cfg.masks.layers[0].adjust.exposure = 1.0;
+    app.cfg.masks.layers[1].adjust.temperature = 50.0;
+    app.cfg.masks.layers[1].adjust.saturation = 40.0;
+    app.cfg.masks.layers[2].adjust.exposure = -1.0;
+    app.cfg.masks.layers[2].feather = 8.0;
+}
+
+#[test]
+fn mask_layers_show_in_the_preview_exactly_where_the_export_puts_them() {
+    let mut app = TlStackApp::new_for_test();
+    app.preview_exposure = 0.0;
+    let img = starry_image();
+    app.stacked_preview_gen = 1;
+    let plain = app.build_stacked_preview_rgb(&img, 4096, None);
+
+    // Layers alone, global adjustments off and neutral: still applied.
+    off_centre_layers(&mut app, img.width, img.height);
+    let mut sky = SkyMask::empty(img.width, img.height);
+    sky.alpha[..(img.width * 90) as usize].fill(1.0);
+    app.sky_mask = Some(sky.clone());
+    app.mask_tex_dirty = true;
+    assert!(!app.cfg.develop.is_active());
+    let shown = app.build_stacked_preview_rgb(&img, 4096, None);
+    assert!(shown.2 != plain.2, "layers must show without any global adjustment");
+    assert!(app.layer_planes.is_some());
+
+    // The export stage: sensor orientation, planes built for the frame.
+    let mut export = img.clone();
+    tlstack_core::apply_masks(&mut export, &app.cfg.masks, Some(&sky));
+    assert!(shown.2 == export.to_srgb_u8_preview(4096, 0.0).2);
+    // The run is handed the same layers.
+    assert_eq!(app.build_effective_config().masks, app.cfg.masks);
+
+    // Turned and mirrored previews show each layer where the export puts it.
+    let close = |a: &[u8], b: &[u8]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 1);
+    for step in 0..4 {
+        app.cfg.orientation.rotate_cw();
+        if step == 2 {
+            app.cfg.orientation.toggle_flip_h();
+        }
+        let want = app.cfg.orientation.apply_to_image(&export).to_srgb_u8_preview(4096, 0.0);
+        let turned = app.build_stacked_preview_rgb(&img, 4096, None);
+        assert_eq!((turned.0, turned.1), (want.0, want.1));
+        assert!(close(&turned.2, &want.2), "preview and export disagree in {}", app.cfg.orientation.summary());
+        // The current-frame pane and the full-resolution Refresh agree as well.
+        let current = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+        assert!(close(&current.2, &want.2));
+        app.preview_full_res = true;
+        assert!(close(&app.build_stacked_preview_rgb(&img, 4096, None).2, &want.2));
+        assert!(close(&app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None).2, &want.2));
+        app.preview_full_res = false;
+    }
+    app.cfg.orientation = Orientation::IDENTITY;
+
+    // Repainting the sky mask moves the Foreground layer (its planes are rebuilt).
+    let before_paint = app.build_stacked_preview_rgb(&img, 4096, None);
+    if let Some(m) = &mut app.sky_mask {
+        m.alpha.fill(1.0);
+    }
+    app.mask_tex_dirty = true;
+    let after_paint = app.build_stacked_preview_rgb(&img, 4096, None);
+    assert!(after_paint.2 != before_paint.2, "the foreground layer must follow the sky mask");
+    // All Sky ignores the painted mask: same result as a mask that is sky everywhere.
+    if let Some(m) = &mut app.sky_mask {
+        m.alpha.fill(0.0);
+    }
+    app.mask_tex_dirty = true;
+    app.cfg.stack.ground_mode = GroundMode::AllSky;
+    assert!(app.build_stacked_preview_rgb(&img, 4096, None).2 == after_paint.2);
+
+    // Master switch off: the undeveloped preview again, layers kept.
+    app.cfg.masks.enabled = false;
+    assert!(app.build_stacked_preview_rgb(&img, 4096, None).2 == plain.2);
+    assert_eq!(app.cfg.masks.layers.len(), 3);
+}
+
+#[test]
+fn layer_slider_and_brush_edits_redraw_the_proxy_quickly() {
+    let mut app = TlStackApp::new_for_test();
+    app.compute.proxy_max_dim = 1600;
+    let img = proxy_sized_image();
+    off_centre_layers(&mut app, img.width, img.height);
+    app.cfg.develop.enabled = true;
+    app.cfg.develop.contrast = 20.0;
+    let _ = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+    let planes_before = app.layer_planes.as_ref().map(|(k, _)| *k);
+
+    // Adjusting a layer reuses the planes: only the per-pixel pass runs.
+    let mut best = f64::MAX;
+    for step in 0..10 {
+        app.cfg.masks.layers[0].adjust.exposure = 0.1 * step as f32;
+        app.cfg.masks.layers[1].opacity = 0.5 + 0.04 * step as f32;
+        let t = std::time::Instant::now();
+        let _ = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+        best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    assert_eq!(app.layer_planes.as_ref().map(|(k, _)| *k), planes_before, "sliders must not rebuild planes");
+    eprintln!("layer slider redraw (1600 px, develop + 3 layers): best {best:.1} ms");
+
+    // A brush stroke changes the geometry: planes are rebuilt, still interactive.
+    let mut best_paint = f64::MAX;
+    for step in 0..6 {
+        if let MaskShape::Brush(b) = &mut app.cfg.masks.layers[1].shape {
+            b.stamp(0.3 + 0.05 * step as f32, 0.4, 0.05, 0.6, false);
+        }
+        let t = std::time::Instant::now();
+        let _ = app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 4096, None);
+        best_paint = best_paint.min(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    assert_ne!(app.layer_planes.as_ref().map(|(k, _)| *k), planes_before);
+    eprintln!("layer brush redraw (1600 px, planes rebuilt): best {best_paint:.1} ms");
+    if timing_budgets_enforced() {
+        assert!(best < 40.0, "layer slider redraw took {best:.1} ms");
+        assert!(best_paint < 120.0, "brush redraw took {best_paint:.1} ms");
+    }
+}
+
+#[test]
+fn mask_layers_live_in_the_sidecar_and_never_in_presets() {
+    let dir = temp_frames_dir("layers_sidecar", &["a1.png", "a2.png"]);
+    let mut app = TlStackApp::new_for_test();
+    app.load_input_dir(dir.clone());
+    off_centre_layers(&mut app, 300, 200);
+    app.cfg.masks.layers[0].name = "Zodiacal glow layer".into();
+    assert!(app.sidecar_is_unsaved());
+    app.save_sidecar();
+    assert!(!app.sidecar_is_unsaved());
+    let source = std::fs::read(dir.join("a1.png")).unwrap();
+    assert_eq!(source, b"x", "frames are never written");
+
+    // A stacking preset or a reset keeps the layers; presets do not store them.
+    let layers = app.cfg.masks.clone();
+    app.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+    assert_eq!(app.cfg.masks, layers);
+    assert!(!app.preset_is_modified());
+    let stored = serde_json::to_string(&app.to_stack_preset()).unwrap();
+    assert!(!stored.contains("Zodiacal glow layer"), "layers must not leak into presets");
+
+    // Opening the folder in a fresh session brings every layer back, brush included.
+    let mut fresh = TlStackApp::new_for_test();
+    fresh.cfg.masks.add(MaskShape::Sky);
+    fresh.selected_layer = Some(0);
+    fresh.load_input_dir(dir.clone());
+    assert_eq!(fresh.cfg.masks, layers);
+    assert!(fresh.selected_layer.is_none() && fresh.layer_undo.is_empty());
+    // Queueing the folder from another session uses its own layers.
+    let mut other = TlStackApp::new_for_test();
+    other.add_folders_to_queue(vec![dir.clone()]);
+    assert_eq!(other.batch_queue[0].cfg.masks, layers);
+
+    // Another folder starts without this sequence's layers; a broken sidecar too.
+    let plain = temp_frames_dir("layers_plain", &["b1.png"]);
+    fresh.load_input_dir(plain);
+    assert!(fresh.cfg.masks.layers.is_empty());
+    app.load_input_dir(dir.clone());
+    let broken = temp_frames_dir("layers_broken", &["c1.png"]);
+    std::fs::write(sidecar_path_for_dir(&broken), b"<tlstack><masks").unwrap();
+    app.load_input_dir(broken);
+    assert!(app.cfg.masks.layers.is_empty());
+}
+
+#[test]
+fn brush_strokes_undo_and_redo_without_touching_other_layers() {
+    let mut app = TlStackApp::new_for_test();
+    app.add_layer(LayerKind::Radial);
+    app.add_layer(LayerKind::Brush);
+    let empty = app.cfg.masks.clone();
+    let paint = |app: &mut TlStackApp, x: f32| {
+        app.push_layers_undo();
+        if let MaskShape::Brush(b) = &mut app.cfg.masks.layers[1].shape {
+            b.stroke((x, 0.2), (x, 0.8), 0.05, 1.0, false);
+        }
+    };
+    paint(&mut app, 0.3);
+    let one = app.cfg.masks.clone();
+    paint(&mut app, 0.7);
+    let two = app.cfg.masks.clone();
+    assert!(one != empty && two != one);
+    app.undo_layers();
+    assert_eq!(app.cfg.masks, one);
+    app.undo_layers();
+    assert_eq!(app.cfg.masks, empty);
+    app.redo_layers();
+    app.redo_layers();
+    assert_eq!(app.cfg.masks, two);
+    // A new stroke after an undo drops the redo branch.
+    app.undo_layers();
+    paint(&mut app, 0.5);
+    assert!(app.layer_redo.is_empty());
+    app.redo_layers();
+    assert!(app.cfg.masks != two && app.cfg.masks != one);
+}
+
+#[test]
+fn star_shape_setting_reaches_preset_state_and_the_astro_preview() {
+    let mut app = TlStackApp::new_for_test();
+    app.cfg.astro.star_shape_enabled = true;
+    app.cfg.astro.star_shape_strength = 0.6;
+    app.cfg.astro.star_shape_threshold = 0.2;
+    assert!(app.cfg.astro.is_active());
+    assert!(app.preset_is_modified());
+    let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+    let saved: PersistedGuiState = serde_json::from_str(&json).unwrap();
+    let mut restored = TlStackApp::new_for_test();
+    restored.restore_persisted(saved);
+    assert_eq!(restored.cfg.astro, app.cfg.astro);
+    assert_eq!(restored.build_effective_config().astro, app.cfg.astro);
+    // The setting is part of the astro proxy key, so the preview cannot go stale.
+    let key = app.cfg.astro.cache_key();
+    app.cfg.astro.star_shape_threshold = 0.3;
+    assert_ne!(app.cfg.astro.cache_key(), key);
+}
+
+#[test]
+fn state_saved_before_the_develop_stage_still_loads() {
+    let mut json: serde_json::Value = serde_json::to_value(TlStackApp::new_for_test().to_persisted_state()).unwrap();
+    let preset = json.get_mut("preset").unwrap().as_object_mut().unwrap();
+    assert!(preset.remove("develop").is_some());
+    assert!(preset.remove("exif_compensation").is_some());
+    let saved: PersistedGuiState = serde_json::from_value(json).unwrap();
+    let mut app = TlStackApp::new_for_test();
+    app.restore_persisted(saved);
+    assert_eq!(app.cfg.develop, DevelopConfig::default());
+    assert!(!app.cfg.keyframes.exif_compensation);
+}
+
+#[test]
+fn new_settings_survive_the_preset_and_persisted_state_round_trip() {
+    let mut app = TlStackApp::new_for_test();
+    app.cfg.flicker.enabled = true;
+    app.cfg.flicker.strength = 0.6;
+    app.cfg.passthrough.mode = PassthroughMode::UnalignedBlend;
+    app.cfg.passthrough.min_stars = 20;
+    app.cfg.astro.color_calibration_enabled = true;
+    app.cfg.astro.star_saturation = 2.2;
+    app.optics_override.focal_length_mm = Some(14.0);
+
+    let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+    let saved: PersistedGuiState = serde_json::from_str(&json).unwrap();
+    assert_eq!(saved.optics_override.focal_length_mm, Some(14.0));
+
+    let mut restored = TlStackApp::new_for_test();
+    restored.apply_stack_preset(&saved.preset);
+    assert_eq!(restored.cfg.flicker, app.cfg.flicker);
+    assert_eq!(restored.cfg.passthrough, app.cfg.passthrough);
+    assert_eq!(restored.cfg.astro, app.cfg.astro);
+    assert_eq!(restored.build_effective_config().astro, app.cfg.astro);
+    assert!(!restored.preset_is_modified());
+    restored.cfg.astro.star_reduction_enabled = true;
+    assert!(restored.preset_is_modified());
+}
+
+#[test]
+fn folders_added_to_queue_keep_compute_settings() {
+    let dir = temp_frames_dir("queue_compute", &["a1.png", "a2.png"]);
+    let mut app = TlStackApp::new_for_test();
+    app.compute.profile = PerformanceProfile::Eco;
+    app.compute.manual_threads = Some(2);
+    app.add_folders_to_queue(vec![dir]);
+    assert_eq!(app.batch_queue.len(), 1);
+    assert_eq!(app.batch_queue[0].cfg.compute, app.compute);
+}
+
+#[test]
+fn preset_unmodified_after_apply() {
+    let mut app = TlStackApp::new_for_test();
+    let p = StackPreset::builtin_presets()[1].clone();
+    app.apply_stack_preset(&p);
+    assert!(!app.preset_is_modified());
+}
+
+#[test]
+fn preset_modified_after_change() {
+    let mut app = TlStackApp::new_for_test();
+    app.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+    app.cfg.window_size += 1;
+    assert!(app.preset_is_modified());
+}
+
+fn temp_frames_dir(tag: &str, names: &[&str]) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tlstack_gui_test_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in names {
+        std::fs::write(dir.join(n), b"x").unwrap();
+    }
+    dir
+}
+
+#[test]
+fn modified_mark_survives_restart_without_stored_baseline() {
+    // State saved by the previous version: a builtin preset name with edited settings.
+    let mut src = TlStackApp::new_for_test();
+    src.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+    src.cfg.window_size += 2;
+    let mut saved = src.to_persisted_state();
+    saved.baseline_preset = None;
+    let mut app = TlStackApp::new_for_test();
+    app.restore_persisted(saved);
+    assert!(app.preset_is_modified());
+}
+
+#[test]
+fn modified_mark_survives_restart_with_stored_baseline() {
+    let mut src = TlStackApp::new_for_test();
+    src.kappa = 3.7;
+    let mut app = TlStackApp::new_for_test();
+    app.restore_persisted(src.to_persisted_state());
+    assert!(app.preset_is_modified());
+}
+
+#[test]
+fn saving_preset_renames_it_after_the_file() {
+    let dir = temp_frames_dir("save_preset", &[]);
+    let mut app = TlStackApp::new_for_test();
+    app.kappa = 3.7;
+    let path = dir.join("my_night.toml");
+    app.save_preset_to(&path);
+    assert_eq!(app.selected_preset_name, "my_night");
+    assert!(!app.preset_is_modified());
+    assert_eq!(StackPreset::load_from_file(&path).unwrap().name, "my_night");
+}
+
+#[test]
+fn load_is_ignored_while_batch_runs() {
+    let dir = temp_frames_dir("busy", &["a1.png", "a2.png"]);
+    let mut app = TlStackApp::new_for_test();
+    app.is_batch_running = true;
+    app.load_input_dir(dir);
+    assert!(app.input_dir.is_none());
+}
+
+#[test]
+fn rescan_keeps_mask_and_exclusions() {
+    let dir = temp_frames_dir("rescan", &["a1.png", "a2.png", "a3.png"]);
+    let mut app = TlStackApp::new_for_test();
+    app.load_input_dir(dir.clone());
+    app.frame_enabled[1] = false; // a2
+    let mut m = SkyMask::full_sky(8, 8);
+    m.alpha.fill(0.25);
+    app.sky_mask = Some(m);
+    app.mask_untouched = false;
+    std::fs::write(dir.join("a0.png"), b"x").unwrap();
+    app.load_input_dir(dir.clone());
+    assert_eq!(app.input_frames.len(), 4);
+    let a2 = app.input_frames.iter().position(|p| p.ends_with("a2.png")).unwrap();
+    assert_eq!(app.frame_enabled.iter().filter(|e| !**e).count(), 1);
+    assert!(!app.frame_enabled[a2]);
+    assert_eq!(app.sky_mask.as_ref().map(|m| m.alpha[0]), Some(0.25));
+    assert!(!app.mask_untouched);
+}
+
+#[test]
+fn preview_done_reports_unaligned_frames() {
+    let mut app = TlStackApp::new_for_test();
+    app.is_previewing = true;
+    let img = || tlstack_core::image_buf::LinearImage::new_zeroed(2, 2);
+    app.tx
+        .send(WorkerMsg::PreviewDone {
+            session_id: app.session_id,
+            result: Ok(tlstack_core::pipeline::PreviewResult {
+                reference_image: img(),
+                stacked_image: img(),
+                reference_stars: Vec::new(),
+                avg_inliers: 40,
+                avg_rms_px: 0.5,
+                alignment_failures: 3,
+                elapsed_secs: 1.0,
+                passthrough: false,
+                compute_backend_used: "CPU".to_string(),
+                gpu_fallback_warning: None,
+            }),
+        })
+        .unwrap();
+    app.poll_messages(&egui::Context::default());
+    let t = app.toasts.visible().iter().find(|t| t.text.contains("skipped 3")).expect("preview toast");
+    assert!(t.kind == crate::ui::toast::ToastKind::Warning);
+}
+
+#[test]
+fn preset_unmodified_after_reset() {
+    let mut app = TlStackApp::new_for_test();
+    app.kappa = 3.3;
+    app.reset_settings_to_defaults();
+    assert!(!app.preset_is_modified());
+}
+
+#[test]
+fn preset_apply_and_reset_preserve_orientation_and_watermark() {
+    let mut app = TlStackApp::new_for_test();
+    app.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+    app.cfg.orientation.rotate_cw();
+    app.cfg.watermark.enabled = true;
+    app.cfg.watermark.image_path = Some(PathBuf::from("my_logo.png"));
+    app.cfg.watermark.scale_pct = 18.0;
+
+    // Rotating or enabling watermark must NOT mark the stacking preset as modified.
+    assert!(!app.preset_is_modified());
+
+    // Applying another built-in preset preserves both orientation and watermark.
+    app.apply_stack_preset(&StackPreset::builtin_presets()[1]);
+    assert_eq!(app.cfg.orientation.rotation_quarter_turns, 1);
+    assert!(app.cfg.watermark.enabled);
+    assert_eq!(app.cfg.watermark.scale_pct, 18.0);
+    assert!(!app.preset_is_modified());
+
+    // Resetting settings to defaults also preserves orientation and watermark.
+    app.reset_settings_to_defaults();
+    assert_eq!(app.cfg.orientation.rotation_quarter_turns, 1);
+    assert!(app.cfg.watermark.enabled);
+    assert_eq!(app.cfg.watermark.image_path, Some(PathBuf::from("my_logo.png")));
+
+    // Persisted state keeps them across restarts.
+    let saved = app.to_persisted_state();
+    let mut restored = TlStackApp::new_for_test();
+    restored.restore_persisted(saved);
+    assert_eq!(restored.cfg.orientation.rotation_quarter_turns, 1);
+    assert!(restored.cfg.watermark.enabled);
+    assert_eq!(restored.cfg.watermark.image_path, Some(PathBuf::from("my_logo.png")));
+}
+
+#[test]
+fn loaded_toml_applies_orientation_and_watermark_only_when_present() {
+    let dir = temp_frames_dir("preset_orient_wm", &[]);
+    let mut app = TlStackApp::new_for_test();
+    app.cfg.orientation.rotate_cw();
+    app.cfg.watermark.enabled = true;
+    app.cfg.watermark.scale_pct = 22.0;
+
+    // 1. Legacy TOML without orientation/watermark keeps current values
+    let legacy_path = dir.join("legacy.toml");
+    std::fs::write(&legacy_path, "name = \"Legacy\"\nwindow_size = 7\n").unwrap();
+    let loaded_legacy = StackPreset::load_from_file_detailed(&legacy_path).unwrap();
+    assert!(!loaded_legacy.has_orientation);
+    assert!(!loaded_legacy.has_watermark);
+    app.apply_loaded_preset_file(&loaded_legacy);
+    assert_eq!(app.cfg.window_size, 7);
+    assert_eq!(app.cfg.orientation.rotation_quarter_turns, 1);
+    assert!(app.cfg.watermark.enabled);
+
+    // 2. Full TOML with orientation & watermark applies them
+    let mut full = StackPreset::default();
+    full.orientation.toggle_flip_h();
+    full.watermark.enabled = true;
+    full.watermark.scale_pct = 9.0;
+    let full_path = dir.join("full.toml");
+    full.save_to_file(&full_path).unwrap();
+    let loaded_full = StackPreset::load_from_file_detailed(&full_path).unwrap();
+    assert!(loaded_full.has_orientation);
+    assert!(loaded_full.has_watermark);
+    app.apply_loaded_preset_file(&loaded_full);
+    assert!(app.cfg.orientation.flip_h);
+    assert_eq!(app.cfg.orientation.rotation_quarter_turns, 0);
+    assert_eq!(app.cfg.watermark.scale_pct, 9.0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn refresh_renders_full_res_without_polluting_stage_cache_and_auto_returns_to_proxy() {
+    let mut app = TlStackApp::new_for_test();
+    // Simulate a 24 MP-like large frame (3000x2000 > proxy_max_dim 1400)
+    let img = LinearImage::new_zeroed(3000, 2000);
+    let tag = hash_stage_key(&(1u64, 0usize));
+
+    // 1. Explicit Refresh: renders at full resolution (clamped to max_tex_side=8192)
+    // and MUST NOT insert anything into StageCache.
+    app.refresh_preview_now();
+    let (w_full, h_full, _) = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, None);
+    assert_eq!((w_full, h_full), (3000, 2000));
+    assert_eq!(app.stage_cache.stats().entries, 0);
+
+    // Respects GPU max_texture_side cap when smaller than image
+    let (w_cap, h_cap, _) = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 2048, None);
+    assert_eq!(w_cap, 2048);
+    assert!(h_cap <= 2048);
+    assert_eq!(app.stage_cache.stats().entries, 0);
+
+    // 2. Subsequent Auto update returns to proxy resolution and populates StageCache
+    app.schedule_preview_refresh();
+    let (w_proxy, h_proxy, _) = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, None);
+    assert_eq!(w_proxy, app.compute.effective_proxy_max_dim());
+    assert!(h_proxy < 2000);
+    assert!(app.stage_cache.stats().entries > 0);
+}
+
+#[test]
+fn gui_proxy_pipeline_reuses_stage_cache_on_watermark_and_orientation_changes() {
+    let mut app = TlStackApp::new_for_test();
+    let img = LinearImage::new_zeroed(2400, 1600);
+    let tag = hash_stage_key(&(1u64, 0usize));
+    let wm = LoadedWatermark::from_rgba8(16, 8, [255, 255, 255, 255].repeat(16 * 8));
+
+    // First proxy render populates DecodedProxy + OrientedProxy
+    let _ = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, None);
+    let hits_after_first = app.stage_cache.stats().hits;
+
+    // Watermark/exposure change hits OrientedProxy directly without recomputing upstream
+    app.cfg.watermark.enabled = true;
+    app.cfg.watermark.image_path = Some(PathBuf::from("wm.png"));
+    let _ = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, Some(&wm));
+    assert!(app.stage_cache.stats().hits > hits_after_first);
+
+    // Orientation change hits DecodedProxy (upstream downsample reused)
+    let hits_before_rot = app.stage_cache.stats().hits;
+    app.cfg.orientation.rotate_cw();
+    let (rw, rh, _) = app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 8192, Some(&wm));
+    assert!(rh > rw, "90° CW rotation must swap proxy dimensions");
+    assert!(app.stage_cache.stats().hits > hits_before_rot);
+}
+
+#[test]
+fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
+    let mut app = TlStackApp::new_for_test();
+    app.compute.compute_mode = ComputeMode::Gpu;
+    app.cfg.develop.enabled = true;
+    app.cfg.develop.exposure = 0.5;
+    let img = LinearImage::new_zeroed(64, 48);
+    let tag = hash_stage_key(&(7u64, 0usize));
+
+    // 1. Forced GPU failure during full-resolution Refresh falls back to CPU & shows Warning Toast.
+    app.refresh_preview_now();
+    let (w, h, _) = tlstack_core::with_forced_gpu_failure_for_test(|| {
+        app.build_preview_rgb(StageId::DecodedProxy, tag, &img, 4096, None)
+    });
+    assert_eq!((w, h), (64, 48));
+    let refresh_toast = app
+        .toasts
+        .visible()
+        .iter()
+        .find(|t| t.text.contains("GPU unavailable — running on CPU"))
+        .expect("expected GPU fallback warning toast on Refresh");
+    assert!(refresh_toast.kind == ToastKind::Warning);
+
+    // 2. PreviewDone carrying a GPU fallback warning surfaces it as a Warning Toast.
+    let mut app2 = TlStackApp::new_for_test();
+    app2.is_previewing = true;
+    let tiny = || LinearImage::new_zeroed(4, 4);
+    app2.tx
+        .send(WorkerMsg::PreviewDone {
+            session_id: app2.session_id,
+            result: Ok(PreviewResult {
+                reference_image: tiny(),
+                stacked_image: tiny(),
+                reference_stars: Vec::new(),
+                avg_inliers: 25,
+                avg_rms_px: 0.3,
+                alignment_failures: 0,
+                elapsed_secs: 0.2,
+                passthrough: false,
+                compute_backend_used: "CPU (fallback)".to_string(),
+                gpu_fallback_warning: Some("GPU unavailable — running on CPU (test)".into()),
+            }),
+        })
+        .unwrap();
+    app2.poll_messages(&egui::Context::default());
+    let prev_toast = app2
+        .toasts
+        .visible()
+        .iter()
+        .find(|t| t.text.contains("GPU unavailable — running on CPU"))
+        .expect("expected GPU fallback warning toast on PreviewDone");
+    assert!(prev_toast.kind == ToastKind::Warning);
+
+    // 3. BatchDone carrying a GPU fallback warning surfaces it as a Warning Toast.
+    let mut app3 = TlStackApp::new_for_test();
+    app3.is_batch_running = true;
+    app3.tx
+        .send(WorkerMsg::BatchDone {
+            output_dir: PathBuf::new(),
+            result: Ok(RunReport {
+                input_frames: 5,
+                output_frames: 3,
+                elapsed_secs: 1.5,
+                avg_matched_stars: 40.0,
+                avg_rms_error_px: 0.4,
+                alignment_failures: 0,
+                stage_timings: tlstack_core::StageTimings::default(),
+                peak_rss_mb: None,
+                output_paths: Vec::new(),
+                meteor_report: None,
+                passthrough_frames: 0,
+                exif_compensated_frames: 0,
+                unmatched_keyframes: Vec::new(),
+                compute_backend_used: "CPU (fallback)".to_string(),
+                gpu_fallback_warning: Some("GPU unavailable — running on CPU (batch)".into()),
+            }),
+        })
+        .unwrap();
+    app3.poll_messages(&egui::Context::default());
+    let batch_toast = app3
+        .toasts
+        .visible()
+        .iter()
+        .find(|t| t.text.contains("GPU unavailable — running on CPU"))
+        .expect("expected GPU fallback warning toast on BatchDone");
+    assert!(batch_toast.kind == ToastKind::Warning);
+}
+
+#[test]
+fn legacy_persisted_cpu_mode_migrates_once_to_auto_fastest() {
+    // Legacy pre-v0.5.0 state (no `settings_version`, saved hidden `Cpu`) migrates to AutoFastest.
+    let legacy: PersistedGuiState =
+        serde_json::from_str(r#"{"compute":{"compute_mode":"Cpu"}}"#).unwrap();
+    assert_eq!(legacy.settings_version, 0);
+    let mut app = TlStackApp::new_for_test();
+    app.restore_persisted(legacy);
+    assert_eq!(app.compute.compute_mode, ComputeMode::AutoFastest);
+
+    // Once saved at `CURRENT_SETTINGS_VERSION`, an explicit `Cpu` choice is preserved.
+    app.compute.compute_mode = ComputeMode::Cpu;
+    let saved = app.to_persisted_state();
+    assert_eq!(saved.settings_version, CURRENT_SETTINGS_VERSION);
+    let mut restored = TlStackApp::new_for_test();
+    restored.restore_persisted(saved);
+    assert_eq!(restored.compute.compute_mode, ComputeMode::Cpu);
+}
