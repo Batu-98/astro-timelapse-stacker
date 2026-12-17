@@ -1,5 +1,7 @@
 # GUI Revision — Design
 
+> **Historical document:** Completed in PR #1 (`gui-revision`, 2026-12-15) and superseded by Phases 1–5 (`v0.3.0`–`v0.5.0`). Retained for design history.
+
 Date: 2026-12-15
 Scope: `crates/tlstack-gui` only. No change to `tlstack-core` or the CLI.
 Reference mockup: `.superpowers/brainstorm/1746-1797364697/content/accordion-v3.html` (interactive; dark/light toggle, accordion, empty state).

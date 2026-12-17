@@ -76,8 +76,7 @@ tests" prints this in every run.
 
 ## 3. Manual GUI session
 
-With a real sequence, following a written checklist (to be added to this folder as
-`manual-test-checklist.md` and reused at the end of every phase):
+With a real sequence, following a written checklist ([manual-test-checklist.md](manual-test-checklist.md), reused at the end of every phase):
 
 - The four mask types; radial handles; brush, eraser, undo / redo
 - Mask position on a rotated and a mirrored frame
@@ -103,7 +102,7 @@ In the Phase 5 measurement, with the astro tools on, about 45 % of the time is s
 this stage, on the CPU.
 
 - Profile first: find which tool takes the time, and parallelise only the most expensive.
-- The output must stay bit-identical (ROADMAP §14).
+- The output must stay bit-identical ([ROADMAP_PLAN.md §14](../ROADMAP_PLAN.md#14-engineering-rules-and-quality-gates)).
 - Cannot be measured meaningfully without TL01; depends on step 4.
 
 ## 6. Split `actions.rs`

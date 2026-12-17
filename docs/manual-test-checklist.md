@@ -1,0 +1,64 @@
+# Manual End-of-Phase QA Checklist
+
+Reusable verification checklist for the end of each development phase and before tagged releases. Run on a real timelapse sequence (e.g., `tests/TL01`) on a machine with a hardware GPU.
+
+---
+
+## 1. Automated Pre-Flight (Local Machine with Real GPU & Real Data)
+
+- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes with 0 warnings
+- [ ] `cargo clippy -p tlstack-core --no-default-features --all-targets --locked -- -D warnings` passes with 0 warnings
+- [ ] `cargo test --release --workspace --locked` passes
+- [ ] `cargo test --release --workspace --locked gpu_adapter_report -- --nocapture` prints a real hardware GPU adapter (confirming GPU parity tests actually ran rather than returning early)
+- [ ] `cargo test --release --workspace --locked -- --ignored` passes against `tests/TL01`
+- [ ] `python tools/third_party_notices.py --check` exits 0 (`THIRD_PARTY_NOTICES.md is up to date`)
+- [ ] End-to-end CPU time on `tests/TL01` has not regressed by more than 10% compared to the previous phase ([ROADMAP_PLAN.md §14](../ROADMAP_PLAN.md#14-engineering-rules-and-quality-gates))
+
+## 2. Sequence Loading, Sky Mask & Core Stacking
+
+- [ ] Open a real RAW sequence folder (drag-and-drop or *File ▸ Open Input Folder*); verify EXIF metadata summary, recent-folder entry, and non-blocking frame scan
+- [ ] Toggle frames in the Frames panel (`L`) and scrub along the bottom timeline; verify active window highlight and excluded-frame markers
+- [ ] Run **Preview Window** (`Space`): verify `Original` / `Split` (draggable divider) / `Stacked` (`V`), `F` (Fit), and `1` (true 1:1 pixel zoom)
+- [ ] Open **Freeze Ground & Sky Mask** (`B` / `E` / `H`): paint sky, erase ground, draw horizon line, adjust brush size (`[` / `]`), and undo (`Ctrl+Z`)
+- [ ] Verify Dark, Light, and System themes (`View ▸ Theme` and top-right switch) keep the preview canvas dark and readable
+
+## 3. Layered Masks (`Photo Adjustments & Masks`)
+
+- [ ] Add and adjust all 4 mask layer types:
+  - [ ] `Radial Gradient` — drag center, radius, and angle handles directly on the canvas
+  - [ ] `Brush Mask` — paint, erase, undo (`Ctrl+Z`), and redo (`Ctrl+Y` / `Ctrl+Shift+Z`)
+  - [ ] `Auto Sky` — follows the sky/horizon mask with proportional feathering and invert
+  - [ ] `Foreground` — follows the inverted sky mask with independent proportional feathering and invert
+- [ ] Test layer reorder, duplicate, rename, toggle ON/OFF, opacity, and invert
+- [ ] Confirm full-resolution export matches the proxy preview falloff and visual look
+
+## 4. Orientation + Mask Alignment
+
+- [ ] Apply `Rotate 90° CW`, `Rotate 90° CCW`, `Flip H`, and `Flip V` from the viewport toolbar
+- [ ] Verify both the **Sky Mask** and **Local Mask Layers** (Radial + Brush + Sky + Foreground) track the rotated/mirrored image accurately in preview and in full-resolution export
+- [ ] Verify source RAW/TIFF files on disk are completely untouched (`mtime` and hashes unchanged)
+
+## 5. Sidecars, `.XMP` Import & Session Hygiene
+
+- [ ] Save `.tlstack.xml` (`sequence.tlstack.xml`), start a new session / reopen the folder, and verify global develop settings, tone curves, keyframes, and mask layers auto-load cleanly
+- [ ] Import Lightroom/ACR `.xmp` sidecars (`--import-xmp` / GUI import); verify WB/Exposure/Curve import and confirm source `.xmp` files stay read-only (`mtime` and contents unchanged)
+- [ ] Open a different sequence folder and verify previous mask layers and session state are cleared cleanly
+
+## 6. Astro Tools
+
+- [ ] Enable **Star Shape Correction** and verify elongated corner stars become noticeably rounder in the full-resolution export without spurious artifacts or false stars
+- [ ] Test **Anti-Flicker**, **Star Reduction**, **Star Saturation**, **Star Color Calibration**, and **Chroma Denoise** in both proxy preview and full-resolution export
+
+## 7. Compute Backend & Program Settings
+
+- [ ] Open **Settings** (`Program Settings` modal) and confirm the UI does not freeze while GPU adapter info shows `"Detecting GPU…"` and resolves asynchronously
+- [ ] Switch between `CPU`, `GPU`, and `Auto (Fastest)` and run `Refresh` + batch export
+- [ ] Trigger GPU-unavailable / fallback path (or verify on a CPU-only machine) and confirm `"GPU unavailable — running on CPU"` (or partial-fallback report) displays clearly via Toast without corrupting output
+- [ ] Test CPU performance profiles (`Eco` / `Balanced` / `Max`), manual thread limit, proxy resolution slider, and `Clear Cache`
+
+## 8. Output, Video Export, Watermark & Meteor TIFF
+
+- [ ] Export image sequence (`TIFF 16-bit`, `PNG 16-bit`, `JPEG 8-bit`) across `sRGB` / `Rec.709` / `Linear`
+- [ ] Test **Direct FFmpeg Video Export** options: resolution (`original`, `4k`, `1440p`, `1080p`, custom), aspect ratio (`original`, `16:9`, `9:16`, `4:5`), fit mode (`crop` / `fit`), quality (`balanced` / `high` / `archival`), and codecs (`H.264`, `HEVC 10-bit`, `ProRes 422 HQ`)
+- [ ] Enable **Watermark** (`.png`/`.jpg`/`.webp`), test anchor/scale/opacity, save and reload a watermark preset
+- [ ] Run **Meteor Layered TIFF** (`Lr16` / Tag 37724) and open the output `.tif` in Photoshop / Affinity Photo / GIMP / Krita (when available) to confirm layers, transparency, and labels load properly

@@ -2,7 +2,7 @@
 
 Lightweight, multi-threaded **night-sky timelapse sliding-window astro stacker** written in pure Rust (`tlstack-core`, `tlstack` CLI, and `tlstack-gui` native desktop app).
 
-Designed to combine **Sequator-class astronomical stacking** (sub-pixel star alignment, wide-angle local lens distortion mesh, freeze-ground horizon masking, kappa-sigma satellite/airplane trail rejection, and pre-demosaic Dark/Flat/Hot-Pixel calibration) with a **bounded-RAM Ring-Buffer sliding-window pipeline** so every input RAW/TIFF frame is decoded only once.
+Designed to combine **Sequator-class astronomical stacking** (sub-pixel star alignment, wide-angle local lens distortion mesh, freeze-ground horizon masking, kappa-sigma satellite/airplane trail rejection, and pre-demosaic Dark/Flat/Hot-Pixel calibration) with **LRTimelapse-style Holy Grail / deflicker**, non-destructive tone & layered mask adjustments, **tiled `wgpu` GPU acceleration**, and a **bounded-RAM Ring-Buffer sliding-window pipeline** so every input RAW/TIFF frame is decoded only once.
 
 ## How Does Sliding-Window Stacking Work? (The Simple Version)
 
@@ -32,29 +32,37 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 
 ## Key Features
 
+### Core Stacking, Calibration & Alignment
 - **Sliding-Window & Block Stacking**: Configurable window size (`N >= 2`) and stride (`S >= 1`), with `FullWindowsOnly` or `KeepFrameCount` edge handling.
 - **Ring-Buffer Streaming Engine**: Each frame is decoded, calibrated, demosaiced, and star-detected **exactly once**, keeping peak RAM tightly bounded even on 500+ frame 24–60 MP RAW sequences.
 - **RAW + Standard Image Support**: Reads CR2, CR3, ARW, NEF, DNG, RAF, ORF, RW2, and 16-bit TIFF/PNG/JPEG (auto-deduplicating RAW+JPEG pairs); outputs 16-bit TIFF, 16-bit PNG, or 8-bit JPEG with selectable `sRGB`, `Rec.709`, or `Linear` transfer curve.
 - **Pre-Demosaic Calibration**: Streaming Master Dark, channel-normalized Master Flat, and star-preserving Hot/Cold Pixel removal directly on Bayer CFA sensor data before Malvar-He-Cutler demosaicing.
-- **Star Alignment + Wide-Angle Local Distortion Compensation**:
-  - Masked sub-pixel star detection (grid-bucketed across center & corners)
-  - Geometric triangle-hash + proximity RANSAC projective Homography (`3×3`)
-  - Regularized 2D local displacement mesh (`16×12`) to correct corner star curvature on 14mm–24mm wide-angle lenses
-- **Freeze Ground + Anti-Ghosting Horizon Warp**: Warps the Sky Mask alongside each neighbor frame so foreground mountain/tree pixels are never pulled into the sky stack (`WindowStack`, `ReferenceOnly`, or `AllSky` modes + configurable Gaussian feathering).
+- **EXIF & Sensor Optics Resolver**: Reads camera/lens exposure metadata from RAW and TIFF/JPEG (`tlstack info` reports plate scale, FOV, and per-frame relative EV from the bundled camera sensor table, with manual overrides).
+- **Starless / Daytime Passthrough**: Automatically detects twilight, daytime, or cloudy frames below the star threshold and routes them through configurable `reference` or unaligned `blend` passthrough instead of failing.
+- **Star Alignment + Wide-Angle Local Distortion Compensation**: Masked sub-pixel star detection, triangle-hash + proximity RANSAC projective Homography (`3×3`), and a regularized `16×12` 2D local displacement mesh for 14–24 mm wide-angle lenses.
+- **Freeze Ground + Anti-Ghosting Horizon Warp**: Warps the Sky Mask alongside each neighbor frame so foreground mountain/tree pixels are never pulled into the sky stack (`WindowStack`, `ReferenceOnly`, or `AllSky` modes + proportional Gaussian feathering).
 - **Airplane / Satellite Trail Removal**: Robust MAD-based **Kappa-Sigma Clipping** (plus optional $N=2$ bright-streak guard & per-window sky brightness normalization for twilight/moonrise transitions).
-- **Direct FFmpeg Video Export**: Streams 16-bit `rgb48le` frames directly to `ffmpeg` stdin with proper BT.709 color tags for H.264 MP4, 10-bit HEVC MP4, or Apple ProRes 422 HQ `.mov` without intermediate temp files.
+
+### Astro Processing, Develop, Holy Grail & Masks
+- **Astro Settings**: Independent ON/OFF toggles for ramp-preserving **Anti-Flicker**, **Star Masking & Saturation**, classical PSF **Star Shape Correction** (rounds elongated corner stars without hallucinating stars), halo-preserving **Star Reduction**, catalog-free **Star Color Calibration**, and star-protected **Chroma Denoise**.
+- **Standalone Develop & Tone Curves**: Global adjustments (`Temp`, `Tint`, `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, `Blacks`, `Texture`, `Clarity`, `Deblur`, `Vibrance`, `Saturation`) plus RGB/channel Tone Curves (monotone cubic Hermite spline + 16-bit LUT).
+- **Holy Grail Keyframes & Sidecars**: Automatic EXIF exposure-step compensation (`ISO` / shutter / aperture jumps) + cubic keyframe interpolation, persisted in non-destructive `sequence.tlstack.xml` sidecars alongside **read-only** Lightroom/ACR `.xmp` import (`--import-xmp`, never modifies source files).
+- **Streamlined Layered Masks**: Non-destructive local adjustments (`Exposure`, `Contrast`, `WB / Tint`, `Saturation`, `Opacity`, proportional `Feather`, `Invert`) across 4 mask types — `Radial Gradient` (interactive canvas handles), `Brush Mask` (with eraser and undo/redo), `Auto Sky`, and `Foreground` — saved in `.tlstack.xml`.
+
+### GPU Acceleration, Video, Watermarks & Meteor Trails
+- **Tiled `wgpu` GPU Acceleration**: Headless `wgpu` compute shaders for `Warp + Stack` and fused `Develop + Masks` (`--compute auto|gpu|cpu`, enabled by default via the `gpu` feature; `--no-default-features` on `tlstack-core` preserves a pure-CPU build). Interactive proxies stay on CPU for instant slider response while full-resolution Refresh & Batch Export use the GPU, with automatic CPU fallback and a visible warning toast if no compatible GPU is available.
+- **Non-Destructive Orientation & Watermarks**: Output `Rotate 90° CW/CCW` and `Flip H/V` (never mutates source files), plus straight-alpha output-space Watermarking (`.png`/`.jpg`/`.webp`, 9 anchors, scale/offset/opacity, and saved user-config presets).
+- **Direct FFmpeg Video Export**: Streams 16-bit `rgb48le` frames directly to `ffmpeg` stdin with proper BT.709 color tags for H.264 MP4, 10-bit HEVC MP4, or Apple ProRes 422 HQ `.mov`, with configurable `--video-resolution`, `--video-aspect`, `--video-fit` (`crop`/`fit`), and `--video-quality` (`balanced`/`high`/`archival`).
 - **Bonus Meteor Trails (Photoshop Layered TIFF)**: Automatically scans every frame for bright linear trails and exports **only frames containing trails** into a single Photoshop-compatible 16-bit RGBA Layered TIFF (`Tag 37724` / `Lr16` — compatible with Photoshop, Affinity Photo, GIMP, and Krita) with transparent backgrounds, visible-by-default layers, non-destructive `[Meteor]` / `[Plane?]` / `[Sat?]` layer labels, optional **Align to Reference (Radiant)** star-warping, and a **Meteor-Only** scan mode.
 - **TOML Presets & Multi-Folder Batch Queue**: Save/load `.toml` stacking presets in both CLI and GUI, use built-in presets, and queue multiple sequence folders with shared calibration-master caching.
-- **Lightweight Native Desktop GUI (`egui`)**:
-  - **Dark / Light / System themes** (top-right switch, remembered between runs) with Phosphor icons throughout; the preview canvas stays dark in both
-  - **Menu bar** (File / View / Help) with a preset picker that flags unsaved changes as *modified*
-  - **Icon-card accordion** sidebar: one section open at a time, each closed card shows a one-line summary and a status dot (amber when something needs attention, such as an unpainted sky mask)
-  - **Contextual mask toolbar** floating over the preview while the Freeze Ground card is open (Pan / Paint / Erase / Horizon, brush size, Undo); `B` / `E` / `H` open it from anywhere
-  - **Frame scrubber** in the bottom bar showing the current stacking window and excluded frames, with progress and Cancel while a batch runs
-  - **Toast notifications**: info fades after a few seconds, warnings, errors and run results stay until dismissed and offer *Open folder* / *New session*
-  - **Recent folders** on the start screen and in *File ▸ Open Recent*, with frame counts and missing-folder detection
-  - **Keyboard shortcuts window** (`?` or the keyboard icon)
-  - Frames list with per-frame include/exclude, filter, live window highlight and reference badge; drag-and-drop folders; Original / Split / Stacked preview with a draggable divider and true 1:1 zoom
+
+### Lightweight Native Desktop GUI (`egui`)
+- **Dark / Light / System themes** (top-right switch, remembered between runs) with Phosphor icons throughout; the preview canvas stays dark in both themes.
+- **Menu bar** (`File` / `View` / `Settings` / `Help`) with a preset picker that flags unsaved changes as *modified*, plus a **Program Settings** modal (`Compute Backend`, `Eco`/`Balanced`/`Max` CPU profiles, thread cap, and Proxy `StageCache` budget).
+- **8-card icon accordion** sidebar (`Sequence & Calibration`, `Sliding Window`, `Star Alignment & Stacking`, `Astro Settings`, `Freeze Ground & Sky Mask`, `Photo Adjustments & Masks`, `Output & Video`, `Batch Queue`) with one-line summaries and status dots.
+- **Viewport toolbar** (`Original / Split / Stacked`, `Auto` debounced proxy toggle / full-res `Refresh`, View EV, `90° CCW / 90° CW / Flip H / Flip V`) and a **contextual mask toolbar** floating over the preview when editing the Sky Mask (`B` / `E` / `H` open it from anywhere).
+- **Bottom frame scrubber** showing the active stacking window, keyframe markers, and excluded frames, with progress and Cancel while a batch runs.
+- **Toast notifications**, **recent folders** on the start screen and in *File ▸ Open Recent*, **Frames panel** with include/exclude & filter, drag-and-drop folders, and a **Keyboard shortcuts window** (`?`).
 
 <p align="center">
   <img src="docs/screenshots/gui-empty.png" alt="Start screen with recent folders" width="32%">
@@ -64,31 +72,38 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 
 ## Workspace Layout
 
-- `crates/tlstack-core` — Pure Rust astro-stacking & streaming pipeline library
-- `crates/tlstack-cli` — Command-line tool (`tlstack`) for batch/scripted runs, TOML presets & synthetic demo generation
-- `crates/tlstack-gui` — Lightweight native desktop GUI (`tlstack-gui`)
+- [crates/tlstack-core](crates/tlstack-core) — Pure Rust astro-stacking, develop/mask, and `wgpu` compute pipeline library
+- [crates/tlstack-cli](crates/tlstack-cli) — Command-line tool (`tlstack`) for batch/scripted runs, metadata inspection, TOML presets, and synthetic demo generation
+- [crates/tlstack-gui](crates/tlstack-gui) — Lightweight native desktop GUI (`tlstack-gui`)
 
 ## Prerequisites
 
-- **Rust** toolchain (`1.80+` recommended)
+- **Rust** toolchain (Edition 2021; CI pins `1.100.1`)
 - **FFmpeg** on `PATH` (optional — only required for direct `--video` / GUI video export)
+- **Vulkan / DX12 / Metal GPU** (optional — falls back to CPU automatically when no compatible hardware adapter is found)
 
 ## Quick Start
 
 ### Build Release Binaries
 
 ```bash
-cargo build --release
+cargo build --release --workspace --locked
 ```
 
 Produces:
 - `target/release/tlstack` (`.exe` on Windows) — CLI
 - `target/release/tlstack-gui` (`.exe` on Windows) — Native Desktop GUI
 
+To build the core library without GPU dependencies:
+
+```bash
+cargo build --release -p tlstack-core --no-default-features --locked
+```
+
 ### Run Automated Verification Tests
 
 ```bash
-cargo test --release --workspace
+cargo test --release --workspace --locked
 ```
 
 ### CLI Usage Examples
@@ -99,7 +114,13 @@ Generate a synthetic night-sky timelapse (rotating stars, wide-angle distortion,
 tlstack gen-demo --output ./demo_in --frames 9
 ```
 
-Stack 5 consecutive frames with a sliding window (`stride=1`), Kappa-Sigma trail rejection, Freeze Ground mask, and direct H.264 MP4 video export:
+Inspect camera, lens, optics (plate scale & FOV), and exposure metadata across a sequence:
+
+```bash
+tlstack info --input ./demo_in
+```
+
+Stack 5 consecutive frames with a sliding window (`stride=1`), Kappa-Sigma trail rejection, Freeze Ground mask, auto GPU compute, and direct 4K 16:9 H.264 MP4 video export:
 
 ```bash
 tlstack stack \
@@ -113,8 +134,30 @@ tlstack stack \
   --feather 12 \
   --format tiff16 \
   --gamma srgb \
+  --compute auto \
   --video ./demo_out/timelapse.mp4 \
+  --video-resolution 4k \
+  --video-aspect 16:9 \
+  --video-quality high \
   --fps 24
+```
+
+Run with Holy Grail EXIF compensation, read-only Lightroom `.xmp` import, clarity, star shape correction, anti-flicker, and an output watermark:
+
+```bash
+tlstack stack \
+  --input ./raw_night \
+  --output ./night_out \
+  --window 5 \
+  --horizon 0.68 \
+  --anti-flicker \
+  --star-shape 0.5 \
+  --holy-grail \
+  --import-xmp \
+  --dev-clarity 20 \
+  --watermark ./logo.png \
+  --watermark-scale 10 \
+  --watermark-opacity 0.75
 ```
 
 Save and reuse a TOML preset (any CLI flag overrides the preset):
@@ -146,12 +189,23 @@ Press `?` in the app for the full list. Single-letter keys are ignored while a t
 | `V` | Cycle Original → Split → Stacked |
 | `F` / `1` | Fit to viewport / 1:1 pixels — or double-click in Pan mode |
 | `L` / `S` / `M` | Frames panel / alignment stars / sky mask overlay |
-| `P` / `B` / `E` / `H` | Pan / Paint Sky / Erase Ground / Horizon Line (B, E, H open the mask tools) |
-| `[` / `]` | Decrease / Increase brush size |
-| `Ctrl+Z` | Undo last Sky Mask edit |
-| `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | New session / Open input folder / Save preset |
+| `P` / `B` / `E` / `H` | Pan / Paint Sky / Erase Ground / Horizon Line (`B`, `E`, `H` open the mask tools) |
+| `[` / `]` | Decrease / Increase brush size (sky mask or active mask layer) |
+| `Ctrl+Z` | Undo mask edit (sky mask, or the mask layer being edited) |
+| `Ctrl+Y` / `Ctrl+Shift+Z` | Redo mask layer edit |
+| `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | New session / Open input folder / Save preset as… |
 | `?` / `Esc` | Show / close the shortcuts window |
 | Middle / Right-drag | Pan viewport with any tool active |
+
+## Documentation
+
+- [Documentation Index](docs/README.md) — Overview of project documentation
+- [ROADMAP_PLAN.md](ROADMAP_PLAN.md) — Architecture, shipped phases (`v0.3.0`–`v0.5.0`), upcoming phases (`v0.6.0`–`v0.7.0`), and engineering rules
+- [docs/hardening-plan.md](docs/hardening-plan.md) — Pre-Phase 6 verification, CI, and licence hygiene tracker
+- [docs/manual-test-checklist.md](docs/manual-test-checklist.md) — End-of-phase manual GUI & export QA checklist
+- [CHANGELOG.md](CHANGELOG.md) — Release history (`v0.1.0` – `v0.5.0`)
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Language policy, CI checks, and PR guidelines
+- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Third-party crate licences and data notices
 
 ## Support
 

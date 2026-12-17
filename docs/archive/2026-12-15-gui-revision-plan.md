@@ -1,5 +1,7 @@
 # GUI Revision Implementation Plan
 
+> **Historical document:** Completed in PR #1 (`gui-revision`, 2026-12-15) and superseded by Phases 1–5 (`v0.3.0`–`v0.5.0`). Retained for design history.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Turn `tlstack-gui` into a tidy, icon-rich desktop tool with working dark/light themes, an icon-card accordion sidebar, a menu bar, a contextual mask toolbar, toasts, a frame scrubber and a new empty state, without changing any stacking behaviour.
@@ -8,7 +10,7 @@
 
 **Tech Stack:** Rust 2021, eframe/egui 0.31.x, `egui-phosphor` (Regular), rfd 0.15, serde.
 
-**Spec:** `docs/superpowers/specs/2026-12-15-gui-revision-design.md`
+**Spec:** [2026-12-15-gui-revision-design.md](2026-12-15-gui-revision-design.md)
 **Visual reference:** `.superpowers/brainstorm/1746-1797364697/content/accordion-v3.html` (git-ignored, local only)
 
 ## Global Constraints

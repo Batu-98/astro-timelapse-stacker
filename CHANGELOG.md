@@ -1,0 +1,62 @@
+# Changelog
+
+All notable changes to **Astro Timelapse Stacker** are documented in this file.
+
+## [Unreleased]
+
+### Changed
+- Added Windows CI workflow (`.github/workflows/ci.yml`) running clippy (with and without `gpu`), release tests, release build, and `THIRD_PARTY_NOTICES.md` check.
+- Added `tools/third_party_notices.py` and generated `THIRD_PARTY_NOTICES.md` (with `rawler` LGPL-2.1 and Gaia CC BY-NC 3.0 IGO notes).
+- Split `crates/tlstack-gui/src/actions.rs` into `actions/{mod,runs,preview,sidecar,tests}.rs`.
+- Reorganized documentation in English: updated `README.md`, `ROADMAP_PLAN.md`, `CONTRIBUTING.md`, `docs/hardening-plan.md`; added `docs/README.md`, `docs/manual-test-checklist.md`, `CHANGELOG.md`; archived completed PR #1 GUI revision docs under `docs/archive/`.
+
+## [0.5.0] — Phase 5
+
+### Added
+- Profile-guided `wgpu` GPU acceleration (`tlstack-core` default `gpu` feature; `--no-default-features` keeps pure-CPU builds):
+  - Fused tiled `develop_and_mask.wgsl` + `box_blur.wgsl` shader.
+  - Tiled `warp_and_stack.wgsl` shader (`Mean`, `Median`, `KappaSigma`, `LocalMesh`, `SkyMask`, `GroundMode`, sky brightness normalization, `N=2` streak guard).
+  - `--compute <cpu|gpu|auto>` CLI flag and `Program Settings` Compute Backend selector with asynchronous GPU detection and visible CPU fallback Toast.
+- Video export sizing and quality options (`--video-resolution`, `--video-aspect`, `--video-fit`, `--video-quality`).
+- One-time `PersistedGuiState` settings migration (`0 -> 1`) promoting pre-`v0.5.0` defaults to `AutoFastest`.
+
+## [0.4.5] — Phase 4
+
+### Added
+- Streamlined layered local adjustment masks (`Radial Gradient`, `Brush`, `Auto Sky`, `Foreground`) with proportional feathering, opacity, invert, canvas handles, brush undo/redo, and `.tlstack.xml` persistence.
+- Classical PSF **Star Shape Correction** (`--star-shape`, `--star-shape-threshold`) in `Astro Settings`, CLI, and export pipeline.
+
+## [0.4.0] — Phase 3
+
+### Added
+- Standalone global **Develop** engine (White Balance, Tone, Texture, Clarity, Deblur, Vibrance, Saturation) and RGB/channel **Tone Curves** (monotone cubic Hermite spline + 16-bit LUT).
+- **Holy Grail** keyframe interpolation and automatic EXIF exposure-step compensation (`--holy-grail`).
+- Non-destructive `sequence.tlstack.xml` sidecar read/write (with auto-load on folder open) and read-only Lightroom/ACR `.xmp` import (`--import-xmp`).
+
+## [0.3.5] — Phase 2
+
+### Added
+- EXIF metadata reader (`rawler` + `kamadak-exif`), bundled `camera_sensors.json` optics resolver (`tlstack info`), and manual focal-length / pixel-pitch overrides.
+- Configurable **Starless / Daytime Passthrough** (`reference` / `blend`).
+- Ramp-preserving **Anti-Flicker** (`--anti-flicker`, `--flicker-strength`, `--flicker-radius`).
+- **Astro Settings** suite: Star Masking & Saturation, halo-preserving Star Reduction, catalog-free Star Color Calibration, and star-protected Chroma Denoise.
+
+## [0.3.0] — Phase 1
+
+### Added
+- **Program Settings** modal with `Eco` / `Balanced` / `Max` CPU performance profiles, manual thread caps, and Proxy `StageCache` memory budget.
+- Proxy LRU `StageCache` (`<= 1600 px`) with `Auto` (~180 ms debounced) / full-res `Refresh` controls and proportional spatial radii (`ScaledRadius`).
+- Non-destructive `Rotate 90° CW/CCW` and `Flip H/V` orientation in preview, mask mapping, and export.
+- Output-space straight-alpha **Watermark** compositing with saved user-config presets.
+- Completed Phase 0 baseline verification and PR #1 (`gui-revision`) modular `egui` interface overhaul (Dark/Light/System themes, Phosphor icons, accordion sidebar, menu bar, contextual mask toolbar, frame scrubber, toasts, recent folders, shortcuts window).
+
+## [0.2.0]
+
+### Added
+- Bonus **Meteor Trails** scanner and Photoshop-compatible 16-bit RGBA Layered TIFF (`Tag 37724` / `Lr16`) exporter with `[Meteor]` / `[Plane?]` / `[Sat?]` classification, optional Radiant star-alignment (`--meteor-align reference`), and `--meteor-only` mode.
+- TOML presets and multi-folder Batch Queue.
+
+## [0.1.0]
+
+### Added
+- Initial pure-Rust sliding-window astro stacker (`tlstack-core`, `tlstack` CLI, `tlstack-gui`): bounded-RAM ring-buffer pipeline, pre-demosaic Master Dark/Flat/Hot-Pixel calibration, sub-pixel star alignment + `16×12` wide-angle local displacement mesh, Freeze Ground horizon masking, MAD-based Kappa-Sigma trail rejection, and direct FFmpeg video export.
