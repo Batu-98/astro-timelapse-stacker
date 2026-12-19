@@ -1,0 +1,261 @@
+# Phase 6: star catalog, plate solving and photometric star colour
+
+Date: 2026-12-19. Status: draft for the maintainer's approval.
+Roadmap entry: [ROADMAP_PLAN.md §9](../../../ROADMAP_PLAN.md). Source method: AstroMosaic R8
+([design](https://github.com/Batu-98/AstroMosaic/blob/main/docs/superpowers/specs/2026-12-12-r8-wide-field-catalog-design.md),
+[ADR-0043](https://github.com/Batu-98/AstroMosaic/blob/main/docs/adr/0043-wide-field-pattern-anchors.md)).
+
+## 1. Intent
+
+Star colour in a stacked timelapse today comes from one assumption: the median star of a
+field is white (`astro.rs::estimate_star_white_balance`). That is a decent guess, but wrong
+for fields dominated by red giants or by blue hot stars, and it says nothing about any one
+star. With the sky position known, every matched star has a measured colour in Gaia
+(`BP−RP`), and the colour cast can be fitted against real data instead of an assumption.
+
+The visible result for the user is **more faithful star colour**. Plate solving (finding
+where on the sky the camera points) is the foundation for it; later uses (star labels, a
+refraction model, the optional H-alpha mode of roadmap §12) build on the same pieces but are
+not part of this phase.
+
+## 2. Goals, non-goals, anti-goals
+
+**Goals**
+- A star catalog the user installs from inside the program (one click, licence shown first).
+- A blind solver for the wide fields of timelapse lenses (about 14–50 mm), fast and with no
+  false solves.
+- The solution carried from one reference frame to every frame of a sequence.
+- Photometric star colour calibration as an option next to the current catalog-free mode.
+
+**Non-goals (this phase)**
+- ASTAP bridge for narrow fields (< 8°). Timelapse lenses do not need it; it can come later.
+- Refraction model, star or constellation labels, Gaia XP spectra, sky-map-based nebula boost.
+- Writing WCS into output TIFF headers.
+
+**Anti-goals (failure even if it "works")**
+- A wrong solve that is accepted. A missed solve is acceptable; a wrong one paints wrong
+  colours silently. Verification thresholds are never relaxed to raise the solve rate.
+- Fabricated colour. Calibration only changes channel gains on real star light, as today;
+  it never paints a catalog colour onto a star.
+- Any network access the user did not start. No update check, no telemetry, no automatic
+  download.
+- Changed output for users who do not turn the feature on. With the catalog absent or the
+  option off, CPU output stays bit-identical to v0.5.3.
+- A frozen UI while the catalog loads, downloads or a frame solves.
+
+## 3. Constraints
+
+- **Licences.** Code is MIT. AstroMosaic is GPL-3.0-only; the maintainer wrote it and may
+  relicense their own code, but this is an original Rust implementation following the same
+  method. Nothing from SetiAstro (GPL-3) is copied. tetra3 (Apache-2.0) is credited as prior
+  art. Gaia data is CC BY-NC 3.0 IGO, credit "ESA, Gaia DPAC"; it never ships inside the
+  program zip.
+- **Catalog format** is AstroMosaic's `astromosaic-star-catalog-1`, read unchanged (§5.1).
+- **Engineering rules** of roadmap §14 apply: background threads for loading and solving,
+  graceful degradation, `#[serde(default)]` for new persisted fields, CPU reference path,
+  real-data acceptance plus false-positive tests.
+
+## 4. Approaches considered (catalog format)
+
+| | Approach | Trade-off |
+|---|---|---|
+| **A (chosen)** | Read AstroMosaic's catalog folder as is (`manifest.json`, `.npy` files). | One catalog serves both programs; the tested, reproducible builder already exists; download needs no zip. Needs a small `.npy` reader and a 4-D k-d tree over pattern codes, built at load. |
+| B | Convert to a project-specific single `.bin`. | Simpler install; but two formats to maintain and a converter to test. |
+| C | New Rust builder querying the Gaia archive. | Most independent; most work, duplicates a working builder. |
+
+The maintainer chose **A** on 2026-12-19.
+
+Other decisions made with the maintainer on 2026-12-19:
+- The catalog is a **separate download, started from inside the program** (§5.2).
+- The phase ships in **two releases**: v0.6.0 = catalog + download + solver (checked through
+  the CLI); v0.6.x = propagation to all frames + photometric colour + GUI controls for them.
+
+## 5. Design
+
+### 5.1 Catalog reader (`tlstack-core/src/catalog.rs`, v0.6.0)
+
+- Folder layout, record layouts, cell scheme and pattern bands exactly as AstroMosaic's
+  `star_catalog.py` and `star_patterns.py`:
+  - `stars.npy`: packed 20-byte records `x,y,z: <f4` (unit vector at the catalog epoch),
+    `mag: <i2` (millimag G or Hp), `bp_rp: i1` (0.05 mag steps, −128 = missing),
+    `pm_ra, pm_dec: <i2` (mas/yr, `pm_ra` already × cos δ), `source: u1` (0 Gaia, 1 Hipparcos).
+    Sorted by cell, then brightness.
+  - `cells.npy`: `<i8`, `CELL_COUNT + 1` offsets; cells are 1° declination bands split into
+    `max(1, round(360·cos δ_mid))` RA cells.
+  - `quads-0.npy` … `quads-5.npy`: records `stars: <i4[4]`, `code: <f4[4]`, `arc: <f4`, one
+    table per A–B arc band (3.2°–53.7°).
+  - `manifest.json`: `format == "astromosaic-star-catalog-1"`, `version`, `epoch` (2017.5),
+    `files` → SHA-256 of each file; plus `LICENSE-DATA.txt`.
+- `.npy` reader: parse the v1/v2 header, accept only the exact `descr`, shape and
+  little-endian layouts above; anything else is a clean `CatalogError`.
+- Files are read into memory once (about 12.5 MB; no memory-mapping crate needed). Each
+  file's SHA-256 is checked against the manifest on load; a cell index that does not match
+  the star count, or a quad pointing past the last star, is rejected (same checks as the
+  Python reader).
+- Queries: cone search by unit vector and radius, brightest first, optional count limit;
+  proper motion applied to a given epoch. A 4-D k-d tree over each band's codes is built
+  lazily on first use.
+- Search order: path set in Settings → `TLSTACK_STAR_CATALOG` environment variable →
+  `catalog/` next to the executable → `<user data dir>/catalog` (where the download goes).
+- Loading runs on a background thread; the GUI and the CLI show version, path and
+  "verified / missing / corrupt (reason)".
+
+### 5.2 Download from inside the program (v0.6.0)
+
+- **Where:** Settings gets a "Star catalog" section with the status above and a
+  **Download** button (later **Update** when a newer catalog version is known to this build).
+  CLI: `tlstack catalog status`, `tlstack catalog download`, `tlstack catalog verify`.
+- **Licence first:** before the download starts, a dialog shows the CC BY-NC 3.0 IGO summary
+  and the credit "ESA, Gaia DPAC". The download starts only after the user accepts. The CLI
+  asks the same question on the terminal, or takes `--accept-data-licence`.
+- **Source:** only this project's GitHub release `catalog-v1`
+  (`https://github.com/Batu-98/astro-timelapse-stacker/releases/download/catalog-v1/<file>`).
+  The base URL and the **SHA-256 of `manifest.json`** are compiled into the program. The
+  manifest is fetched first and checked; then every file it lists is fetched and checked
+  against the manifest's hash.
+- **Safety:** files download into a temporary folder next to the target; only when every file
+  passes is the folder renamed into place. A failed or cancelled download leaves the previous
+  state untouched. A hash mismatch is reported and nothing is installed.
+- **UI:** background thread, progress bar (bytes of the total in the manifest), Cancel button.
+- **Offline:** placing the files by hand in any of the search locations works the same.
+- **Before the files exist:** until `catalog-v1` is published, development builds take the
+  manifest hash and base URL from build-time environment variables; a release build refuses
+  to build without the real hash.
+- **Crate:** `ureq` with `rustls` (no OpenSSL), behind a default-on `catalog-download`
+  feature so a build without network code is possible. `THIRD_PARTY_NOTICES.md` regenerated.
+- **Publishing:** the files are AstroMosaic's built catalog `dr4-g10-1` (Gaia DR4 G < 10 plus
+  Hipparcos, 474,739 Gaia rows, about 13 MB), found at
+  `C:\Software\AstroMosaic_v1\.tooling\r8-catalog\catalog\`; every AstroMosaic 0.3.0–0.4.0b3
+  package carries the identical `manifest.json`. They are uploaded once to a `catalog-v1`
+  release of this repository with `LICENSE-DATA.txt`; the release text states the data
+  licence. It is marked as not the latest release so `v*` release detection is unaffected.
+  Publishing it is a public action and waits for the maintainer's explicit go-ahead.
+
+### 5.3 Plate solver (`tlstack-core/src/platesolve.rs`, v0.6.0)
+
+The method of AstroMosaic R8 (`pattern_anchor.py`), implemented fresh in Rust. **Where this
+section and `pattern_anchor.py` differ, the Python wins** (builder-check call, 2026-12-19): it
+is the version validated on real data (5/5, 23/23, 7/7 panels, 0 accepts in 1,000 random
+fields). Its constants are the baseline: `ACCEPT_LOG_ODDS = ln(1e9)`, `MIN_MATCHES = 8`,
+`CODE_TOLERANCE = 0.025`, `ARC_TOLERANCE = 0.05`, `ZONE = 0.6`, `HORIZON_DEG = 5`,
+`TEST_STARS = 150`, `QUADS_PER_BAND = 3000`, `BUDGET_SECONDS = 10`, match radius
+`5 px + 0.015 · r` (r = distance from the principal point), band choice as in the Python.
+The steps below summarise it:
+
+1. **Rays.** Stars from the existing detector (`stars.rs`) on the frame, inside the SkyMask
+   when one exists. Pixel → camera unit ray through a rectilinear model: principal point at the
+   image centre, focal length in pixels = `focal_length_mm / pixel_pitch_um × 1000` from
+   `exif::resolve_optics`, `k1 = 0` at first.
+2. **Pattern stars.** Brightest first, within 60 % of the half-diagonal from the centre, and
+   not within about 5° of the SkyMask's ground boundary (refraction).
+3. **Patterns.** Four-star patterns from the brightest stars (at most about 2,000 per frame),
+   code computed exactly as `star_patterns.py` so it matches the catalog tables; the A–B arc
+   selects the band and must agree with the focal length within ±5 %.
+4. **Candidates.** Nearest codes in the band's k-d tree → four ray/catalog pairs → rotation by
+   Kabsch; mirror solutions (negative determinant) rejected.
+5. **Verification.** Catalog stars down to the frame's detection depth are projected through
+   the candidate camera; matches within `5 px + 0.015 · r`. Score = log-odds of the match
+   count against chance for that star density and radius; the four pattern stars do not
+   count. Accept at log-odds ≥ ln(10⁹) with at least 8 matches.
+6. **Refit.** Matched stars refit the rotation only, as in the Python; the runtime reject is
+   its `fit_px` limit (RMS 8 px). The "P95 < 2 px" of §6 is an acceptance measurement, not a
+   runtime threshold. Refitting focal length and `k1` is added only if the real-data
+   acceptance needs it, and then as a separate, measured change.
+7. **Focal sweep.** When EXIF focal length is missing or a zoom lens may be off by more than
+   5 %, focal lengths are tried in steps across a range (the step and range are the builder's
+   call, sized to the ±5 % window).
+8. **Budget.** Stop at the first accepted candidate or after 10 s per frame. If the reference
+   frame does not solve, try the next suitable frames (the builder picks how many and which:
+   most stars, least cloud).
+9. **Result:** `PlateSolution { rotation (camera→ICRS), focal_px, k1, center RA/Dec, roll,
+   field size, matched stars, log-odds, residual RMS and P95, catalog version }`.
+
+v0.6.0 exposes the solver through the CLI only: `tlstack solve <frame>` and a `--plate-solve`
+report in the existing run summary (human text and JSON). The GUI shows nothing new in v0.6.0
+except the catalog section of Settings.
+
+### 5.4 Propagation to all frames (v0.6.x)
+
+- The pipeline has no sequence-wide reference frame: each output window is aligned to its own
+  centre frame (`pipeline.rs`, `plan_windows`), and the astro stage works on that window's
+  stacked output. So the solve runs **on each window's stacked output** (better SNR than a raw
+  frame, and the same geometry the colour step uses), not on raw frames, and no chain of
+  frame-to-frame transforms is used (builder-check call, 2026-12-19):
+  - the first window: blind solve (§5.3); if it fails, the next windows are tried blind
+    until one solves;
+  - every later window: a **hinted solve** seeded with the previous window's rotation (the sky
+    turns about 0.25°/min, well inside the match radius between neighbouring windows): no
+    pattern search, straight to verification and refit; if it fails, a blind solve;
+  - each window is verified on its own, so errors never add up over a long sequence.
+  The hinted solve is part of the v0.6.0 solver API; v0.6.0's `--plate-solve` report covers
+  every window. A window with no solution keeps the catalog-free colour path.
+- Capture time from EXIF `DateTimeOriginal` (with `OffsetTimeOriginal` when present) moves
+  catalog stars by proper motion to the capture epoch.
+- The Moon and bright planets (Venus, Mars, Jupiter, Saturn) are masked before the refit,
+  from a low-precision ephemeris written in Rust (accuracy of about 0.1° is enough). When
+  the time zone of the capture is unknown, masking uses a wider radius that covers ±14 h of
+  motion for the Moon, or is skipped for the Moon; the builder picks one and records it.
+
+### 5.5 Photometric star colour (v0.6.x)
+
+- A new astro option **"Star colour: Catalog-free / Photometric (Gaia)"**, default
+  catalog-free. Photometric falls back to catalog-free per frame when the frame has no
+  solution or too few matched stars with `BP−RP`; the report says which path each frame used.
+- **White reference: a solar-type (G2V) star is white** (maintainer's choice, 2026-12-19; the
+  PixInsight PCC/SPCC convention). Expected colours are black-body ratios relative to a black
+  body of the Sun's temperature (about 5,770 K, `BP−RP ≈ 0.82`), so hotter stars come out
+  bluish and cooler ones orange, close to today's catalog-free look.
+- For each matched, unclipped star with a colour: Gaia `BP−RP` → effective temperature →
+  expected `ln(R/G)` and `ln(B/G)` of a black body in the camera's linear sRGB space,
+  relative to the G2V reference. The
+  measured star ratios (same 5×5 background-subtracted flux as today) minus the expected ones
+  give one cast estimate per star; a robust fit (median, or RANSAC when outliers dominate)
+  gives the gains.
+- The gains go through the same path as today: luminance-normalised, applied only to star
+  light above the local background, smoothed over time by `AstroState`.
+- No camera spectral response is modelled in this phase; that limit is written in the user
+  guide and release notes.
+
+### 5.6 Release packaging
+
+- v0.6.0 notes explain the catalog component, its licence and credit, and how to install it.
+- The program zip stays MIT plus the existing notices; `THIRD_PARTY_NOTICES.md` names the
+  catalog as an optional, separately licensed download.
+
+## 6. Acceptance
+
+From roadmap §9, made specific:
+
+- **Catalog:** a corrupt or truncated file, a wrong manifest hash and a wrong `.npy` layout
+  are each rejected with a clear message; with no catalog the pipeline runs unchanged
+  (bit-identical output to v0.5.3).
+- **Download:** tested against a local HTTP server in tests: success, hash mismatch, dropped
+  connection, cancel. None leaves a half-installed folder.
+- **Real data:** blind solve of the first window of each sequence below, hinted solve of the
+  rest; catalog match P95 < 2 px; median blind solve < 3 s, max 10 s (RTX 4070 workstation,
+  CPU solve). EXIF checked with `tlstack info` on 2026-12-19:
+  - `tests/TL01` (D5300, 24 MP);
+  - `C:\Astro\2026-08-12_Denizli\z6_kartal` (Z6 II + Sigma 24–35 at 24 mm, FOV 73.6° × 52.9°,
+    1,354 frames): the wide-angle case;
+  - `C:\Astro\2026-08-12_Denizli\Z6_topuklu` (Z6 II, 50 mm, FOV 39.5° × 26.9°): the narrow end;
+  - `C:\Astro\2026-11-08_Gonen\D6-raw` (Canon 6D, no focal length in EXIF): the focal sweep
+    case, so the sweep is required in v0.6.0, not optional.
+  Every Nikon sequence carries an EXIF focal length (the Sigma 24–35 is a zoom, so its value
+  can be a few percent off; the ±5 % arc check and the sweep cover that).
+- **No false solves:** 1,000 shuffled or random star fields → 0 accepted.
+- **Synthetic:** a 10-frame scene with known pointing and radial distortion → < 1.0 px RMS
+  through solve plus propagation; solves within ±5 % focal error, and with the focal sweep
+  beyond it.
+- **Colour (v0.6.x):** stars with an artificial cast converge to the catalog colours; the
+  catalog-free path stays bit-identical.
+- **Notices:** licence text and "ESA, Gaia DPAC" credit present in the catalog release and
+  the notices.
+
+## 7. Left to the builder
+
+- Module boundaries beyond `catalog.rs` and `platesolve.rs`; k-d tree crate (`kiddo`) or own
+  implementation; the user data directory helper already used by the GUI state.
+- Focal sweep step/range, fallback reference-frame choice, Moon handling without a time zone
+  (each recorded where decided).
+- `BP−RP` → temperature relation and black-body → sRGB table (cite the source used).
+- Exact CLI flag names and JSON field names, following the existing CLI style.
