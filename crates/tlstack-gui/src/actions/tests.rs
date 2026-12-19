@@ -983,3 +983,133 @@ fn legacy_persisted_cpu_mode_migrates_once_to_auto_fastest() {
     restored.restore_persisted(saved);
     assert_eq!(restored.compute.compute_mode, ComputeMode::Cpu);
 }
+
+fn write_test_catalog(dir: &Path, version: &str) {
+    let n = 300usize;
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut next_f64 = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((state >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    let mut vectors = Vec::with_capacity(n);
+    let mut mag = Vec::with_capacity(n);
+    for _ in 0..n {
+        let z = next_f64() * 2.0 - 1.0;
+        let phi = next_f64() * std::f64::consts::TAU;
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        vectors.push([r * phi.cos(), r * phi.sin(), z]);
+        mag.push(1.0 + next_f64() * 8.0);
+    }
+    let bp_rp = vec![0.5f64; n];
+    let pm_ra = vec![0.0f64; n];
+    let pm_dec = vec![0.0f64; n];
+    let source = vec![0u8; n];
+    tlstack_core::catalog::write_component(dir, &vectors, &mag, &bp_rp, &pm_ra, &pm_dec, &source, version)
+        .unwrap();
+}
+
+fn poll_until(app: &mut TlStackApp, mut pred: impl FnMut(&CatalogStatus) -> bool) {
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.poll_messages(&ctx);
+        if pred(&app.catalog_status) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for catalog status; got {:?}", app.catalog_status);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn old_state_without_catalog_fields_loads() {
+    let old: PersistedGuiState = serde_json::from_str(r#"{"show_mask_overlay":true}"#).unwrap();
+    assert!(old.catalog_path.is_none());
+    assert!(!old.catalog_licence_accepted);
+
+    let mut app = TlStackApp::new_for_test();
+    let path = PathBuf::from("custom_catalog_dir");
+    app.catalog_path = Some(path.clone());
+    app.catalog_licence_accepted = true;
+    let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+    let round_trip: PersistedGuiState = serde_json::from_str(&json).unwrap();
+    assert_eq!(round_trip.catalog_path, Some(path));
+    assert!(round_trip.catalog_licence_accepted);
+}
+
+#[test]
+fn catalog_check_runs_off_the_ui_thread() {
+    let dir = temp_frames_dir("catalog_ready", &[]);
+    write_test_catalog(&dir, "gui-test-1");
+    let mut app = TlStackApp::new_for_test();
+    app.catalog_path = Some(dir.clone());
+    app.start_catalog_check();
+    assert!(matches!(app.catalog_status, CatalogStatus::Checking));
+    poll_until(&mut app, |s| matches!(s, CatalogStatus::Ready { .. }));
+    match &app.catalog_status {
+        CatalogStatus::Ready { version, path } => {
+            assert_eq!(version, "gui-test-1");
+            assert_eq!(path, &dir);
+        }
+        other => panic!("expected Ready, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn catalog_check_of_empty_folder_is_missing() {
+    let dir = temp_frames_dir("catalog_empty", &[]);
+    let mut app = TlStackApp::new_for_test();
+    app.catalog_path = Some(dir.clone());
+    app.start_catalog_check();
+    poll_until(&mut app, |s| matches!(s, CatalogStatus::Missing));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn catalog_download_failure_sets_failed_and_keeps_ready_install() {
+    let dir = temp_frames_dir("catalog_dl_fail", &[]);
+    write_test_catalog(&dir, "gui-test-1");
+    let mut app = TlStackApp::new_for_test();
+    app.start_catalog_download_with(
+        tlstack_core::catalog_download::CatalogSource {
+            base_url: "http://127.0.0.1:9/".into(),
+            manifest_sha256: "0".repeat(64),
+            licence_sha256: "0".repeat(64),
+        },
+        dir.clone(),
+    );
+    poll_until(&mut app, |s| matches!(s, CatalogStatus::Failed(_)));
+    assert!(app.catalog_cancel.is_none());
+    let cat = tlstack_core::catalog::StarCatalog::open(&dir, false).unwrap();
+    assert_eq!(cat.version, "gui-test-1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn catalog_licence_dialog_shows_once() {
+    let mut app = TlStackApp::new_for_test();
+    app.catalog_licence_accepted = false;
+    app.catalog_status = CatalogStatus::Missing;
+    app.request_catalog_download();
+    assert!(app.show_catalog_licence);
+    assert!(matches!(app.catalog_status, CatalogStatus::Missing));
+    assert!(app.catalog_cancel.is_none());
+}
+
+#[test]
+fn catalog_stale_check_result_is_ignored() {
+    let mut app = TlStackApp::new_for_test();
+    app.catalog_status = CatalogStatus::Ready {
+        version: "gui-test-1".to_string(),
+        path: PathBuf::from("cat"),
+    };
+    app.tx
+        .send(WorkerMsg::CatalogChecked {
+            gen: app.catalog_check_gen.wrapping_sub(1),
+            status: CatalogStatus::Missing,
+        })
+        .unwrap();
+    app.poll_messages(&egui::Context::default());
+    assert!(matches!(app.catalog_status, CatalogStatus::Ready { .. }));
+}

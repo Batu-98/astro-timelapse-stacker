@@ -1,0 +1,141 @@
+//! Background star-catalog verification and in-app download actions.
+
+use crate::prelude::*;
+use tlstack_core::catalog::{find_catalog, user_catalog_dir, StarCatalog};
+use tlstack_core::catalog_download::{download_catalog, CatalogSource, DownloadProgress};
+
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Debug)]
+pub(crate) enum CatalogStatus {
+    Checking,
+    Missing,
+    Ready { version: String, path: PathBuf },
+    Corrupt(String),
+    Downloading(DownloadProgress),
+    Failed(String),
+}
+
+fn resolve_catalog_dir(configured: Option<&Path>) -> Option<PathBuf> {
+    match configured {
+        Some(dir) => dir.join("manifest.json").is_file().then(|| dir.to_path_buf()),
+        None => find_catalog(None),
+    }
+}
+
+impl TlStackApp {
+    pub(crate) fn catalog_busy(&self) -> bool {
+        matches!(
+            self.catalog_status,
+            CatalogStatus::Checking | CatalogStatus::Downloading(_)
+        )
+    }
+
+    pub(crate) fn is_catalog_downloading(&self) -> bool {
+        matches!(self.catalog_status, CatalogStatus::Downloading(_))
+    }
+
+    pub(crate) fn start_catalog_check(&mut self) {
+        if self.is_catalog_downloading() {
+            return;
+        }
+        self.catalog_check_gen = self.catalog_check_gen.wrapping_add(1);
+        let gen = self.catalog_check_gen;
+        self.catalog_status = CatalogStatus::Checking;
+        let configured = self.catalog_path.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let status = match resolve_catalog_dir(configured.as_deref()) {
+                None => CatalogStatus::Missing,
+                Some(dir) => match StarCatalog::open(&dir, true) {
+                    Ok(cat) => CatalogStatus::Ready {
+                        version: cat.version,
+                        path: dir,
+                    },
+                    Err(e) => CatalogStatus::Corrupt(e.to_string()),
+                },
+            };
+            let _ = tx.send(WorkerMsg::CatalogChecked { gen, status });
+        });
+    }
+
+    pub(crate) fn request_catalog_download(&mut self) {
+        if self.catalog_licence_accepted {
+            self.start_catalog_download();
+        } else {
+            self.show_catalog_licence = true;
+        }
+    }
+
+    pub(crate) fn accept_catalog_licence(&mut self) {
+        self.catalog_licence_accepted = true;
+        self.show_catalog_licence = false;
+        self.start_catalog_download();
+    }
+
+    pub(crate) fn start_catalog_download(&mut self) {
+        self.start_catalog_download_with(CatalogSource::default(), user_catalog_dir());
+    }
+
+    pub(crate) fn start_catalog_download_with(&mut self, source: CatalogSource, target: PathBuf) {
+        if self.is_catalog_downloading() {
+            return;
+        }
+        self.catalog_check_gen = self.catalog_check_gen.wrapping_add(1);
+        self.catalog_status = CatalogStatus::Downloading(DownloadProgress {
+            done_bytes: 0,
+            total_bytes: 0,
+            file: String::new(),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.catalog_cancel = Some(Arc::clone(&cancel));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut last_sent: Option<Instant> = None;
+            let result = download_catalog(&source, &target, &cancel, &mut |p| {
+                let is_complete = p.total_bytes > 0 && p.done_bytes == p.total_bytes;
+                if is_complete || last_sent.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                    last_sent = Some(Instant::now());
+                    let _ = tx.send(WorkerMsg::CatalogProgress(p));
+                }
+            });
+            let _ = tx.send(WorkerMsg::CatalogDownloaded(
+                result.map_err(|e| e.to_string()),
+            ));
+        });
+    }
+
+    pub(crate) fn cancel_catalog_download(&self) {
+        if let Some(flag) = &self.catalog_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn handle_catalog_checked(&mut self, gen: u64, status: CatalogStatus) {
+        if gen == self.catalog_check_gen && !self.is_catalog_downloading() {
+            self.catalog_status = status;
+        }
+    }
+
+    pub(crate) fn handle_catalog_progress(&mut self, progress: DownloadProgress) {
+        if self.is_catalog_downloading() {
+            self.catalog_status = CatalogStatus::Downloading(progress);
+        }
+    }
+
+    pub(crate) fn handle_catalog_downloaded(&mut self, result: Result<PathBuf, String>) {
+        self.catalog_cancel = None;
+        match result {
+            Ok(_) => {
+                self.catalog_path = None;
+                self.notify(ToastKind::Success, "Star catalog installed.");
+                self.catalog_status = CatalogStatus::Checking;
+                self.start_catalog_check();
+            }
+            Err(e) => {
+                self.catalog_status = CatalogStatus::Failed(e.clone());
+                self.notify(ToastKind::Error, e);
+            }
+        }
+    }
+}

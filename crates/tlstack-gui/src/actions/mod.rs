@@ -1,11 +1,14 @@
 //! What the app does: settings and presets, loading and running sequences, building
 //! previews, and the per-sequence sidecar.
 
+mod catalog;
 mod preview;
 mod runs;
 mod sidecar;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use catalog::CatalogStatus;
 
 use crate::prelude::*;
 
@@ -325,6 +328,8 @@ impl TlStackApp {
             optics_override: self.optics_override,
             orientation: self.cfg.orientation,
             watermark: self.cfg.watermark.clone(),
+            catalog_path: self.catalog_path.clone(),
+            catalog_licence_accepted: self.catalog_licence_accepted,
         }
     }
 

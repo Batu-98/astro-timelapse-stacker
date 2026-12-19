@@ -178,6 +178,12 @@ pub(crate) struct TlStackApp {
     pub(crate) cached_gpu_info: Option<GpuDeviceInfo>,
     /// True once a background thread has been spawned to probe GPU adapter info.
     pub(crate) gpu_probe_started: bool,
+    pub(crate) catalog_path: Option<PathBuf>,
+    pub(crate) catalog_licence_accepted: bool,
+    pub(crate) catalog_status: crate::actions::CatalogStatus,
+    pub(crate) catalog_check_gen: u64,
+    pub(crate) catalog_cancel: Option<Arc<AtomicBool>>,
+    pub(crate) show_catalog_licence: bool,
 }
 
 impl Drop for TlStackApp {
@@ -321,6 +327,12 @@ impl TlStackApp {
             layer_overlay_tex: None,
             cached_gpu_info: None,
             gpu_probe_started: false,
+            catalog_path: None,
+            catalog_licence_accepted: false,
+            catalog_status: crate::actions::CatalogStatus::Missing,
+            catalog_check_gen: 0,
+            catalog_cancel: None,
+            show_catalog_licence: false,
         }
     }
 
@@ -350,6 +362,7 @@ impl TlStackApp {
                 app.restore_persisted(saved);
             }
         }
+        app.start_catalog_check();
         crate::ui::icons::install_fonts(&cc.egui_ctx);
         crate::ui::theme::install(&cc.egui_ctx, app.theme);
         app
@@ -443,6 +456,8 @@ impl TlStackApp {
                 }
             }
         }
+        self.catalog_path = saved.catalog_path;
+        self.catalog_licence_accepted = saved.catalog_licence_accepted;
     }
 
 }

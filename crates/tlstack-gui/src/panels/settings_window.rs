@@ -2,15 +2,19 @@
 //! Controls Compute Backend (CPU / GPU / Auto), CPU performance profile, manual thread override,
 //! and Proxy StageCache limits.
 
+use crate::actions::CatalogStatus;
 use crate::prelude::*;
 use crate::ui::icons::ph;
 use crate::ui::theme::palette;
 use crate::ui::widgets::*;
 use egui::RichText;
+use tlstack_core::catalog_download::DATA_LICENCE_SUMMARY;
 
 impl TlStackApp {
     pub(crate) fn show_settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
+            // The licence dialog belongs to Settings: closing Settings dismisses it.
+            self.show_catalog_licence = false;
             return;
         }
         // Probe GPU adapter info asynchronously on a background thread so opening
@@ -28,6 +32,11 @@ impl TlStackApp {
         let gpu_info = self.cached_gpu_info.clone();
         let mut open = self.show_settings;
         let mut close_clicked = false;
+        let mut pick_catalog_folder = false;
+        let mut use_default_catalog = false;
+        let mut recheck_catalog = false;
+        let mut request_download = false;
+        let mut cancel_download = false;
         let total_cores = ComputeSettings::available_cores();
         egui::Window::new(format!("{}  Program Settings", ph::GEAR))
             .open(&mut open)
@@ -191,6 +200,104 @@ impl TlStackApp {
                     self.mask_tex_dirty = true;
                 }
 
+                ui.add_space(6.0);
+                sub_header(ui, "Star catalog");
+                let downloading = self.is_catalog_downloading();
+                match &self.catalog_status {
+                    CatalogStatus::Checking => {
+                        ui.label(RichText::new("Checking star catalog…").small().color(p.faint));
+                    }
+                    CatalogStatus::Missing => {
+                        ui.label(
+                            RichText::new(
+                                "Not installed. Plate solving needs the star catalog (about 13 MB).",
+                            )
+                            .small()
+                            .color(p.warn),
+                        );
+                    }
+                    CatalogStatus::Ready { version, path } => {
+                        ui.label(
+                            RichText::new(format!("Installed: {version}"))
+                                .small()
+                                .color(p.muted),
+                        );
+                        ui.label(RichText::new(path.display().to_string()).small().color(p.faint));
+                    }
+                    CatalogStatus::Corrupt(e) => {
+                        ui.label(
+                            RichText::new(format!("Catalog is damaged: {e}"))
+                                .small()
+                                .color(p.warn),
+                        );
+                    }
+                    CatalogStatus::Downloading(prog) => {
+                        let bar = if prog.total_bytes > 0 {
+                            let frac = (prog.done_bytes as f32 / prog.total_bytes as f32).clamp(0.0, 1.0);
+                            let done_mb = prog.done_bytes as f64 / (1024.0 * 1024.0);
+                            let total_mb = prog.total_bytes as f64 / (1024.0 * 1024.0);
+                            egui::ProgressBar::new(frac).text(format!(
+                                "{} — {done_mb:.1}/{total_mb:.1} MB",
+                                prog.file
+                            ))
+                        } else {
+                            egui::ProgressBar::new(0.0)
+                                .animate(true)
+                                .text(prog.file.as_str())
+                        };
+                        ui.add(bar);
+                        if ui.button("Cancel").clicked() {
+                            cancel_download = true;
+                        }
+                    }
+                    CatalogStatus::Failed(e) => {
+                        ui.label(
+                            RichText::new(format!("Download failed: {e}"))
+                                .small()
+                                .color(p.warn),
+                        );
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Folder").color(p.muted));
+                    let folder_text = self
+                        .catalog_path
+                        .as_ref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| "Automatic (default location)".to_string());
+                    ui.label(RichText::new(folder_text).small().color(p.faint));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!downloading, egui::Button::new("Choose…")).clicked() {
+                        pick_catalog_folder = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !downloading && self.catalog_path.is_some(),
+                            egui::Button::new("Use default"),
+                        )
+                        .clicked()
+                    {
+                        use_default_catalog = true;
+                    }
+                    if ui
+                        .add_enabled(!downloading, egui::Button::new("Check again").small())
+                        .clicked()
+                    {
+                        recheck_catalog = true;
+                    }
+                    if !downloading {
+                        let dl_label = if matches!(self.catalog_status, CatalogStatus::Ready { .. }) {
+                            "Re-download"
+                        } else {
+                            "Download"
+                        };
+                        if ui.button(dl_label).clicked() {
+                            request_download = true;
+                        }
+                    }
+                });
+
                 ui.add_space(8.0);
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -210,5 +317,56 @@ impl TlStackApp {
                 });
             });
         self.show_settings = open && !close_clicked;
+        if pick_catalog_folder {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                self.catalog_path = Some(dir);
+                self.start_catalog_check();
+            }
+        }
+        if use_default_catalog {
+            self.catalog_path = None;
+            self.start_catalog_check();
+        }
+        if recheck_catalog {
+            self.start_catalog_check();
+        }
+        if request_download {
+            self.request_catalog_download();
+        }
+        if cancel_download {
+            self.cancel_catalog_download();
+        }
+        self.show_catalog_licence_dialog(ctx);
+    }
+
+    fn show_catalog_licence_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_catalog_licence {
+            return;
+        }
+        let mut accept = false;
+        let mut cancel = false;
+        egui::Window::new("Star catalog data licence")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                // The summary carries hard line breaks for terminals; let egui wrap it instead.
+                ui.add(egui::Label::new(DATA_LICENCE_SUMMARY.replace('\n', " ")).wrap());
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Accept and download").clicked() {
+                        accept = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if accept {
+            self.accept_catalog_licence();
+        } else if cancel {
+            self.show_catalog_licence = false;
+        }
     }
 }

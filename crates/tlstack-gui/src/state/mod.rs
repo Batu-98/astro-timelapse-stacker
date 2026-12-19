@@ -74,6 +74,12 @@ pub(crate) struct PersistedGuiState {
     pub(crate) orientation: Orientation,
     /// Session-local watermark settings preserved across restarts, preset changes, and Reset.
     pub(crate) watermark: WatermarkConfig,
+    /// User-chosen star catalog folder (`None` = automatic lookup).
+    #[serde(default)]
+    pub(crate) catalog_path: Option<PathBuf>,
+    /// Whether the user accepted the star catalog data licence dialog.
+    #[serde(default)]
+    pub(crate) catalog_licence_accepted: bool,
 }
 
 impl Default for PersistedGuiState {
@@ -101,6 +107,8 @@ impl Default for PersistedGuiState {
             optics_override: OpticsOverride::default(),
             orientation: Orientation::IDENTITY,
             watermark: WatermarkConfig::default(),
+            catalog_path: None,
+            catalog_licence_accepted: false,
         }
     }
 }

@@ -30,6 +30,12 @@ pub(crate) enum WorkerMsg {
     QueueDone(Result<QueueSummary, String>),
     DemoGenerated(Result<PathBuf, String>),
     GpuInfoProbed(GpuDeviceInfo),
+    CatalogChecked {
+        gen: u64,
+        status: crate::actions::CatalogStatus,
+    },
+    CatalogProgress(tlstack_core::catalog_download::DownloadProgress),
+    CatalogDownloaded(Result<PathBuf, String>),
     Error(String),
 }
 
@@ -383,6 +389,15 @@ impl TlStackApp {
                 WorkerMsg::GpuInfoProbed(info) => {
                     self.cached_gpu_info = Some(info);
                 }
+                WorkerMsg::CatalogChecked { gen, status } => {
+                    self.handle_catalog_checked(gen, status);
+                }
+                WorkerMsg::CatalogProgress(progress) => {
+                    self.handle_catalog_progress(progress);
+                }
+                WorkerMsg::CatalogDownloaded(result) => {
+                    self.handle_catalog_downloaded(result);
+                }
                 WorkerMsg::Error(e) => {
                     self.is_loading_frame = false;
                     self.notify(ToastKind::Error, e);
@@ -390,7 +405,12 @@ impl TlStackApp {
             }
         }
 
-        if got_any || self.is_loading_frame || self.is_previewing || self.is_batch_running {
+        if got_any
+            || self.is_loading_frame
+            || self.is_previewing
+            || self.is_batch_running
+            || self.catalog_busy()
+        {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
