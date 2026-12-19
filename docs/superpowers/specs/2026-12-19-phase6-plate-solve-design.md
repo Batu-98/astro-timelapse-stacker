@@ -1,6 +1,6 @@
 # Phase 6: star catalog, plate solving and photometric star colour
 
-Date: 2026-12-19. Status: draft for the maintainer's approval.
+Date: 2026-12-19. Status: approved by the maintainer on 2026-12-19.
 Roadmap entry: [ROADMAP_PLAN.md §9](../../../ROADMAP_PLAN.md). Source method: AstroMosaic R8
 ([design](https://github.com/Batu-98/AstroMosaic/blob/main/docs/superpowers/specs/2026-12-12-r8-wide-field-catalog-design.md),
 [ADR-0043](https://github.com/Batu-98/AstroMosaic/blob/main/docs/adr/0043-wide-field-pattern-anchors.md)).
@@ -238,8 +238,10 @@ From roadmap §9, made specific:
   - `C:\Astro\2026-08-12_Denizli\z6_kartal` (Z6 II + Sigma 24–35 at 24 mm, FOV 73.6° × 52.9°,
     1,354 frames): the wide-angle case;
   - `C:\Astro\2026-08-12_Denizli\Z6_topuklu` (Z6 II, 50 mm, FOV 39.5° × 26.9°): the narrow end;
-  - `C:\Astro\2026-11-08_Gonen\D6-raw` (Canon 6D, no focal length in EXIF): the focal sweep
-    case, so the sweep is required in v0.6.0, not optional.
+  - `C:\Astro\2026-11-08_Gonen\D6-raw` (Canon 6D, no focal length in EXIF; the maintainer says
+    the lens is 35 mm, about 54° × 37°): solved twice, once with `--focal-length 35` and once
+    blind with the focal sweep alone, which must find about 35 mm. The sweep is therefore
+    required in v0.6.0, not optional.
   Every Nikon sequence carries an EXIF focal length (the Sigma 24–35 is a zoom, so its value
   can be a few percent off; the ±5 % arc check and the sweep cover that).
 - **No false solves:** 1,000 shuffled or random star fields → 0 accepted.
