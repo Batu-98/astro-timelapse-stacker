@@ -21,6 +21,7 @@ pub mod masks;
 pub mod meteor;
 pub mod npy;
 pub mod pipeline;
+pub mod platesolve;
 pub mod preset;
 pub mod sidecar;
 pub mod stack;
