@@ -116,11 +116,12 @@ Other decisions made with the maintainer on 2026-12-19:
 - **Safety:** files download into a temporary folder next to the target; only when every file
   passes is the folder renamed into place. A failed or cancelled download leaves the previous
   state untouched. A hash mismatch is reported and nothing is installed.
-- **UI:** background thread, progress bar (bytes of the total in the manifest), Cancel button.
+- **UI:** background thread, progress bar (bytes from each response's `Content-Length`; the
+  manifest lists no sizes), Cancel button.
 - **Offline:** placing the files by hand in any of the search locations works the same.
-- **Before the files exist:** until `catalog-v1` is published, development builds take the
-  manifest hash and base URL from build-time environment variables; a release build refuses
-  to build without the real hash.
+- **Hashes:** the files already exist, so the real SHA-256 values of `manifest.json` and
+  `LICENSE-DATA.txt` are compiled-in constants; tests pass their own source (URL + hashes)
+  to the downloader. (Planning update, 2026-12-19: replaces build-time environment variables.)
 - **Crate:** `ureq` with `rustls` (no OpenSSL), behind a default-on `catalog-download`
   feature so a build without network code is possible. `THIRD_PARTY_NOTICES.md` regenerated.
 - **Publishing:** the files are AstroMosaic's built catalog `dr4-g10-1` (Gaia DR4 G < 10 plus
