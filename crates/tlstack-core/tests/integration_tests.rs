@@ -3222,3 +3222,56 @@ fn test_gpu_pipeline_parity_and_forced_cpu_fallback() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// With plate solving off (the default) the pipeline output must stay bit-identical to v0.5.3.
+/// The baseline hashes were recorded with the v0.5.3 pipeline; set `TLSTACK_WRITE_BASELINE=1`
+/// to rewrite them (only ever on the code the baseline belongs to).
+#[test]
+fn plate_solve_off_is_bit_identical() {
+    let seq = generate_synthetic_sequence(&SyntheticSceneConfig::default());
+    let dir = std::env::temp_dir().join(format!("tlstack_plate_solve_off_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let in_dir = dir.join("in");
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    let mut paths = Vec::new();
+    for (i, frame) in seq.frames.iter().enumerate() {
+        let p = in_dir.join(format!("frame_{i:03}.tif"));
+        save_image(frame, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        paths.push(p);
+    }
+    let cfg = StackConfig {
+        input_color: tlstack_core::io::InputColorSpace::Linear,
+        compute: tlstack_core::compute::ComputeSettings {
+            compute_mode: tlstack_core::compute::ComputeMode::Cpu,
+            ..Default::default()
+        },
+        ..StackConfig::default()
+    };
+    let report = process_sequence(
+        &paths,
+        &out_dir,
+        Some(&seq.ground_truth_mask),
+        &[],
+        &[],
+        &cfg,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    let hashes: Vec<String> = report
+        .output_paths
+        .iter()
+        .map(|p| tlstack_core::catalog::sha256_file(p).unwrap())
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    let baseline = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data/plate_solve_off_baseline.json");
+    if std::env::var("TLSTACK_WRITE_BASELINE").as_deref() == Ok("1") {
+        std::fs::write(&baseline, serde_json::to_string_pretty(&hashes).unwrap() + "\n").unwrap();
+        return;
+    }
+    let expected: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&baseline).unwrap()).unwrap();
+    assert_eq!(hashes, expected, "plate_solve off changed the pipeline output");
+}
