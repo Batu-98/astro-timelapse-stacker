@@ -3,6 +3,8 @@ pub mod astro;
 pub mod cache;
 pub mod calibration;
 pub mod catalog;
+#[cfg(feature = "catalog-download")]
+pub mod catalog_download;
 pub mod compute;
 pub mod demosaic;
 pub mod error;
