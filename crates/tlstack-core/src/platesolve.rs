@@ -242,7 +242,62 @@ pub fn detect_for_solve(img: &LinearImage, mask: Option<&SkyMask>) -> Vec<Star> 
     let mut stars = detect_stars(img, mask, &cfg);
     stars.sort_by(|a, b| b.flux.total_cmp(&a.flux));
     stars.truncate(SOLVE_MAX_STARS);
+    for star in &mut stars {
+        if let Some((x, y)) = recentroid(img, star.x as f64, star.y as f64) {
+            star.x = x as f32;
+            star.y = y as f32;
+        }
+    }
     stars
+}
+
+/// Half size of the re-centroid window: wide enough for saturated and trailed bright stars,
+/// which the detector's 5x5 window truncates toward the peak pixel.
+const RECENTROID_HALF: i64 = 7;
+/// The local background is the median of the square ring at this distance.
+const RECENTROID_RING: i64 = 10;
+
+/// Background-subtracted intensity-weighted centroid of the luminance in a
+/// `(2·RECENTROID_HALF+1)²` window, re-centred twice. None near the border or without signal.
+fn recentroid(img: &LinearImage, x0: f64, y0: f64) -> Option<(f64, f64)> {
+    let w = img.width as i64;
+    let h = img.height as i64;
+    let lum = |x: i64, y: i64| -> f64 {
+        let i = ((y * w + x) * 3) as usize;
+        (img.data[i] as f64 + img.data[i + 1] as f64 + img.data[i + 2] as f64) / 3.0
+    };
+    let (mut cx, mut cy) = (x0, y0);
+    for _ in 0..2 {
+        let (ix, iy) = (cx.round() as i64, cy.round() as i64);
+        if ix - RECENTROID_RING < 0 || iy - RECENTROID_RING < 0 || ix + RECENTROID_RING >= w || iy + RECENTROID_RING >= h {
+            return None;
+        }
+        let mut ring = Vec::with_capacity((8 * RECENTROID_RING) as usize);
+        for d in -RECENTROID_RING..RECENTROID_RING {
+            ring.push(lum(ix + d, iy - RECENTROID_RING));
+            ring.push(lum(ix + RECENTROID_RING, iy + d));
+            ring.push(lum(ix - d, iy + RECENTROID_RING));
+            ring.push(lum(ix - RECENTROID_RING, iy - d));
+        }
+        ring.sort_by(f64::total_cmp);
+        let bg = ring[ring.len() / 2];
+        let (mut sw, mut sx, mut sy) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for dy in -RECENTROID_HALF..=RECENTROID_HALF {
+            for dx in -RECENTROID_HALF..=RECENTROID_HALF {
+                let v = lum(ix + dx, iy + dy) - bg;
+                if v > 0.0 {
+                    sw += v;
+                    sx += v * (ix + dx) as f64;
+                    sy += v * (iy + dy) as f64;
+                }
+            }
+        }
+        if sw <= 0.0 {
+            return None;
+        }
+        (cx, cy) = (sx / sw, sy / sw);
+    }
+    Some((cx, cy))
 }
 
 /// For each star `(x, y)`, whether it lies inside the radial zone and far enough from ground mask cells.
@@ -746,8 +801,10 @@ fn refine(
 /// Least-squares lens fit from the matches of a rotation: focal length and radial distortion.
 ///
 /// For a catalog star in the camera frame q = Rᵀ·s, its gnomonic coordinates are p = q.xy / q.z.
-/// The camera's division model (`SolveCamera::ray`) gives, to first order in `k1`, the pixel
-/// offset from the principal point d ≈ f·p + f·k1·|p|²·p, which is linear in (f, f·k1).
+/// The camera's division model (`SolveCamera::ray`) maps the measured offset d from the
+/// principal point to p = (d/f) / (1 + k1·w) with w = |d|²/f², so d = f·p + f·k1·w·p exactly.
+/// With w taken at the current focal length this is linear in (f, f·k1); repeated refits
+/// converge as f settles.
 /// With fewer than `K1_MIN_MATCHES` matches only f is fitted and `k1` is kept. None when the
 /// matches cannot determine the lens or the result is implausible.
 fn refit_lens(
@@ -762,26 +819,32 @@ fn refit_lens(
     }
     let (cx, cy) = panel.camera.principal_point();
     let rt = rot.transpose();
-    // Normal equations of d = a·p + b·r²·p (a = f, b = f·k1).
+    let f_cur = panel.camera.focal_px;
+    // Normal equations of d = a·p + b·w·p (a = f, b = f·k1).
     let (mut s11, mut s12, mut s22, mut t1, mut t2) = (0.0_f64, 0.0, 0.0, 0.0, 0.0);
+    let mut sw_pp: Vec<(f64, f64, f64)> = Vec::with_capacity(sc.star_idx.len());
     for (&si, &ci) in sc.star_idx.iter().zip(sc.cat_idx.iter()) {
         let q = rt * Vector3::from(catalog.vector(ci, epoch));
         if q.z <= 1e-9 {
             continue;
         }
         let (px, py) = (q.x / q.z, q.y / q.z);
+        let (dx, dy) = (panel.xs[si] - cx, panel.ys[si] - cy);
+        let w = (dx * dx + dy * dy) / (f_cur * f_cur);
         let pp = px * px + py * py;
-        let dp = (panel.xs[si] - cx) * px + (panel.ys[si] - cy) * py;
+        let dp = dx * px + dy * py;
         s11 += pp;
-        s12 += pp * pp;
-        s22 += pp * pp * pp;
+        s12 += w * pp;
+        s22 += w * w * pp;
         t1 += dp;
-        t2 += pp * dp;
+        t2 += w * dp;
+        sw_pp.push((w, pp, dp));
     }
     let focal_only = |k1: f64| {
-        // Fixed k1: d = f·(1 + k1·r²)·p.
-        let den = s11 + 2.0 * k1 * s12 + k1 * k1 * s22;
-        let f = (t1 + k1 * t2) / den;
+        // Fixed k1: d = f·(1 + k1·w)·p.
+        let den: f64 = sw_pp.iter().map(|&(w, pp, _)| (1.0 + k1 * w).powi(2) * pp).sum();
+        let num: f64 = sw_pp.iter().map(|&(w, _, dp)| (1.0 + k1 * w) * dp).sum();
+        let f = num / den;
         (den > 0.0 && f.is_finite() && f > 0.0).then_some((f, k1))
     };
     if sc.matches < K1_MIN_MATCHES {
@@ -1828,7 +1891,21 @@ mod tests {
         .unwrap();
         assert!(hinted.hinted);
         assert_eq!(hinted.tried, 1);
-        assert!(hinted.elapsed_ms <= blind.elapsed_ms);
+        // Compare the fastest of several runs: single millisecond timings flake under load.
+        let fastest = |opts: &SolveOptions| {
+            (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    solve(&input, cat, opts).unwrap();
+                    t.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let blind_opts = SolveOptions { focal_sweep: FocalSweep::Off, ..SolveOptions::default() };
+        let hint_opts = SolveOptions { hint: Some(hint), ..blind_opts.clone() };
+        assert!(fastest(&hint_opts) < fastest(&blind_opts));
+        assert!(blind.tried >= 1);
     }
 
     #[test]

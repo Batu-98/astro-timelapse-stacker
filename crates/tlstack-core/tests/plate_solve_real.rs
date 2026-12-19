@@ -156,3 +156,63 @@ fn tl01_residual_map() {
         }
     }
 }
+
+/// Stack TL01 with 5-frame windows and plate-solve every window: blind on the first, hinted on
+/// the rest. Prints per-window numbers and the medians.
+#[test]
+#[ignore = "needs TLSTACK_STAR_CATALOG and tests/TL01"]
+fn tl01_stacked_windows_solve() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tlstack_core::compute::{ComputeMode, ComputeSettings};
+    use tlstack_core::pipeline::{process_sequence, EdgeHandling, PlateSolveConfig, StackConfig};
+    let Some(catalog) = catalog() else { return };
+    let dir = repo_tests_dir("TL01");
+    let Ok(frames) = discover_frames_in_dir(&dir) else { return };
+    let out = std::env::temp_dir().join(format!("tlstack_tl01_solve_{}", std::process::id()));
+    let cfg = StackConfig {
+        window_size: 5,
+        stride: 1,
+        edge_handling: EdgeHandling::FullWindowsOnly,
+        compute: ComputeSettings { compute_mode: ComputeMode::Cpu, ..Default::default() },
+        plate_solve: Some(PlateSolveConfig {
+            catalog: Arc::new(catalog),
+            optics: OpticsOverride::default(),
+            budget: Duration::from_secs(10),
+        }),
+        ..StackConfig::default()
+    };
+    let report = process_sequence(&frames, &out, None, &[], &[], &cfg, None, |_| {}).expect("runs");
+    let _ = std::fs::remove_dir_all(&out);
+    let mut p95 = Vec::new();
+    let mut fit = Vec::new();
+    let mut hinted_ms = Vec::new();
+    for ws in &report.plate_solutions {
+        match &ws.result {
+            Ok(s) => {
+                eprintln!(
+                    "window {:>2} {}: hinted {} matched {} fit {:.2} p95 {:.2} focal {:.0} k1 {:+.3} {} ms",
+                    ws.output_index, ws.center_frame, s.hinted, s.matched, s.fit_px,
+                    s.residual_p95_px, s.focal_px, s.k1, s.elapsed_ms
+                );
+                p95.push(s.residual_p95_px);
+                fit.push(s.fit_px);
+                if s.hinted {
+                    hinted_ms.push(s.elapsed_ms as f64);
+                }
+            }
+            Err(f) => eprintln!("window {:>2} {}: FAILED {}", ws.output_index, ws.center_frame, f.reason),
+        }
+    }
+    let median = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+    };
+    eprintln!(
+        "solved {}/{} | median fit {:.2} | median P95 {:.2} | median hinted {:.0} ms | plate_solve_secs {:.2}",
+        p95.len(), report.plate_solutions.len(), median(&mut fit), median(&mut p95),
+        median(&mut hinted_ms), report.stage_timings.plate_solve_secs
+    );
+    assert_eq!(p95.len(), report.plate_solutions.len(), "every window solves");
+    assert!(median(&mut p95) < 2.0, "median P95 {}", median(&mut p95));
+}
