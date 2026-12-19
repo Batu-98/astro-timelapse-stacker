@@ -74,14 +74,18 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | async-trait | 0.1.92 | MIT OR Apache-2.0 |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT |
 | autocfg | 1.5.2 | Apache-2.0 OR MIT |
+| aws-lc-rs | 1.20.0 | ISC AND (Apache-2.0 OR ISC) |
+| aws-lc-sys | 0.48.0 | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) |
 | backtrace | 0.3.77 | MIT OR Apache-2.0 |
 | base64 | 0.21.7 | MIT OR Apache-2.0 |
+| base64 | 0.23.1 | MIT OR Apache-2.0 |
 | bit-set | 0.8.0 | Apache-2.0 OR MIT |
 | bit-vec | 0.8.0 | Apache-2.0 OR MIT |
 | bitflags | 1.3.2 | MIT/Apache-2.0 |
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
 | bitstream-io | 4.10.0 | MIT/Apache-2.0 |
 | block | 0.1.6 | MIT |
+| block-buffer | 0.10.4 | MIT OR Apache-2.0 |
 | block2 | 0.5.1 | MIT |
 | block2 | 0.6.2 | MIT |
 | blocking | 1.7.0 | Apache-2.0 OR MIT |
@@ -105,6 +109,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | clap_derive | 4.6.9 | MIT OR Apache-2.0 |
 | clap_lex | 1.1.2 | MIT OR Apache-2.0 |
 | clipboard-win | 5.5.0 | BSL-1.0 |
+| cmake | 0.1.58 | MIT OR Apache-2.0 |
 | codespan-reporting | 0.11.1 | Apache-2.0 |
 | colorchoice | 1.0.6 | MIT OR Apache-2.0 |
 | combine | 4.6.10 | MIT |
@@ -114,13 +119,16 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
 | core-graphics | 0.23.2 | MIT OR Apache-2.0 |
 | core-graphics-types | 0.1.3 | MIT OR Apache-2.0 |
+| cpufeatures | 0.2.17 | MIT OR Apache-2.0 |
 | crc32fast | 1.5.6 | MIT OR Apache-2.0 |
 | crossbeam-deque | 0.8.8 | MIT OR Apache-2.0 |
 | crossbeam-epoch | 0.9.21 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
 | crunchy | 0.2.4 | MIT |
+| crypto-common | 0.1.7 | MIT OR Apache-2.0 |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib |
 | dary_heap | 0.3.9 | MIT OR Apache-2.0 |
+| digest | 0.10.7 | MIT OR Apache-2.0 |
 | dispatch | 0.2.0 | MIT |
 | dispatch2 | 0.3.1 | Zlib OR Apache-2.0 OR MIT |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
@@ -128,6 +136,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | document-features | 0.2.12 | MIT OR Apache-2.0 |
 | downcast-rs | 1.2.1 | MIT/Apache-2.0 |
 | dpi | 0.1.2 | Apache-2.0 AND MIT |
+| dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 |
 | ecolor | 0.31.1 | MIT OR Apache-2.0 |
 | eframe | 0.31.1 | MIT OR Apache-2.0 |
 | egui | 0.31.1 | MIT OR Apache-2.0 |
@@ -166,7 +175,9 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | futures-macro | 0.3.34 | MIT OR Apache-2.0 |
 | futures-task | 0.3.34 | MIT OR Apache-2.0 |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 |
+| generic-array | 0.14.7 | MIT |
 | gethostname | 1.1.0 | Apache-2.0 |
+| getrandom | 0.2.17 | MIT OR Apache-2.0 |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 |
 | getrandom | 0.4.4 | MIT OR Apache-2.0 |
 | gimli | 0.34.1 | MIT OR Apache-2.0 |
@@ -191,6 +202,8 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | hex | 0.4.3 | MIT OR Apache-2.0 |
 | hexf-parse | 0.2.1 | CC0-1.0 |
 | home | 0.5.12 | MIT OR Apache-2.0 |
+| http | 1.6.0 | MIT OR Apache-2.0 |
+| httparse | 1.10.1 | MIT OR Apache-2.0 |
 | iana-time-zone | 0.1.65 | MIT OR Apache-2.0 |
 | iana-time-zone-haiku | 0.1.2 | MIT OR Apache-2.0 |
 | icu_collections | 2.4.0 | Unicode-3.0 |
@@ -351,6 +364,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | redox_syscall | 0.9.5 | MIT |
 | renderdoc-sys | 1.1.0 | MIT OR Apache-2.0 |
 | rfd | 0.15.4 | MIT |
+| ring | 0.17.14 | Apache-2.0 AND ISC |
 | rle-decode-fast | 1.0.3 | MIT OR Apache-2.0 |
 | ron | 0.8.1 | MIT OR Apache-2.0 |
 | rustc-demangle | 0.1.28 | MIT/Apache-2.0 |
@@ -358,6 +372,9 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 |
 | rustix | 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT |
+| rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 |
+| rustls-webpki | 0.103.17 | ISC |
 | rustversion | 1.0.23 | MIT OR Apache-2.0 |
 | safe_arch | 0.7.4 | Zlib OR Apache-2.0 OR MIT |
 | same-file | 1.0.6 | Unlicense/MIT |
@@ -370,6 +387,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | serde_repr | 0.1.21 | MIT OR Apache-2.0 |
 | serde_spanned | 0.6.9 | MIT OR Apache-2.0 |
+| sha2 | 0.10.9 | MIT OR Apache-2.0 |
 | shlex | 2.0.1 | MIT OR Apache-2.0 |
 | signal-hook-registry | 1.4.9 | MIT OR Apache-2.0 |
 | simba | 0.9.1 | Apache-2.0 |
@@ -388,6 +406,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | strsim | 0.11.1 | MIT |
 | strum | 0.26.3 | MIT |
 | strum_macros | 0.26.4 | MIT |
+| subtle | 2.6.1 | BSD-3-Clause |
 | syn | 2.0.119 | MIT OR Apache-2.0 |
 | syn | 3.0.10 | MIT OR Apache-2.0 |
 | synstructure | 0.14.0 | MIT |
@@ -420,14 +439,19 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | unicode-width | 0.1.14 | MIT OR Apache-2.0 |
 | unicode-width | 0.2.3 | MIT OR Apache-2.0 |
 | unicode-xid | 0.2.6 | MIT OR Apache-2.0 |
+| untrusted | 0.9.0 | ISC |
+| ureq | 3.6.0 | MIT OR Apache-2.0 |
+| ureq-proto | 0.7.2 | MIT OR Apache-2.0 |
 | url | 2.5.9 | MIT OR Apache-2.0 |
 | urlencoding | 2.1.3 | MIT |
+| utf8-zero | 0.8.1 | MIT OR Apache-2.0 |
 | utf8_iter | 1.1.0 | Apache-2.0 OR MIT |
 | utf8parse | 0.2.2 | Apache-2.0 OR MIT |
 | utf_types | 1.0.0 | Apache-2.0 OR MIT |
 | uuid | 1.29.3 | Apache-2.0 OR MIT |
 | version_check | 0.9.5 | MIT/Apache-2.0 |
 | walkdir | 2.5.1 | Unlicense/MIT |
+| wasi | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | wasip2 | 1.0.4+wasi-0.2.12 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | wasm-bindgen | 0.2.130 | MIT OR Apache-2.0 |
 | wasm-bindgen-futures | 0.4.80 | MIT OR Apache-2.0 |
@@ -447,6 +471,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | web-sys | 0.3.107 | MIT OR Apache-2.0 |
 | web-time | 1.1.0 | MIT OR Apache-2.0 |
 | webbrowser | 1.2.8 | MIT OR Apache-2.0 |
+| webpki-roots | 1.0.12 | CDLA-Permissive-2.0 |
 | weezl | 0.1.12 | MIT OR Apache-2.0 |
 | wgpu | 24.0.5 | MIT OR Apache-2.0 |
 | wgpu-core | 24.0.5 | MIT OR Apache-2.0 |
@@ -504,6 +529,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | zerocopy-derive | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | zerofrom | 0.1.8 | Unicode-3.0 |
 | zerofrom-derive | 0.1.8 | Unicode-3.0 |
+| zeroize | 1.9.2 | Apache-2.0 OR MIT |
 | zerotrie | 0.2.5 | Unicode-3.0 |
 | zerovec | 0.11.9 | Unicode-3.0 |
 | zerovec-derive | 0.11.7 | Unicode-3.0 |

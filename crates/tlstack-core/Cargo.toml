@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["gpu"]
+default = ["gpu", "catalog-download"]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+catalog-download = ["dep:ureq"]
 
 [dependencies]
 rayon.workspace = true
@@ -23,6 +24,8 @@ quick-xml.workspace = true
 toml.workspace = true
 thiserror.workspace = true
 log.workspace = true
+sha2.workspace = true
+ureq = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
