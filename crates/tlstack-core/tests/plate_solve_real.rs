@@ -100,3 +100,59 @@ fn tl01_reference_solves() {
     assert!(sol.residual_p95_px < 2.0, "P95 {}", sol.residual_p95_px);
     assert!(sol.elapsed_ms < 10_000, "took {} ms", sol.elapsed_ms);
 }
+
+/// Prints the residuals of the TL01 solution binned by image row and by radius, to tell lens
+/// distortion (grows with radius) from atmospheric refraction (grows toward the horizon).
+#[test]
+#[ignore = "diagnostic; needs TLSTACK_STAR_CATALOG and tests/TL01"]
+fn tl01_residual_map() {
+    use nalgebra::Vector3;
+    use tlstack_core::platesolve::SolveCamera;
+    let Some(catalog) = catalog() else { return };
+    let dir = repo_tests_dir("TL01");
+    let Ok(frames) = discover_frames_in_dir(&dir) else { return };
+    let middle = &frames[frames.len() / 2];
+    let sol = solve_frame(middle, &catalog, &OpticsOverride::default(), FocalSweep::Auto)
+        .expect("solves");
+    let img = load_linear(middle);
+    let stars = detect_for_solve(&img, None);
+    let cam = SolveCamera { width: img.width, height: img.height, focal_px: sol.focal_px, k1: sol.k1 };
+    let r = sol.rotation_matrix();
+    let (cx, cy) = cam.principal_point();
+    let half_diag = (img.width as f64).hypot(img.height as f64) / 2.0;
+    let mut rows = [(0.0f64, 0.0f64, 0.0f64, 0usize); 8];
+    let mut rings = [(0.0f64, 0.0f64, 0usize); 6];
+    for s in stars.iter().take(400) {
+        let (x, y) = (s.x as f64, s.y as f64);
+        let sky = r * Vector3::from(cam.ray(x, y));
+        let tol = 4.0 / cam.focal_px;
+        let found = catalog.cone([sky.x, sky.y, sky.z], tol, Some(1));
+        let Some(&j) = found.first() else { continue };
+        let q = r.transpose() * Vector3::from(catalog.vector(j, None));
+        let Some((px, py)) = cam.project([q.x, q.y, q.z]) else { continue };
+        let (dx, dy) = (x - px, y - py);
+        let row = ((y / img.height as f64) * 8.0).min(7.0) as usize;
+        rows[row].0 += dx;
+        rows[row].1 += dy;
+        rows[row].2 += dx * dx + dy * dy;
+        rows[row].3 += 1;
+        let rad = (x - cx).hypot(y - cy) / half_diag;
+        let ring = (rad * 6.0).min(5.0) as usize;
+        let radial = ((x - cx) * dx + (y - cy) * dy) / (x - cx).hypot(y - cy).max(1.0);
+        rings[ring].0 += radial;
+        rings[ring].1 += dx * dx + dy * dy;
+        rings[ring].2 += 1;
+    }
+    for (i, (sx, sy, ss, n)) in rows.iter().enumerate() {
+        if *n > 0 {
+            let n = *n as f64;
+            eprintln!("row {i}: n {n:>3} mean dx {:+.2} dy {:+.2} rms {:.2}", sx / n, sy / n, (ss / n).sqrt());
+        }
+    }
+    for (i, (sr, ss, n)) in rings.iter().enumerate() {
+        if *n > 0 {
+            let n = *n as f64;
+            eprintln!("ring {i}: n {n:>3} mean radial {:+.2} rms {:.2}", sr / n, (ss / n).sqrt());
+        }
+    }
+}

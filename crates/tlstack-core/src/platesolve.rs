@@ -38,8 +38,12 @@ const SWEEP_MIN_MM: f64 = 10.0;
 const SWEEP_MAX_MM: f64 = 135.0;
 const QUAD_FIT_FRAC: f64 = 0.02;
 const DEDUPE_DEG: f64 = 0.5;
-/// Focal refits from all matches after the first refine (spec §5.3 step 6).
-const FOCAL_REFITS: usize = 3;
+/// Lens (focal + k1) refits from all matches after the first refine (spec §5.3 step 6).
+const LENS_REFITS: usize = 4;
+/// Matches needed before k1 is fitted; below it only the focal length is refit.
+const K1_MIN_MATCHES: usize = 60;
+/// Largest plausible |k1| (normalised division model); larger fits are rejected.
+const K1_MAX: f64 = 0.5;
 const MIN_CROP_STARS: usize = 6;
 const REASON_TOO_FEW: &str = "Too few stars in the usable sky area.";
 const REASON_TIMEOUT: &str = "The pattern search ran out of time.";
@@ -739,31 +743,87 @@ fn refine(
     (cur_r, cur)
 }
 
-/// Least-squares focal length from the matches of a rotation: the scale that best maps the
-/// catalog stars' gnomonic camera-frame coordinates (Rᵀ·s, divided by z) onto the measured pixel
-/// offsets from the principal point. None when the matches cannot determine it.
-fn refit_focal(
+/// Least-squares lens fit from the matches of a rotation: focal length and radial distortion.
+///
+/// For a catalog star in the camera frame q = Rᵀ·s, its gnomonic coordinates are p = q.xy / q.z.
+/// The camera's division model (`SolveCamera::ray`) gives, to first order in `k1`, the pixel
+/// offset from the principal point d ≈ f·p + f·k1·|p|²·p, which is linear in (f, f·k1).
+/// With fewer than `K1_MIN_MATCHES` matches only f is fitted and `k1` is kept. None when the
+/// matches cannot determine the lens or the result is implausible.
+fn refit_lens(
     panel: &Panel<'_>,
     rot: &Matrix3<f64>,
     sc: &Score,
     catalog: &StarCatalog,
     epoch: Option<f64>,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
+    if sc.matches < MIN_MATCHES {
+        return None;
+    }
     let (cx, cy) = panel.camera.principal_point();
     let rt = rot.transpose();
-    let mut num = 0.0_f64;
-    let mut den = 0.0_f64;
+    // Normal equations of d = a·p + b·r²·p (a = f, b = f·k1).
+    let (mut s11, mut s12, mut s22, mut t1, mut t2) = (0.0_f64, 0.0, 0.0, 0.0, 0.0);
     for (&si, &ci) in sc.star_idx.iter().zip(sc.cat_idx.iter()) {
         let q = rt * Vector3::from(catalog.vector(ci, epoch));
         if q.z <= 1e-9 {
             continue;
         }
         let (px, py) = (q.x / q.z, q.y / q.z);
-        num += (panel.xs[si] - cx) * px + (panel.ys[si] - cy) * py;
-        den += px * px + py * py;
+        let pp = px * px + py * py;
+        let dp = (panel.xs[si] - cx) * px + (panel.ys[si] - cy) * py;
+        s11 += pp;
+        s12 += pp * pp;
+        s22 += pp * pp * pp;
+        t1 += dp;
+        t2 += pp * dp;
     }
-    let f = num / den;
-    (sc.matches >= MIN_MATCHES && den > 0.0 && f.is_finite() && f > 0.0).then_some(f)
+    let focal_only = |k1: f64| {
+        // Fixed k1: d = f·(1 + k1·r²)·p.
+        let den = s11 + 2.0 * k1 * s12 + k1 * k1 * s22;
+        let f = (t1 + k1 * t2) / den;
+        (den > 0.0 && f.is_finite() && f > 0.0).then_some((f, k1))
+    };
+    if sc.matches < K1_MIN_MATCHES {
+        return focal_only(panel.camera.k1);
+    }
+    let det = s11 * s22 - s12 * s12;
+    if det.is_nan() || det <= 1e-12 * s11 * s22 {
+        return focal_only(panel.camera.k1);
+    }
+    let a = (t1 * s22 - t2 * s12) / det;
+    let b = (s11 * t2 - s12 * t1) / det;
+    let k1 = b / a;
+    if !(a.is_finite() && a > 0.0 && k1.is_finite() && k1.abs() <= K1_MAX) {
+        return focal_only(panel.camera.k1);
+    }
+    Some((a, k1))
+}
+
+/// RMS angular residual over all matches, in pixels at the camera's focal length.
+fn rms_all_px(
+    panel: &Panel<'_>,
+    rot: &Matrix3<f64>,
+    sc: &Score,
+    catalog: &StarCatalog,
+    epoch: Option<f64>,
+) -> f64 {
+    if sc.star_idx.is_empty() {
+        return f64::INFINITY;
+    }
+    let sum: f64 = sc
+        .star_idx
+        .iter()
+        .zip(sc.cat_idx.iter())
+        .map(|(&si, &ci)| {
+            let e = angular_dist(
+                rot * Vector3::from(panel.vectors[si]),
+                Vector3::from(catalog.vector(ci, epoch)),
+            );
+            e * e
+        })
+        .sum();
+    (sum / sc.star_idx.len() as f64).sqrt() * panel.camera.focal_px
 }
 
 /// One refined candidate: camera, rotation, score, fit and P95 in pixels.
@@ -773,12 +833,14 @@ struct Refined {
     score: Score,
     fit_px: f64,
     p95_px: f64,
+    rms_px: f64,
 }
 
-/// Refine the rotation at the panel's focal, then refit the focal length from all matches and
-/// refine again (spec §5.3 step 6), up to `FOCAL_REFITS` times while the fit improves.
+/// Refine the rotation at the panel's lens, then refit focal length and k1 from all matches and
+/// refine again (spec §5.3 step 6), up to `LENS_REFITS` times while the RMS over all matches
+/// improves and the candidate is still accepted.
 #[allow(clippy::too_many_arguments)]
-fn refine_with_focal(
+fn refine_with_lens(
     panel: &Panel<'_>,
     rot: &Matrix3<f64>,
     given: usize,
@@ -791,21 +853,41 @@ fn refine_with_focal(
 ) -> Refined {
     let (r0, s0) = refine(panel, rot, given, catalog, epoch);
     let (fit0, p950) = fit_and_p95(panel, &r0, &s0.star_idx, &s0.cat_idx, catalog, epoch);
-    let mut best = Refined { camera: panel.camera, rot: r0, score: s0, fit_px: fit0, p95_px: p950 };
-    for _ in 0..FOCAL_REFITS {
+    let rms0 = rms_all_px(panel, &r0, &s0, catalog, epoch);
+    let mut best = Refined {
+        camera: panel.camera,
+        rot: r0,
+        score: s0,
+        fit_px: fit0,
+        p95_px: p950,
+        rms_px: rms0,
+    };
+    for _ in 0..LENS_REFITS {
         let cur_panel = Panel::build(best.camera, xs, ys, radius_px, zone);
-        let Some(f_new) = refit_focal(&cur_panel, &best.rot, &best.score, catalog, epoch) else {
+        let Some((f_new, k1_new)) = refit_lens(&cur_panel, &best.rot, &best.score, catalog, epoch)
+        else {
             break;
         };
-        let cam = best.camera.with_focal(f_new);
+        let cam = SolveCamera {
+            focal_px: f_new,
+            k1: k1_new,
+            ..best.camera
+        };
         let p = Panel::build(cam, xs, ys, radius_px, zone);
         let (r, sc) = refine(&p, &best.rot, given, catalog, epoch);
         let (fit, p95) = fit_and_p95(&p, &r, &sc.star_idx, &sc.cat_idx, catalog, epoch);
-        let better = accept(sc.matches, sc.odds, fit) && fit < best.fit_px;
-        if !better {
+        let rms = rms_all_px(&p, &r, &sc, catalog, epoch);
+        if !(accept(sc.matches, sc.odds, fit) && rms < best.rms_px) {
             break;
         }
-        best = Refined { camera: cam, rot: r, score: sc, fit_px: fit, p95_px: p95 };
+        best = Refined {
+            camera: cam,
+            rot: r,
+            score: sc,
+            fit_px: fit,
+            p95_px: p95,
+            rms_px: rms,
+        };
     }
     best
 }
@@ -892,7 +974,7 @@ fn build_solution(
     PlateSolution {
         rotation,
         focal_px: cam.focal_px,
-        k1: 0.0,
+        k1: cam.k1,
         center_ra_deg,
         center_dec_deg,
         roll_deg,
@@ -1031,7 +1113,7 @@ fn blind_pass(
                 let sc = score(&panel_c, &rot, 1.0, 4, catalog, epoch);
                 state.record(sc.matches, sc.odds);
                 if sc.matches >= MIN_MATCHES && sc.odds >= ACCEPT_LOG_ODDS {
-                    let best = refine_with_focal(
+                    let best = refine_with_lens(
                         &panel_c, &rot, 4, xs, ys, radius_px, &zone, catalog, epoch,
                     );
                     if accept(best.score.matches, best.score.odds, best.fit_px) {
@@ -1100,7 +1182,7 @@ pub fn solve(
         let zone = pattern_zone(&xs, &ys, &camera, input.mask);
         let panel = Panel::build(camera, &xs, &ys, &radius_px, &zone);
         state.tried = 1;
-        let best = refine_with_focal(
+        let best = refine_with_lens(
             &panel, &hint, 0, &xs, &ys, &radius_px, &zone, catalog, input.epoch,
         );
         state.record(best.score.matches, best.score.odds);
@@ -1656,6 +1738,29 @@ mod tests {
         let auto = SolveOptions { focal_sweep: FocalSweep::Auto, ..SolveOptions::default() };
         let sol = solve(&input, cat, &auto).unwrap();
         assert!((sol.focal_px - cam.focal_px).abs() / cam.focal_px < 0.01);
+    }
+
+    #[test]
+    fn recovers_radial_distortion() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = SolveCamera { k1: -0.05, ..common_cam(24.0) };
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        let input = SolveInput {
+            stars: &stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: Some(cam.focal_px),
+            pitch_um: Some(5.94),
+            epoch: None,
+        };
+        let sol = solve(&input, cat, &SolveOptions::default()).unwrap();
+        assert!((sol.k1 - cam.k1).abs() < 0.005, "k1 {}", sol.k1);
+        assert!((sol.focal_px - cam.focal_px).abs() / cam.focal_px < 0.005);
+        assert!(sol.fit_px < 1.0, "fit {}", sol.fit_px);
+        assert!(sol.residual_p95_px < 1.5, "p95 {}", sol.residual_p95_px);
+        assert!(rotation_angle_deg(&truth, &sol.rotation_matrix()) < 0.05);
     }
 
     #[test]
