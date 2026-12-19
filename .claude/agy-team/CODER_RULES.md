@@ -1,0 +1,6 @@
+- Stack: Rust 2021 workspace. Crates: `crates/tlstack-core` (library), `crates/tlstack-cli`, `crates/tlstack-gui` (egui).
+- Code must pass `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo clippy -p tlstack-core --no-default-features --all-targets --locked -- -D warnings` (the `gpu` feature can be off).
+- Unit tests go in a `#[cfg(test)] mod tests` at the end of the module. Test data files live in `crates/tlstack-core/tests/data/` (read-only for you); load them with `env!("CARGO_MANIFEST_DIR")`.
+- No `unwrap()`/`expect()`/panics in library code paths that handle user data; return errors. Tests may unwrap.
+- Module docs (`//!`) state what the module does and credit the method's origin when the task says so.
+- Protected (never edit): docs/, README.md, CHANGELOG.md, ROADMAP_PLAN.md, tools/, .github/, Cargo.lock, tests/data/.

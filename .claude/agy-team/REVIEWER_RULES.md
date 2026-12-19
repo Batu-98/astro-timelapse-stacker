@@ -1,0 +1,3 @@
+- Stack: Rust 2021 workspace (tlstack-core, tlstack-cli, tlstack-gui). Gates: clippy -D warnings (with and without default features of tlstack-core) and `cargo test --release`.
+- When a task ports Python reference semantics (numpy/scipy), check ordering and tie-breaking rules exactly as the brief states (argmin row-major, stable sorts, combinations order, Python banker's rounding).
+- Numeric thresholds named in the brief are fixed constants: flag any change to them.

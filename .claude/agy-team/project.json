@@ -1,0 +1,5 @@
+{
+  "protected": ["docs/", "ROADMAP_PLAN.md", "CHANGELOG.md", "README.md", ".github/", "tools/", "crates/tlstack-core/tests/data/", "Cargo.lock"],
+  "check_prefixes": ["cargo test ", "cargo clippy ", "cargo fmt "],
+  "verify_prefixes": ["cargo test "]
+}
