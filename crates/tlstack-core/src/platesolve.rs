@@ -5,10 +5,14 @@
 
 pub mod synthetic;
 
+use std::time::{Duration, Instant};
+
 use nalgebra::{Matrix3, Vector3};
 use serde::Serialize;
 
+use crate::catalog::StarCatalog;
 use crate::image_buf::{LinearImage, SkyMask};
+use crate::star_patterns::{build_quads, chord, local_maxima, quad_bands};
 use crate::stars::{detect_stars, Star, StarDetectConfig};
 
 pub const ACCEPT_LOG_ODDS: f64 = 20.723_265_836_946_41;
@@ -26,6 +30,22 @@ pub const MAX_FIT_PX: f64 = 8.0;
 pub const ANCHOR_FIELD_DEG: f64 = 20.0;
 pub const MASK_CELL_PX: u32 = 16;
 pub const SOLVE_MAX_STARS: usize = 1000;
+pub const SWEEP_ARC_TOLERANCE: f64 = 0.125;
+pub const SWEEP_STEP: f64 = 1.25;
+
+const FULL_FRAME_DIAG_MM: f64 = 43.2666;
+const SWEEP_MIN_MM: f64 = 10.0;
+const SWEEP_MAX_MM: f64 = 135.0;
+const QUAD_FIT_FRAC: f64 = 0.02;
+const DEDUPE_DEG: f64 = 0.5;
+/// Focal refits from all matches after the first refine (spec §5.3 step 6).
+const FOCAL_REFITS: usize = 3;
+const MIN_CROP_STARS: usize = 6;
+const REASON_TOO_FEW: &str = "Too few stars in the usable sky area.";
+const REASON_TIMEOUT: &str = "The pattern search ran out of time.";
+const REASON_NO_FOCAL: &str = "No focal length given and the focal sweep is off.";
+const REASON_NOT_FOUND: &str = "No star pattern matched the catalog.";
+const REASON_HINT_FAILED: &str = "hint did not verify";
 
 /// Pinhole camera with radial distortion (`x` right, `y` down, `z` forward; right-handed).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -222,7 +242,6 @@ pub fn detect_for_solve(img: &LinearImage, mask: Option<&SkyMask>) -> Vec<Star> 
 }
 
 /// For each star `(x, y)`, whether it lies inside the radial zone and far enough from ground mask cells.
-#[cfg_attr(not(test), allow(dead_code))] // used by solve() in part B
 pub(crate) fn pattern_zone(
     xs: &[f64],
     ys: &[f64],
@@ -394,12 +413,8 @@ pub fn vector_to_radec(v: [f64; 3]) -> (f64, f64) {
     (ra, dec)
 }
 
-/// Camera-to-sky rotation whose optical axis (`+z`) points at `(ra_deg, dec_deg)` and whose
-/// image "up" (`-y`) is rotated `roll_deg` from celestial north toward east.
-/// At the poles (`|dec| >= 89.999°`), north is `+y` projected onto the tangent plane and east is `n × c`.
-pub fn rotation_looking_at(ra_deg: f64, dec_deg: f64, roll_deg: f64) -> Matrix3<f64> {
-    let c = Vector3::from(radec_to_vector(ra_deg, dec_deg));
-    let (n, e) = if dec_deg.abs() >= 89.999 {
+fn north_east(ra_deg: f64, dec_deg: f64, c: Vector3<f64>) -> (Vector3<f64>, Vector3<f64>) {
+    if dec_deg.abs() >= 89.999 {
         // Same handedness as off the pole (e = n × c): north is +y projected onto the tangent plane.
         let helper = Vector3::new(0.0, 1.0, 0.0);
         let n = (helper - c * helper.dot(&c)).normalize();
@@ -411,7 +426,15 @@ pub fn rotation_looking_at(ra_deg: f64, dec_deg: f64, roll_deg: f64) -> Matrix3<
         let n = Vector3::new(-sd * cr, -sd * sr, cd);
         let e = Vector3::new(-sr, cr, 0.0);
         (n, e)
-    };
+    }
+}
+
+/// Camera-to-sky rotation whose optical axis (`+z`) points at `(ra_deg, dec_deg)` and whose
+/// image "up" (`-y`) is rotated `roll_deg` from celestial north toward east.
+/// At the poles (`|dec| >= 89.999°`), north is `+y` projected onto the tangent plane and east is `n × c`.
+pub fn rotation_looking_at(ra_deg: f64, dec_deg: f64, roll_deg: f64) -> Matrix3<f64> {
+    let c = Vector3::from(radec_to_vector(ra_deg, dec_deg));
+    let (n, e) = north_east(ra_deg, dec_deg, c);
     let (sroll, croll) = roll_deg.to_radians().sin_cos();
     let up = (croll * n + sroll * e).normalize();
     let col_z = c;
@@ -424,6 +447,770 @@ pub fn rotation_looking_at(ra_deg: f64, dec_deg: f64, roll_deg: f64) -> Matrix3<
 pub fn rotation_angle_deg(a: &Matrix3<f64>, b: &Matrix3<f64>) -> f64 {
     let tr = (a.transpose() * b).trace();
     ((tr - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees()
+}
+
+pub struct SolveInput<'a> {
+    pub stars: &'a [Star],
+    pub width: u32,
+    pub height: u32,
+    pub mask: Option<&'a SkyMask>,
+    pub focal_px: Option<f64>,
+    pub pitch_um: Option<f64>,
+    pub epoch: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocalSweep {
+    Off,
+    Auto,
+}
+
+#[derive(Clone, Debug)]
+pub struct SolveOptions {
+    pub budget: Duration,
+    pub focal_sweep: FocalSweep,
+    pub hint: Option<Matrix3<f64>>,
+}
+
+impl Default for SolveOptions {
+    fn default() -> Self {
+        Self {
+            budget: Duration::from_secs_f64(BUDGET_SECONDS),
+            focal_sweep: FocalSweep::Auto,
+            hint: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PlateSolution {
+    pub rotation: [[f64; 3]; 3],
+    pub focal_px: f64,
+    pub k1: f64,
+    pub center_ra_deg: f64,
+    pub center_dec_deg: f64,
+    pub roll_deg: f64,
+    pub fov_deg: (f64, f64),
+    pub matched: usize,
+    pub log_odds: f64,
+    pub fit_px: f64,
+    pub residual_p95_px: f64,
+    pub catalog_version: String,
+    pub hinted: bool,
+    pub tried: usize,
+    pub elapsed_ms: u64,
+}
+
+impl PlateSolution {
+    pub fn rotation_matrix(&self) -> Matrix3<f64> {
+        Matrix3::from_rows(&[
+            self.rotation[0].into(),
+            self.rotation[1].into(),
+            self.rotation[2].into(),
+        ])
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SolveFailure {
+    pub reason: String,
+    pub best_matches: usize,
+    pub best_log_odds: f64,
+    pub tried: usize,
+    pub elapsed_ms: u64,
+}
+
+struct Panel<'a> {
+    camera: SolveCamera,
+    vectors: Vec<[f64; 3]>,
+    radius_px: &'a [f64],
+    zone: &'a [bool],
+    xs: &'a [f64],
+    ys: &'a [f64],
+}
+
+impl<'a> Panel<'a> {
+    fn build(
+        camera: SolveCamera,
+        xs: &'a [f64],
+        ys: &'a [f64],
+        radius_px: &'a [f64],
+        zone: &'a [bool],
+    ) -> Self {
+        let vectors = xs
+            .iter()
+            .zip(ys.iter())
+            .map(|(&x, &y)| camera.ray(x, y))
+            .collect();
+        Self {
+            camera,
+            vectors,
+            radius_px,
+            zone,
+            xs,
+            ys,
+        }
+    }
+}
+
+struct Score {
+    matches: usize,
+    odds: f64,
+    star_idx: Vec<usize>,
+    cat_idx: Vec<usize>,
+}
+
+impl Score {
+    fn empty() -> Self {
+        Self {
+            matches: 0,
+            odds: 0.0,
+            star_idx: Vec::new(),
+            cat_idx: Vec::new(),
+        }
+    }
+}
+
+struct SolveState {
+    tried: usize,
+    best_matches: usize,
+    best_log_odds: f64,
+    started: Instant,
+}
+
+impl SolveState {
+    fn failure(&self, reason: &str) -> SolveFailure {
+        SolveFailure {
+            reason: reason.to_string(),
+            best_matches: self.best_matches,
+            best_log_odds: self.best_log_odds,
+            tried: self.tried,
+            elapsed_ms: self.started.elapsed().as_millis() as u64,
+        }
+    }
+
+    fn record(&mut self, matches: usize, odds: f64) {
+        if odds > self.best_log_odds {
+            self.best_log_odds = odds;
+            self.best_matches = matches;
+        }
+    }
+}
+
+fn angular_dist(a: Vector3<f64>, b: Vector3<f64>) -> f64 {
+    a.cross(&b).norm().atan2(a.dot(&b))
+}
+
+fn mean_unit(vecs: &[Vector3<f64>]) -> Option<Vector3<f64>> {
+    if vecs.is_empty() {
+        return None;
+    }
+    let mut sum = Vector3::<f64>::zeros();
+    for v in vecs {
+        sum += v;
+    }
+    let norm = sum.norm();
+    if norm == 0.0 || !norm.is_finite() {
+        return None;
+    }
+    Some(sum / norm)
+}
+
+fn accept(matches: usize, odds: f64, fit_px: f64) -> bool {
+    matches >= MIN_MATCHES && odds >= ACCEPT_LOG_ODDS && fit_px <= MAX_FIT_PX
+}
+
+fn score(
+    panel: &Panel<'_>,
+    rot: &Matrix3<f64>,
+    scale: f64,
+    given: usize,
+    catalog: &StarCatalog,
+    epoch: Option<f64>,
+) -> Score {
+    let test: Vec<usize> = panel
+        .zone
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &ok)| ok.then_some(i))
+        .take(TEST_STARS)
+        .collect();
+    if test.len() < MIN_MATCHES {
+        return Score::empty();
+    }
+    let sky: Vec<Vector3<f64>> = test
+        .iter()
+        .map(|&i| rot * Vector3::from(panel.vectors[i]))
+        .collect();
+    let Some(center) = mean_unit(&sky) else {
+        return Score::empty();
+    };
+    let reach = sky
+        .iter()
+        .map(|&s| angular_dist(s, center))
+        .fold(0.0_f64, f64::max);
+    let inv_f = 1.0 / panel.camera.focal_px;
+    let tol: Vec<f64> = test
+        .iter()
+        .map(|&i| scale * (MATCH_PX + MATCH_GROWTH * panel.radius_px[i]) * inv_f)
+        .collect();
+    let tol_max = tol.iter().copied().fold(0.0_f64, f64::max);
+    let search_r = reach + tol_max;
+    let found = catalog.cone([center.x, center.y, center.z], search_r, Some(3 * test.len()));
+    if found.is_empty() {
+        return Score::empty();
+    }
+    let cat_sky: Vec<Vector3<f64>> = found
+        .iter()
+        .map(|&j| Vector3::from(catalog.vector(j, epoch)))
+        .collect();
+    let max_chord_sq = chord(tol_max).powi(2);
+    let mut used = vec![false; found.len()];
+    let mut star_idx = Vec::new();
+    let mut cat_idx = Vec::new();
+    for (k, &ti) in test.iter().enumerate() {
+        let s = sky[k];
+        let mut best_ci = 0usize;
+        let mut best_d_sq = f64::INFINITY;
+        for (ci, &cs) in cat_sky.iter().enumerate() {
+            let d_sq = (s - cs).norm_squared();
+            if d_sq < best_d_sq {
+                best_d_sq = d_sq;
+                best_ci = ci;
+            }
+        }
+        let chord_i = chord(tol[k]);
+        if best_d_sq <= chord_i * chord_i && best_d_sq <= max_chord_sq && !used[best_ci] {
+            used[best_ci] = true;
+            star_idx.push(ti);
+            cat_idx.push(found[best_ci]);
+        }
+    }
+    let matches = star_idx.len();
+    let cap = 2.0 * std::f64::consts::PI * (1.0 - search_r.min(std::f64::consts::PI).cos());
+    let density = if cap > 0.0 {
+        found.len() as f64 / cap
+    } else {
+        0.0
+    };
+    let expected: f64 = tol
+        .iter()
+        .map(|&t| density * std::f64::consts::PI * t * t)
+        .sum();
+    let evidence = matches as i64 - given as i64;
+    let odds = if evidence > 0 {
+        -poisson_log_sf(evidence - 1, expected)
+    } else {
+        0.0
+    };
+    Score {
+        matches,
+        odds,
+        star_idx,
+        cat_idx,
+    }
+}
+
+fn refine(
+    panel: &Panel<'_>,
+    rot: &Matrix3<f64>,
+    given: usize,
+    catalog: &StarCatalog,
+    epoch: Option<f64>,
+) -> (Matrix3<f64>, Score) {
+    let mut cur_r = *rot;
+    let mut cur = score(panel, &cur_r, 1.0, given, catalog, epoch);
+    for scale in [1.0_f64, 0.5_f64] {
+        if cur.matches < 3 {
+            break;
+        }
+        let img_vecs: Vec<[f64; 3]> = cur.star_idx.iter().map(|&i| panel.vectors[i]).collect();
+        let cat_vecs: Vec<[f64; 3]> = cur
+            .cat_idx
+            .iter()
+            .map(|&j| catalog.vector(j, epoch))
+            .collect();
+        let Some((new_r, _)) = fit_rotation(&img_vecs, &cat_vecs) else {
+            break;
+        };
+        cur_r = new_r;
+        cur = score(panel, &cur_r, scale, given, catalog, epoch);
+    }
+    (cur_r, cur)
+}
+
+/// Least-squares focal length from the matches of a rotation: the scale that best maps the
+/// catalog stars' gnomonic camera-frame coordinates (Rᵀ·s, divided by z) onto the measured pixel
+/// offsets from the principal point. None when the matches cannot determine it.
+fn refit_focal(
+    panel: &Panel<'_>,
+    rot: &Matrix3<f64>,
+    sc: &Score,
+    catalog: &StarCatalog,
+    epoch: Option<f64>,
+) -> Option<f64> {
+    let (cx, cy) = panel.camera.principal_point();
+    let rt = rot.transpose();
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for (&si, &ci) in sc.star_idx.iter().zip(sc.cat_idx.iter()) {
+        let q = rt * Vector3::from(catalog.vector(ci, epoch));
+        if q.z <= 1e-9 {
+            continue;
+        }
+        let (px, py) = (q.x / q.z, q.y / q.z);
+        num += (panel.xs[si] - cx) * px + (panel.ys[si] - cy) * py;
+        den += px * px + py * py;
+    }
+    let f = num / den;
+    (sc.matches >= MIN_MATCHES && den > 0.0 && f.is_finite() && f > 0.0).then_some(f)
+}
+
+/// One refined candidate: camera, rotation, score, fit and P95 in pixels.
+struct Refined {
+    camera: SolveCamera,
+    rot: Matrix3<f64>,
+    score: Score,
+    fit_px: f64,
+    p95_px: f64,
+}
+
+/// Refine the rotation at the panel's focal, then refit the focal length from all matches and
+/// refine again (spec §5.3 step 6), up to `FOCAL_REFITS` times while the fit improves.
+#[allow(clippy::too_many_arguments)]
+fn refine_with_focal(
+    panel: &Panel<'_>,
+    rot: &Matrix3<f64>,
+    given: usize,
+    xs: &[f64],
+    ys: &[f64],
+    radius_px: &[f64],
+    zone: &[bool],
+    catalog: &StarCatalog,
+    epoch: Option<f64>,
+) -> Refined {
+    let (r0, s0) = refine(panel, rot, given, catalog, epoch);
+    let (fit0, p950) = fit_and_p95(panel, &r0, &s0.star_idx, &s0.cat_idx, catalog, epoch);
+    let mut best = Refined { camera: panel.camera, rot: r0, score: s0, fit_px: fit0, p95_px: p950 };
+    for _ in 0..FOCAL_REFITS {
+        let cur_panel = Panel::build(best.camera, xs, ys, radius_px, zone);
+        let Some(f_new) = refit_focal(&cur_panel, &best.rot, &best.score, catalog, epoch) else {
+            break;
+        };
+        let cam = best.camera.with_focal(f_new);
+        let p = Panel::build(cam, xs, ys, radius_px, zone);
+        let (r, sc) = refine(&p, &best.rot, given, catalog, epoch);
+        let (fit, p95) = fit_and_p95(&p, &r, &sc.star_idx, &sc.cat_idx, catalog, epoch);
+        let better = accept(sc.matches, sc.odds, fit) && fit < best.fit_px;
+        if !better {
+            break;
+        }
+        best = Refined { camera: cam, rot: r, score: sc, fit_px: fit, p95_px: p95 };
+    }
+    best
+}
+
+fn fit_and_p95(
+    panel: &Panel<'_>,
+    rot: &Matrix3<f64>,
+    star_idx: &[usize],
+    cat_idx: &[usize],
+    catalog: &StarCatalog,
+    epoch: Option<f64>,
+) -> (f64, f64) {
+    let n = star_idx.len();
+    if n == 0 {
+        return (f64::INFINITY, f64::INFINITY);
+    }
+    let crop = central_crop(&panel.camera);
+    let x0 = crop.x as f64;
+    let x1 = (crop.x + crop.width) as f64;
+    let y0 = crop.y as f64;
+    let y1 = (crop.y + crop.height) as f64;
+    let f = panel.camera.focal_px;
+    let mut all_res = Vec::with_capacity(n);
+    let mut all_sq = 0.0_f64;
+    let mut crop_sq = 0.0_f64;
+    let mut crop_count = 0usize;
+    for (&si, &ci) in star_idx.iter().zip(cat_idx.iter()) {
+        let ray = rot * Vector3::from(panel.vectors[si]);
+        let sky = Vector3::from(catalog.vector(ci, epoch));
+        let err = angular_dist(ray, sky) * f;
+        let err_sq = err * err;
+        all_res.push(err);
+        all_sq += err_sq;
+        let x = panel.xs[si];
+        let y = panel.ys[si];
+        if x >= x0 && x < x1 && y >= y0 && y < y1 {
+            crop_sq += err_sq;
+            crop_count += 1;
+        }
+    }
+    let fit_px = if crop_count >= MIN_CROP_STARS {
+        (crop_sq / crop_count as f64).sqrt()
+    } else {
+        (all_sq / n as f64).sqrt()
+    };
+    all_res.sort_by(f64::total_cmp);
+    let p95_idx = ((0.95 * n as f64).ceil() as usize)
+        .saturating_sub(1)
+        .min(n - 1);
+    (fit_px, all_res[p95_idx])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_solution(
+    rot: &Matrix3<f64>,
+    cam: &SolveCamera,
+    matched: usize,
+    log_odds: f64,
+    fit_px: f64,
+    residual_p95_px: f64,
+    catalog_version: &str,
+    hinted: bool,
+    state: &SolveState,
+) -> PlateSolution {
+    let z = rot * Vector3::new(0.0, 0.0, 1.0);
+    let (center_ra_deg, center_dec_deg) = vector_to_radec([z.x, z.y, z.z]);
+    let up = rot * Vector3::new(0.0, -1.0, 0.0);
+    let (n, e) = north_east(center_ra_deg, center_dec_deg, z);
+    let raw_roll = up.dot(&e).atan2(up.dot(&n)).to_degrees();
+    let roll_deg = if raw_roll <= -180.0 {
+        raw_roll + 360.0
+    } else {
+        raw_roll
+    };
+    let fov_deg = (
+        (2.0 * (cam.width as f64 * 0.5 / cam.focal_px).atan()).to_degrees(),
+        (2.0 * (cam.height as f64 * 0.5 / cam.focal_px).atan()).to_degrees(),
+    );
+    let rotation = [
+        [rot[(0, 0)], rot[(0, 1)], rot[(0, 2)]],
+        [rot[(1, 0)], rot[(1, 1)], rot[(1, 2)]],
+        [rot[(2, 0)], rot[(2, 1)], rot[(2, 2)]],
+    ];
+    PlateSolution {
+        rotation,
+        focal_px: cam.focal_px,
+        k1: 0.0,
+        center_ra_deg,
+        center_dec_deg,
+        roll_deg,
+        fov_deg,
+        matched,
+        log_odds,
+        fit_px,
+        residual_p95_px,
+        catalog_version: catalog_version.to_string(),
+        hinted,
+        tried: state.tried,
+        elapsed_ms: state.started.elapsed().as_millis() as u64,
+    }
+}
+
+enum PassOutcome {
+    Solved(Box<PlateSolution>),
+    NotFound,
+    Timeout,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blind_pass(
+    f: f64,
+    arc_tol: f64,
+    xs: &[f64],
+    ys: &[f64],
+    radius_px: &[f64],
+    input: &SolveInput,
+    catalog: &StarCatalog,
+    opts: &SolveOptions,
+    state: &mut SolveState,
+    check_min_zone: bool,
+) -> Result<PassOutcome, SolveFailure> {
+    let camera = SolveCamera {
+        width: input.width,
+        height: input.height,
+        focal_px: f,
+        k1: 0.0,
+    };
+    let zone = pattern_zone(xs, ys, &camera, input.mask);
+    let zone_count = zone.iter().filter(|&&ok| ok).count();
+    if zone_count < MIN_MATCHES {
+        return if check_min_zone {
+            Err(state.failure(REASON_TOO_FEW))
+        } else {
+            Ok(PassOutcome::NotFound)
+        };
+    }
+    let panel = Panel::build(camera, xs, ys, radius_px, &zone);
+    let zone_vecs: Vec<Vector3<f64>> = panel
+        .vectors
+        .iter()
+        .zip(zone.iter())
+        .filter(|&(_, &ok)| ok)
+        .map(|(&v, _)| Vector3::from(v))
+        .collect();
+    let Some(centre) = mean_unit(&zone_vecs) else {
+        return Ok(PassOutcome::NotFound);
+    };
+    let zone_diameter = 2.0
+        * zone_vecs
+            .iter()
+            .map(|&v| angular_dist(v, centre))
+            .fold(0.0_f64, f64::max);
+    let all_bands = quad_bands();
+    let rank: Vec<usize> = (0..panel.vectors.len()).collect();
+    let dedupe_thresh = 1.0 + 2.0 * DEDUPE_DEG.to_radians().cos();
+    let mut tried_rotations: Vec<Matrix3<f64>> = Vec::new();
+    let epoch = input.epoch;
+
+    for band_idx in (0..all_bands.len()).rev() {
+        let band = all_bands[band_idx];
+        if !(band.low < 0.9 * zone_diameter && band.high > 0.1 * zone_diameter) {
+            continue;
+        }
+        if catalog.quads[band_idx].stars.is_empty() {
+            continue;
+        }
+        let pattern = local_maxima(&panel.vectors, &rank, band.radius());
+        let quads = build_quads(&panel.vectors, &pattern, &band, Some(&zone), Some(QUADS_PER_BAND));
+        if quads.stars.is_empty() {
+            continue;
+        }
+        let code_tree = catalog.code_tree(band_idx);
+        let cat_quads = &catalog.quads[band_idx];
+        for q in 0..quads.stars.len() {
+            let img_arc = quads.arcs[q];
+            if !img_arc.is_finite() || img_arc <= 0.0 {
+                continue;
+            }
+            let q_stars = quads.stars[q];
+            for m in code_tree.within(&quads.codes[q], CODE_TOLERANCE) {
+                if state.started.elapsed() >= opts.budget {
+                    return Ok(PassOutcome::Timeout);
+                }
+                let cat_arc = cat_quads.arcs[m] as f64;
+                let ratio = cat_arc / img_arc;
+                if !ratio.is_finite() || ratio <= 0.0 || (ratio - 1.0).abs() > arc_tol {
+                    continue;
+                }
+                let f_c = f / ratio;
+                if !f_c.is_finite() || f_c <= 0.0 {
+                    continue;
+                }
+                let cam_c = camera.with_focal(f_c);
+                let rays4 = [
+                    cam_c.ray(xs[q_stars[0] as usize], ys[q_stars[0] as usize]),
+                    cam_c.ray(xs[q_stars[1] as usize], ys[q_stars[1] as usize]),
+                    cam_c.ray(xs[q_stars[2] as usize], ys[q_stars[2] as usize]),
+                    cam_c.ray(xs[q_stars[3] as usize], ys[q_stars[3] as usize]),
+                ];
+                let m_stars = cat_quads.stars[m];
+                let cat4 = [
+                    catalog.vector(m_stars[0] as usize, epoch),
+                    catalog.vector(m_stars[1] as usize, epoch),
+                    catalog.vector(m_stars[2] as usize, epoch),
+                    catalog.vector(m_stars[3] as usize, epoch),
+                ];
+                let Some((rot, rms)) = fit_rotation(&rays4, &cat4) else {
+                    continue;
+                };
+                if rms > QUAD_FIT_FRAC * cat_arc {
+                    continue;
+                }
+                if tried_rotations
+                    .iter()
+                    .any(|s| (rot * s.transpose()).trace() > dedupe_thresh)
+                {
+                    continue;
+                }
+                tried_rotations.push(rot);
+                state.tried += 1;
+
+                let panel_c = Panel::build(cam_c, xs, ys, radius_px, &zone);
+                let sc = score(&panel_c, &rot, 1.0, 4, catalog, epoch);
+                state.record(sc.matches, sc.odds);
+                if sc.matches >= MIN_MATCHES && sc.odds >= ACCEPT_LOG_ODDS {
+                    let best = refine_with_focal(
+                        &panel_c, &rot, 4, xs, ys, radius_px, &zone, catalog, epoch,
+                    );
+                    if accept(best.score.matches, best.score.odds, best.fit_px) {
+                        return Ok(PassOutcome::Solved(Box::new(build_solution(
+                            &best.rot,
+                            &best.camera,
+                            best.score.matches,
+                            best.score.odds,
+                            best.fit_px,
+                            best.p95_px,
+                            &catalog.version,
+                            false,
+                            state,
+                        ))));
+                    }
+                }
+            }
+        }
+    }
+    Ok(PassOutcome::NotFound)
+}
+
+/// Solve the camera-to-ICRS rotation (and focal length) of a star list against `catalog`.
+pub fn solve(
+    input: &SolveInput,
+    catalog: &StarCatalog,
+    opts: &SolveOptions,
+) -> Result<PlateSolution, SolveFailure> {
+    let mut state = SolveState {
+        tried: 0,
+        best_matches: 0,
+        best_log_odds: 0.0,
+        started: Instant::now(),
+    };
+    let diag = (input.width as f64).hypot(input.height as f64);
+    let f0 = match input.focal_px {
+        Some(f) => f,
+        None => match input.pitch_um {
+            Some(pitch) => focal_px(24.0, pitch),
+            None => 24.0 / FULL_FRAME_DIAG_MM * diag,
+        },
+    };
+    if input.width == 0 || input.height == 0 || !f0.is_finite() || f0 <= 0.0 {
+        return Err(state.failure(REASON_NOT_FOUND));
+    }
+
+    let mut stars = input.stars.to_vec();
+    stars.sort_by(|a, b| b.flux.total_cmp(&a.flux));
+    let xs: Vec<f64> = stars.iter().map(|s| s.x as f64).collect();
+    let ys: Vec<f64> = stars.iter().map(|s| s.y as f64).collect();
+    let cx = (input.width as f64 - 1.0) * 0.5;
+    let cy = (input.height as f64 - 1.0) * 0.5;
+    let radius_px: Vec<f64> = xs
+        .iter()
+        .zip(ys.iter())
+        .map(|(&x, &y)| (x - cx).hypot(y - cy))
+        .collect();
+
+    if let Some(hint) = opts.hint {
+        let camera = SolveCamera {
+            width: input.width,
+            height: input.height,
+            focal_px: f0,
+            k1: 0.0,
+        };
+        let zone = pattern_zone(&xs, &ys, &camera, input.mask);
+        let panel = Panel::build(camera, &xs, &ys, &radius_px, &zone);
+        state.tried = 1;
+        let best = refine_with_focal(
+            &panel, &hint, 0, &xs, &ys, &radius_px, &zone, catalog, input.epoch,
+        );
+        state.record(best.score.matches, best.score.odds);
+        if accept(best.score.matches, best.score.odds, best.fit_px) {
+            return Ok(build_solution(
+                &best.rot,
+                &best.camera,
+                best.score.matches,
+                best.score.odds,
+                best.fit_px,
+                best.p95_px,
+                &catalog.version,
+                true,
+                &state,
+            ));
+        }
+        return Err(state.failure(REASON_HINT_FAILED));
+    }
+
+    if input.focal_px.is_none() && opts.focal_sweep == FocalSweep::Off {
+        return Err(state.failure(REASON_NO_FOCAL));
+    }
+
+    let mut checked_zone = false;
+    let skip_zero = input.focal_px.is_some();
+    if skip_zero {
+        checked_zone = true;
+        match blind_pass(
+            f0,
+            ARC_TOLERANCE,
+            &xs,
+            &ys,
+            &radius_px,
+            input,
+            catalog,
+            opts,
+            &mut state,
+            true,
+        )? {
+            PassOutcome::Solved(sol) => return Ok(*sol),
+            PassOutcome::Timeout => return Err(state.failure(REASON_TIMEOUT)),
+            PassOutcome::NotFound => {}
+        }
+    }
+
+    if opts.focal_sweep == FocalSweep::Auto {
+        let f_min = SWEEP_MIN_MM / FULL_FRAME_DIAG_MM * diag;
+        let f_max = SWEEP_MAX_MM / FULL_FRAME_DIAG_MM * diag;
+        let mut try_focal = |f: f64| -> Result<Option<PassOutcome>, SolveFailure> {
+            if f < f_min || f > f_max {
+                return Ok(None);
+            }
+            let first = !checked_zone;
+            checked_zone = true;
+            let outcome = blind_pass(
+                f,
+                SWEEP_ARC_TOLERANCE,
+                &xs,
+                &ys,
+                &radius_px,
+                input,
+                catalog,
+                opts,
+                &mut state,
+                first,
+            )?;
+            Ok(Some(outcome))
+        };
+        // k = 0 again even after the given-focal pass: the sweep's wider arc tolerance
+        // covers focal errors between ARC_TOLERANCE and half a sweep step.
+        {
+            match try_focal(f0)? {
+                Some(PassOutcome::Solved(sol)) => return Ok(*sol),
+                Some(PassOutcome::Timeout) => return Err(state.failure(REASON_TIMEOUT)),
+                _ => {}
+            }
+        }
+        let mut pos_done = false;
+        let mut neg_done = false;
+        let mut step = 1_i32;
+        while !(pos_done && neg_done) {
+            if !pos_done {
+                let f_pos = f0 * SWEEP_STEP.powi(step);
+                if f_pos > f_max {
+                    pos_done = true;
+                } else {
+                    match try_focal(f_pos)? {
+                        Some(PassOutcome::Solved(sol)) => return Ok(*sol),
+                        Some(PassOutcome::Timeout) => return Err(state.failure(REASON_TIMEOUT)),
+                        _ => {}
+                    }
+                }
+            }
+            if !neg_done {
+                let f_neg = f0 * SWEEP_STEP.powi(-step);
+                if f_neg < f_min {
+                    neg_done = true;
+                } else {
+                    match try_focal(f_neg)? {
+                        Some(PassOutcome::Solved(sol)) => return Ok(*sol),
+                        Some(PassOutcome::Timeout) => return Err(state.failure(REASON_TIMEOUT)),
+                        _ => {}
+                    }
+                }
+            }
+            step += 1;
+        }
+    }
+
+    Err(state.failure(REASON_NOT_FOUND))
 }
 
 #[cfg(test)]
@@ -707,4 +1494,318 @@ mod tests {
         }
     }
 
+    fn angle_diff_deg(a: f64, b: f64) -> f64 {
+        (a - b + 180.0).rem_euclid(360.0) - 180.0
+    }
+
+    fn rz(deg: f64) -> Matrix3<f64> {
+        let (s, c) = deg.to_radians().sin_cos();
+        Matrix3::new(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)
+    }
+
+    fn common_cam(focal_mm: f64) -> SolveCamera {
+        SolveCamera {
+            width: 6000,
+            height: 4000,
+            focal_px: focal_px(focal_mm, 5.94),
+            k1: 0.0,
+        }
+    }
+
+    #[test]
+    fn solves_synthetic_24mm_field() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = common_cam(24.0);
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        let input = SolveInput {
+            stars: &stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: Some(cam.focal_px),
+            pitch_um: Some(5.94),
+            epoch: None,
+        };
+        let opts = SolveOptions {
+            focal_sweep: FocalSweep::Off,
+            ..SolveOptions::default()
+        };
+        let sol = solve(&input, cat, &opts).unwrap();
+        assert!(rotation_angle_deg(&truth, &sol.rotation_matrix()) < 0.05);
+        assert!(sol.matched >= 30);
+        assert!(sol.log_odds >= ACCEPT_LOG_ODDS);
+        assert!(sol.fit_px < 1.0);
+        assert!(angle_diff_deg(sol.center_ra_deg, 280.0).abs() < 0.05);
+        assert!((sol.center_dec_deg - 35.0).abs() < 0.05);
+        assert!(angle_diff_deg(sol.roll_deg, 20.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn solves_synthetic_50mm_field() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = common_cam(50.0);
+        let truth = rotation_looking_at(60.0, -20.0, -45.0);
+        let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        let input = SolveInput {
+            stars: &stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: Some(cam.focal_px),
+            pitch_um: Some(5.94),
+            epoch: None,
+        };
+        let opts = SolveOptions {
+            focal_sweep: FocalSweep::Off,
+            ..SolveOptions::default()
+        };
+        let sol = solve(&input, cat, &opts).unwrap();
+        assert!(rotation_angle_deg(&truth, &sol.rotation_matrix()) < 0.05);
+        assert!(sol.matched >= 30);
+        assert!(sol.log_odds >= ACCEPT_LOG_ODDS);
+        assert!(sol.fit_px < 1.0);
+        assert!(angle_diff_deg(sol.center_ra_deg, 60.0).abs() < 0.05);
+        assert!((sol.center_dec_deg + 20.0).abs() < 0.05);
+        assert!(angle_diff_deg(sol.roll_deg, -45.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn mirrored_field_is_not_solved() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = common_cam(24.0);
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let field_opts = synthetic::FieldOptions {
+            mirror_x: true,
+            ..synthetic::FieldOptions::default()
+        };
+        let stars = synthetic::project_field(cat, &cam, &truth, &field_opts);
+        let input = SolveInput {
+            stars: &stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: Some(cam.focal_px),
+            pitch_um: Some(5.94),
+            epoch: None,
+        };
+        let opts = SolveOptions {
+            focal_sweep: FocalSweep::Auto,
+            ..SolveOptions::default()
+        };
+        assert!(solve(&input, cat, &opts).is_err());
+    }
+
+    #[test]
+    fn solves_with_4pct_focal_error() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = common_cam(24.0);
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        let input = SolveInput {
+            stars: &stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: Some(cam.focal_px * 1.04),
+            pitch_um: Some(5.94),
+            epoch: None,
+        };
+        let opts = SolveOptions {
+            focal_sweep: FocalSweep::Off,
+            ..SolveOptions::default()
+        };
+        let sol = solve(&input, cat, &opts).unwrap();
+        assert!((sol.focal_px - cam.focal_px).abs() / cam.focal_px < 0.01);
+    }
+
+    fn focal_error_input<'a>(stars: &'a [Star], cam: &SolveCamera, factor: f64) -> SolveInput<'a> {
+        SolveInput {
+            stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: Some(cam.focal_px * factor),
+            pitch_um: Some(5.94),
+            epoch: None,
+        }
+    }
+
+    #[test]
+    fn solves_with_6pct_focal_error_via_sweep() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = common_cam(24.0);
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        let auto = SolveOptions { focal_sweep: FocalSweep::Auto, ..SolveOptions::default() };
+        let sol = solve(&focal_error_input(&stars, &cam, 1.06), cat, &auto).unwrap();
+        assert!((sol.focal_px - cam.focal_px).abs() / cam.focal_px < 0.01);
+        assert!(rotation_angle_deg(&truth, &sol.rotation_matrix()) < 0.05);
+    }
+
+    #[test]
+    fn large_focal_error_needs_the_sweep() {
+        // 20 % is far outside ARC_TOLERANCE: only the sweep's other focal steps can find it.
+        let cat = synthetic::synthetic_catalog();
+        let cam = common_cam(24.0);
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        let input = focal_error_input(&stars, &cam, 1.20);
+        let off = SolveOptions { focal_sweep: FocalSweep::Off, ..SolveOptions::default() };
+        assert!(solve(&input, cat, &off).is_err());
+        let auto = SolveOptions { focal_sweep: FocalSweep::Auto, ..SolveOptions::default() };
+        let sol = solve(&input, cat, &auto).unwrap();
+        assert!((sol.focal_px - cam.focal_px).abs() / cam.focal_px < 0.01);
+    }
+
+    #[test]
+    fn solves_without_focal_length() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = SolveCamera {
+            width: 5472,
+            height: 3648,
+            focal_px: focal_px(35.0, 6.55),
+            k1: 0.0,
+        };
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        let input = SolveInput {
+            stars: &stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: None,
+            pitch_um: Some(6.55),
+            epoch: None,
+        };
+        let opts = SolveOptions {
+            focal_sweep: FocalSweep::Auto,
+            ..SolveOptions::default()
+        };
+        let sol = solve(&input, cat, &opts).unwrap();
+        assert!((sol.focal_px - cam.focal_px).abs() / cam.focal_px < 0.01);
+    }
+
+    #[test]
+    fn hinted_solve_skips_patterns() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = common_cam(24.0);
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        let input = SolveInput {
+            stars: &stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: Some(cam.focal_px),
+            pitch_um: Some(5.94),
+            epoch: None,
+        };
+        let blind = solve(
+            &input,
+            cat,
+            &SolveOptions {
+                focal_sweep: FocalSweep::Off,
+                ..SolveOptions::default()
+            },
+        )
+        .unwrap();
+        let hint = truth * rz(0.1);
+        let hinted = solve(
+            &input,
+            cat,
+            &SolveOptions {
+                focal_sweep: FocalSweep::Off,
+                hint: Some(hint),
+                ..SolveOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(hinted.hinted);
+        assert_eq!(hinted.tried, 1);
+        assert!(hinted.elapsed_ms <= blind.elapsed_ms);
+    }
+
+    #[test]
+    fn hint_far_off_does_not_verify() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = common_cam(24.0);
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        let input = SolveInput {
+            stars: &stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: Some(cam.focal_px),
+            pitch_um: Some(5.94),
+            epoch: None,
+        };
+        let err = solve(
+            &input,
+            cat,
+            &SolveOptions {
+                focal_sweep: FocalSweep::Off,
+                hint: Some(truth * rz(10.0)),
+                ..SolveOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.reason, "hint did not verify");
+    }
+
+    #[test]
+    fn too_few_stars_is_a_clean_failure() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = common_cam(24.0);
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let mut stars =
+            synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        stars.truncate(5);
+        let input = SolveInput {
+            stars: &stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: Some(cam.focal_px),
+            pitch_um: Some(5.94),
+            epoch: None,
+        };
+        let err = solve(&input, cat, &SolveOptions::default()).unwrap_err();
+        assert!(
+            err.reason.contains("Too few stars"),
+            "unexpected reason: {}",
+            err.reason
+        );
+    }
+
+    #[test]
+    fn random_fields_are_never_accepted_synthetic() {
+        use rayon::prelude::*;
+
+        let cat = synthetic::synthetic_catalog();
+        let f = focal_px(24.0, 5.94);
+        let opts = SolveOptions {
+            budget: Duration::from_secs(3),
+            focal_sweep: FocalSweep::Off,
+            hint: None,
+        };
+        let accepted: usize = (0..200_u64)
+            .into_par_iter()
+            .filter(|&seed| {
+                let stars = synthetic::random_field(6000, 4000, 300, seed);
+                let input = SolveInput {
+                    stars: &stars,
+                    width: 6000,
+                    height: 4000,
+                    mask: None,
+                    focal_px: Some(f),
+                    pitch_um: Some(5.94),
+                    epoch: None,
+                };
+                solve(&input, cat, &opts).is_ok()
+            })
+            .count();
+        assert_eq!(accepted, 0);
+    }
 }

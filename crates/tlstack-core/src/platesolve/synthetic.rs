@@ -136,18 +136,19 @@ pub fn project_field(
         });
     }
 
+    // Spurious detections (hot pixels, noise, satellites) follow the field's own brightness
+    // distribution: each takes the flux of a randomly chosen real star of the field.
     let extra_count = (stars.len() as f64 * opts.extra_fraction).round_ties_even() as usize;
-    let (lo_flux, hi_flux) = if min_flux.is_finite() && max_flux > 0.0 {
-        (min_flux, max_flux.max(min_flux))
-    } else {
-        (1000.0, 1000.0)
-    };
-    let ln_lo = lo_flux.ln();
-    let ln_span = hi_flux.ln() - ln_lo;
+    let real_count = stars.len();
     for _ in 0..extra_count {
         let x = rng.next_f64() * w;
         let y = rng.next_f64() * h;
-        let flux = (ln_lo + rng.next_f64() * ln_span).exp();
+        let flux = if real_count > 0 {
+            let pick = ((rng.next_f64() * real_count as f64) as usize).min(real_count - 1);
+            stars[pick].flux as f64
+        } else {
+            1000.0
+        };
         stars.push(Star {
             x: x as f32,
             y: y as f32,
