@@ -1,16 +1,27 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
-use std::path::PathBuf;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+use tlstack_core::catalog::{find_catalog, user_catalog_dir, StarCatalog, CATALOG_ENV};
+use tlstack_core::catalog_download::{download_catalog, CatalogSource, DATA_LICENCE_SUMMARY};
+use tlstack_core::demosaic::demosaic_bayer;
+use tlstack_core::platesolve::{
+    detect_for_solve, focal_px, solve, SolveInput, SolveOptions, BUDGET_SECONDS,
+};
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 use tlstack_core::{
-    decode_frame, discover_frames_in_dir, load_watermark_preset, process_sequence,
-    count_exif_steps, import_xmp_sequence, read_frame_meta, read_sequence_meta, relative_ev,
-    resolve_optics, save_image, ComputeMode, DevelopConfig, EdgeHandling, FrameMeta, Sidecar,
-    GroundMode, InputColorSpace, OpticsOverride, PassthroughMode, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity,
-    Orientation, OutputFormat, OutputGamma, PerformanceProfile, PresetStackMode, SkyMask,
-    StackPreset, VideoAspect, VideoCodec, VideoExportConfig, VideoFitMode, VideoQuality,
-    VideoResolution, WatermarkAnchor,
+    count_exif_steps, decode_frame, discover_frames_in_dir, import_xmp_sequence,
+    load_watermark_preset, process_sequence, read_frame_meta, read_sequence_meta, relative_ev,
+    resolve_optics, save_image, ComputeMode, DecodedFrame, DevelopConfig, EdgeHandling, FrameMeta,
+    GroundMode, InputColorSpace, LinearImage, MeteorCoordMode, MeteorExportConfig,
+    MeteorSensitivity, OpticsOverride, Orientation, OutputFormat, OutputGamma, PassthroughMode,
+    PerformanceProfile, PlateSolveConfig, PresetStackMode, Sidecar, SkyMask, StackPreset, TlError,
+    VideoAspect, VideoCodec, VideoExportConfig, VideoFitMode, VideoQuality, VideoResolution,
+    WatermarkAnchor, WindowSolve,
 };
 
 /// Develop stage options of `stack`. Any `--dev-*` value switches the stage on.
@@ -358,8 +369,53 @@ enum Commands {
         #[arg(long)]
         chroma_denoise: Option<f32>,
 
+        /// Plate-solve every stacked window against the star catalog and write plate_solve.json
+        #[arg(long)]
+        plate_solve: bool,
+
+        /// Star catalog folder for plate solving
+        #[arg(long, requires = "plate_solve")]
+        catalog: Option<PathBuf>,
+
+        /// Manual focal length in mm for plate solving (manual lenses, or to override EXIF)
+        #[arg(long, requires = "plate_solve")]
+        focal_length: Option<f32>,
+
+        /// Manual pixel pitch in micrometres for plate solving (cameras missing from the sensor table)
+        #[arg(long, requires = "plate_solve")]
+        pixel_pitch: Option<f32>,
+
         #[command(flatten)]
         dev: DevelopArgs,
+    },
+
+    /// Manage the star catalog used for plate solving
+    Catalog {
+        #[command(subcommand)]
+        command: CatalogCommands,
+    },
+
+    /// Plate-solve a single frame (or the middle frame of a directory) against the star catalog
+    Solve {
+        /// Input frame or directory containing timelapse frames
+        #[arg(short, long)]
+        input: PathBuf,
+
+        /// Manual focal length in mm (manual lenses, or to override EXIF)
+        #[arg(long)]
+        focal_length: Option<f32>,
+
+        /// Manual pixel pitch in micrometres (cameras missing from the sensor table)
+        #[arg(long)]
+        pixel_pitch: Option<f32>,
+
+        /// Star catalog folder (no fallback when given)
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+
+        /// Print the solution or failure as JSON on stdout
+        #[arg(long)]
+        json: bool,
     },
 
     /// Print camera, lens and exposure metadata of a sequence with plate scale and field of view
@@ -394,6 +450,28 @@ enum Commands {
         /// Frame height in pixels
         #[arg(long, default_value_t = 600)]
         height: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum CatalogCommands {
+    /// Check whether a star catalog is installed and validate its layout
+    Status {
+        /// Star catalog folder (no fallback when given)
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+    },
+    /// Verify the SHA-256 checksum of every file in the star catalog
+    Verify {
+        /// Star catalog folder (no fallback when given)
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+    },
+    /// Download and install the star catalog into the user data directory
+    Download {
+        /// Accept the Gaia/Hipparcos CC BY-NC 3.0 IGO data licence without prompting
+        #[arg(long)]
+        accept_data_licence: bool,
     },
 }
 
@@ -496,7 +574,7 @@ fn main() -> ExitCode {
     tlstack_core::init_stderr_logger();
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("Error: {e}");
             ExitCode::FAILURE
@@ -504,8 +582,328 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> tlstack_core::Result<()> {
+fn catalog_dir(configured: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = configured {
+        if dir.join("manifest.json").is_file() {
+            Some(dir.to_path_buf())
+        } else {
+            None
+        }
+    } else {
+        find_catalog(None)
+    }
+}
+
+fn searched_places(configured: Option<&Path>) -> Vec<PathBuf> {
+    if let Some(dir) = configured {
+        return vec![dir.to_path_buf()];
+    }
+    let mut places = Vec::new();
+    if let Some(val) = std::env::var(CATALOG_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        places.push(PathBuf::from(val));
+    }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        places.push(dir.join("catalog"));
+    }
+    places.push(user_catalog_dir());
+    places
+}
+
+fn open_catalog(configured: Option<&Path>) -> tlstack_core::Result<StarCatalog> {
+    let dir = catalog_dir(configured).ok_or_else(|| {
+        TlError::InvalidConfig("Star catalog not found. Run `tlstack catalog download`.".into())
+    })?;
+    StarCatalog::open(&dir, false).map_err(|e| TlError::InvalidConfig(e.to_string()))
+}
+
+fn check_catalog(configured: Option<&Path>, verify: bool) -> ExitCode {
+    let Some(dir) = catalog_dir(configured) else {
+        let searched = searched_places(configured)
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Star catalog: not installed (searched: {searched})");
+        println!("Run `tlstack catalog download` to install it.");
+        return ExitCode::from(1);
+    };
+    if verify {
+        println!("Verifying {} ...", dir.display());
+    }
+    match StarCatalog::open(&dir, verify) {
+        Ok(cat) => {
+            let status = if verify {
+                "all checksums verified"
+            } else {
+                "layout checked"
+            };
+            println!(
+                "Star catalog: {} at {} ({} stars, {status})",
+                cat.version,
+                cat.directory.display(),
+                cat.stars.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            println!("Star catalog: corrupt: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn is_yes(line: &str) -> bool {
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn format_ra(ra_deg: f64) -> String {
+    if !ra_deg.is_finite() {
+        return "?".to_string();
+    }
+    let norm = ra_deg.rem_euclid(360.0);
+    let total_tenths = (norm / 15.0 * 36000.0).round() as i64;
+    let wrapped = total_tenths.rem_euclid(864_000);
+    let h = wrapped / 36_000;
+    let m = (wrapped % 36_000) / 600;
+    let s = (wrapped % 600) / 10;
+    let t = wrapped % 10;
+    format!("{h:02}h{m:02}m{s:02}.{t}s")
+}
+
+fn format_dec(dec_deg: f64) -> String {
+    if !dec_deg.is_finite() {
+        return "?".to_string();
+    }
+    let total_arcsec = (dec_deg * 3600.0).round() as i64;
+    let sign = if total_arcsec >= 0 { '+' } else { '-' };
+    let abs = total_arcsec.unsigned_abs();
+    let d = abs / 3600;
+    let m = (abs % 3600) / 60;
+    let s = abs % 60;
+    format!("{sign}{d:02}°{m:02}′{s:02}″")
+}
+
+fn format_window_solve(ws: &WindowSolve) -> String {
+    match &ws.result {
+        Ok(sol) => {
+            let hinted = if sol.hinted { ", hinted" } else { "" };
+            format!(
+                "Plate solve #{} {}: RA {} Dec {} roll {:.1}° | {} stars, P95 {:.2} px | {} ms{}",
+                ws.output_index,
+                ws.center_frame,
+                format_ra(sol.center_ra_deg),
+                format_dec(sol.center_dec_deg),
+                sol.roll_deg,
+                sol.matched,
+                sol.residual_p95_px,
+                sol.elapsed_ms,
+                hinted
+            )
+        }
+        Err(err) => format!(
+            "Plate solve #{} {}: not solved ({})",
+            ws.output_index, ws.center_frame, err.reason
+        ),
+    }
+}
+
+fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
     match cli.command {
+        Commands::Catalog { command } => match command {
+            CatalogCommands::Status { catalog } => Ok(check_catalog(catalog.as_deref(), false)),
+            CatalogCommands::Verify { catalog } => Ok(check_catalog(catalog.as_deref(), true)),
+            CatalogCommands::Download {
+                accept_data_licence,
+            } => {
+                println!("{DATA_LICENCE_SUMMARY}\n");
+                if !accept_data_licence {
+                    print!("Accept? [y/N] ");
+                    io::stdout().flush()?;
+                    let mut line = String::new();
+                    let read = io::stdin().lock().read_line(&mut line)?;
+                    if read == 0 || !is_yes(&line) {
+                        println!("Download cancelled.");
+                        return Ok(ExitCode::from(1));
+                    }
+                }
+                let target = user_catalog_dir();
+                println!("Downloading the star catalog to {} ...", target.display());
+                let pb = ProgressBar::new(0);
+                pb.set_style(
+                    ProgressStyle::with_template(
+                        "{bar:32.cyan/blue} {bytes}/{total_bytes} {msg}",
+                    )
+                    .unwrap()
+                    .progress_chars("#>-"),
+                );
+                let cancel = AtomicBool::new(false);
+                let source = CatalogSource::default();
+                let res = download_catalog(&source, &target, &cancel, &mut |p| {
+                    if p.total_bytes > 0 {
+                        pb.set_length(p.total_bytes);
+                    }
+                    pb.set_position(p.done_bytes);
+                    pb.set_message(p.file);
+                });
+                match res {
+                    Ok(path) => {
+                        pb.finish();
+                        let cat = StarCatalog::open(&path, false)
+                            .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
+                        println!(
+                            "Installed star catalog {} at {} ({} stars).",
+                            cat.version,
+                            path.display(),
+                            cat.stars.len()
+                        );
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(e) => {
+                        pb.abandon();
+                        eprintln!("Error: {e}");
+                        Ok(ExitCode::from(1))
+                    }
+                }
+            }
+        },
+        Commands::Solve {
+            input,
+            focal_length,
+            pixel_pitch,
+            catalog,
+            json,
+        } => {
+            let frame_path = if input.is_dir() {
+                let frames = discover_frames_in_dir(&input)?;
+                if frames.is_empty() {
+                    return Err(TlError::InvalidConfig(format!(
+                        "No supported frames found in {}",
+                        input.display()
+                    )));
+                }
+                frames[frames.len() / 2].clone()
+            } else {
+                input
+            };
+            let cat = open_catalog(catalog.as_deref())?;
+            let img: LinearImage = match decode_frame(&frame_path, InputColorSpace::default())? {
+                DecodedFrame::Bayer(bayer) => demosaic_bayer(&bayer),
+                DecodedFrame::LinearRgb(img) => img,
+            };
+            let meta = read_frame_meta(&frame_path).unwrap_or_default();
+            let manual = OpticsOverride {
+                focal_length_mm: focal_length,
+                pixel_pitch_um: pixel_pitch,
+            };
+            let (focal, pitch) =
+                if let Some(o) = resolve_optics(&meta, &manual, img.width, img.height) {
+                    (
+                        Some(focal_px(o.focal_length_mm as f64, o.pixel_pitch_um as f64)),
+                        Some(o.pixel_pitch_um as f64),
+                    )
+                } else {
+                    (
+                        None,
+                        manual
+                            .pixel_pitch_um
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .or(meta
+                                .focal_plane_pitch_um
+                                .filter(|v| v.is_finite() && *v > 0.0))
+                            .map(|v| v as f64),
+                    )
+                };
+            let stars = detect_for_solve(&img, None);
+            let solve_input = SolveInput {
+                stars: &stars,
+                width: img.width,
+                height: img.height,
+                mask: None,
+                focal_px: focal,
+                pitch_um: pitch,
+                epoch: None,
+            };
+            let res = solve(&solve_input, &cat, &SolveOptions::default());
+            let frame_name = frame_path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| frame_path.display().to_string());
+            let frame_line = format!(
+                "Frame:    {frame_name} ({}x{}, {} stars detected)",
+                img.width,
+                img.height,
+                stars.len()
+            );
+            if json {
+                eprintln!("{frame_line}");
+                match res {
+                    Ok(sol) => {
+                        let out = serde_json::to_string_pretty(&sol)
+                            .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
+                        println!("{out}");
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(fail) => {
+                        let out = serde_json::to_string_pretty(&fail)
+                            .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
+                        println!("{out}");
+                        Ok(ExitCode::from(1))
+                    }
+                }
+            } else {
+                println!("{frame_line}");
+                match res {
+                    Ok(sol) => {
+                        println!(
+                            "Centre:   RA {}  Dec {}",
+                            format_ra(sol.center_ra_deg),
+                            format_dec(sol.center_dec_deg)
+                        );
+                        println!("Roll:     {:.2}°", sol.roll_deg);
+                        println!("FOV:      {:.2}° x {:.2}°", sol.fov_deg.0, sol.fov_deg.1);
+                        if let Some(p) = pitch {
+                            let mm = sol.focal_px * p / 1000.0;
+                            println!(
+                                "Focal:    {:.1} px = {:.2} mm at {:.2} um   k1 {:.4}",
+                                sol.focal_px, mm, p, sol.k1
+                            );
+                        } else {
+                            println!("Focal:    {:.1} px   k1 {:.4}", sol.focal_px, sol.k1);
+                        }
+                        println!(
+                            "Matched:  {} stars, log-odds {:.1}",
+                            sol.matched, sol.log_odds
+                        );
+                        println!(
+                            "Fit:      {:.2} px RMS, P95 {:.2} px",
+                            sol.fit_px, sol.residual_p95_px
+                        );
+                        println!(
+                            "Time:     {} ms ({} candidate(s) tried)",
+                            sol.elapsed_ms, sol.tried
+                        );
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(fail) => {
+                        println!(
+                            "Not solved: {} (best {} matches, log-odds {:.1}, {} tried, {} ms)",
+                            fail.reason,
+                            fail.best_matches,
+                            fail.best_log_odds,
+                            fail.tried,
+                            fail.elapsed_ms
+                        );
+                        Ok(ExitCode::from(1))
+                    }
+                }
+            }
+        }
         Commands::GenDemo {
             output,
             frames,
@@ -539,7 +937,7 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                 output.display(),
                 mask_path.display()
             );
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Info {
             input,
@@ -604,7 +1002,7 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             } else {
                 println!("EV_meta:  no exposure metadata");
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Commands::Stack {
             input,
@@ -663,6 +1061,10 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
             star_reduction,
             star_color_calibration,
             chroma_denoise,
+            plate_solve,
+            catalog,
+            focal_length,
+            pixel_pitch,
             dev,
         } => {
             let mut active_preset = match preset {
@@ -1022,6 +1424,18 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                 };
                 println!("Saved sidecar to {}", side.save_for_dir(&input)?.display());
             }
+            if plate_solve {
+                let cat = open_catalog(catalog.as_deref())?;
+                println!("Star catalog: {} ({} stars)", cat.version, cat.stars.len());
+                cfg.plate_solve = Some(PlateSolveConfig {
+                    catalog: Arc::new(cat),
+                    optics: OpticsOverride {
+                        focal_length_mm: focal_length,
+                        pixel_pitch_um: pixel_pitch,
+                    },
+                    budget: Duration::from_secs_f64(BUDGET_SECONDS),
+                });
+            }
             let dark_paths = match darks {
                 Some(d) => discover_frames_in_dir(&d)?,
                 None => Vec::new(),
@@ -1170,7 +1584,133 @@ fn run(cli: Cli) -> tlstack_core::Result<()> {
                     report.alignment_failures
                 );
             }
-            Ok(())
+            if plate_solve {
+                let mut ok_count = 0usize;
+                for ws in &report.plate_solutions {
+                    if ws.result.is_ok() {
+                        ok_count += 1;
+                    }
+                    println!("{}", format_window_solve(ws));
+                }
+                println!(
+                    "Plate solve: {}/{} windows solved in {:.2}s",
+                    ok_count,
+                    report.plate_solutions.len(),
+                    t.plate_solve_secs
+                );
+                let json_path = output.join("plate_solve.json");
+                let json_text = serde_json::to_string_pretty(&report.plate_solutions)
+                    .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
+                std::fs::create_dir_all(&output)?;
+                std::fs::write(&json_path, json_text)?;
+                println!("Plate solve report: {}", json_path.display());
+            }
+            Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tlstack_core::platesolve::SolveFailure;
+
+    #[test]
+    fn cli_parses_catalog_solve_and_stack_plate_solve() {
+        assert!(
+            Cli::try_parse_from(["tlstack", "catalog", "download", "--accept-data-licence"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["tlstack", "catalog", "status", "--catalog", "c"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["tlstack", "catalog", "verify"]).is_ok());
+        assert!(Cli::try_parse_from(["tlstack", "solve", "-i", "x.nef", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "tlstack",
+            "solve",
+            "-i",
+            "d",
+            "--focal-length",
+            "24",
+            "--pixel-pitch",
+            "3.9",
+        ])
+        .is_ok());
+        let parsed = Cli::try_parse_from([
+            "tlstack",
+            "stack",
+            "-i",
+            "in",
+            "-o",
+            "out",
+            "--plate-solve",
+            "--catalog",
+            "c",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::Stack {
+                plate_solve,
+                catalog,
+                ..
+            } => {
+                assert!(plate_solve);
+                assert_eq!(catalog, Some(PathBuf::from("c")));
+            }
+            _ => panic!("expected Stack command"),
+        }
+        assert!(
+            Cli::try_parse_from(["tlstack", "stack", "-i", "in", "-o", "out", "--catalog", "c"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn format_ra_and_dec_cases() {
+        assert_eq!(format_ra(83.8221), "05h35m17.3s");
+        assert_eq!(format_ra(359.99999), "00h00m00.0s");
+        assert_eq!(format_ra(0.0), "00h00m00.0s");
+        assert_eq!(format_dec(-5.3911), "-05°23′28″");
+        assert_eq!(format_dec(89.9999), "+90°00′00″");
+        assert_eq!(format_dec(-0.0001), "+00°00′00″");
+        assert_eq!(format_dec(0.0), "+00°00′00″");
+        assert!(format_dec(f64::NAN).contains('?'));
+    }
+
+    #[test]
+    fn is_yes_cases() {
+        assert!(is_yes("y\n"));
+        assert!(is_yes(" YES "));
+        assert!(!is_yes(""));
+        assert!(!is_yes("n"));
+        assert!(!is_yes("yess"));
+    }
+
+    #[test]
+    fn catalog_dir_configured_does_not_fall_back() {
+        let dir = std::env::temp_dir().join(format!("tlstack_cli_cat_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(catalog_dir(Some(&dir)), None);
+        std::fs::write(dir.join("manifest.json"), "").unwrap();
+        assert_eq!(catalog_dir(Some(&dir)), Some(dir.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_window_solve_error() {
+        let ws = WindowSolve {
+            output_index: 1,
+            center_frame: "f001.nef".into(),
+            result: Err(SolveFailure {
+                reason: "too few stars".into(),
+                best_matches: 0,
+                best_log_odds: 0.0,
+                tried: 0,
+                elapsed_ms: 0,
+            }),
+        };
+        assert!(format_window_solve(&ws).contains("not solved (too few stars)"));
     }
 }

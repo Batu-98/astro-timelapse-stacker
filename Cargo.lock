@@ -3831,6 +3831,7 @@ version = "0.5.3"
 dependencies = [
  "clap",
  "indicatif",
+ "serde_json",
  "tlstack-core",
 ]
 
