@@ -1,7 +1,9 @@
 use crate::align::{align_stars, AlignConfig, StarTransform};
 use crate::astro::{apply_astro, AstroConfig, AstroState};
 use crate::cache::ScaledRadius;
+use crate::catalog::StarCatalog;
 use crate::develop::{apply_develop, DevelopConfig};
+use crate::exif::{read_frame_meta, resolve_optics, FrameMeta, OpticsOverride};
 use crate::keyframes::{sequence_exif_gains, KeyframeConfig};
 use crate::masks::{MaskPlanes, MaskStack};
 use crate::calibration::{
@@ -24,18 +26,208 @@ use crate::io::{
 use crate::meteor::{
     build_clean_neighbor_bg, MeteorExportConfig, MeteorReport, MeteorTracker,
 };
+use crate::platesolve::{
+    detect_for_solve, focal_px, solve, FocalSweep, PlateSolution, SolveFailure, SolveInput,
+    SolveOptions,
+};
 use crate::stack::{GroundMode, StackMode, StackParams};
 use crate::stars::{detect_stars, Star, StarDetectConfig};
 use crate::sysinfo::process_memory_mb;
 use crate::transform::Orientation;
 use crate::watermark::{LoadedWatermark, WatermarkConfig};
+use nalgebra::Matrix3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Earth's sidereal rotation rate in radians per second.
+pub const SIDEREAL_RATE_RAD_S: f64 = 7.292_115e-5;
+/// Maximum timestamp gap (seconds) for carrying a plate-solve hint to the next window.
+pub const MAX_HINT_GAP_S: f64 = 600.0;
+
+/// Optional per-window plate solving configuration.
+#[derive(Clone, Debug)]
+pub struct PlateSolveConfig {
+    pub catalog: Arc<StarCatalog>,
+    pub optics: OpticsOverride,
+    pub budget: Duration,
+}
+
+/// Plate-solve outcome for a single stacked window.
+#[derive(Clone, Debug, Serialize)]
+pub struct WindowSolve {
+    pub output_index: usize,
+    pub center_frame: String,
+    pub result: std::result::Result<PlateSolution, SolveFailure>,
+}
+
+/// Seconds since an arbitrary epoch from EXIF `"YYYY:MM:DD HH:MM:SS"` (days-from-civil; `None` on parse error).
+pub(crate) fn exif_datetime_seconds(s: &str) -> Option<f64> {
+    let (date, time) = s.trim().split_once(' ')?;
+    let mut dp = date.split(':');
+    let y: i64 = dp.next()?.parse().ok()?;
+    if !(1..=9999).contains(&y) {
+        return None;
+    }
+    let m: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    if dp.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let mut tp = time.split(':');
+    let hh: u32 = tp.next()?.parse().ok()?;
+    let mm: u32 = tp.next()?.parse().ok()?;
+    let ss: u32 = tp.next()?.parse().ok()?;
+    if tp.next().is_some() || hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let max_day = match m {
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if d > max_day {
+        return None;
+    }
+    let y_adj = y - i64::from(m <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + hh as i64 * 3_600 + mm as i64 * 60 + ss as i64) as f64)
+}
+
+fn rz(angle_rad: f64) -> Matrix3<f64> {
+    let (s, c) = angle_rad.sin_cos();
+    Matrix3::new(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_window(
+    output_index: usize,
+    center_path: &Path,
+    center_frame: &str,
+    stacked: &LinearImage,
+    mask: Option<&SkyMask>,
+    ps: &PlateSolveConfig,
+    solved_optics: &mut Option<(Option<f64>, Option<f64>)>,
+    prev_solve: &mut Option<(PlateSolution, Option<f64>)>,
+    pool: Option<&rayon::ThreadPool>,
+) -> WindowSolve {
+    let meta = read_frame_meta(center_path).ok();
+    let time_s = meta
+        .as_ref()
+        .and_then(|m| m.datetime_original.as_deref())
+        .and_then(exif_datetime_seconds);
+    let (blind_focal, pitch) = *solved_optics.get_or_insert_with(|| {
+        let default_meta = FrameMeta::default();
+        let m = meta.as_ref().unwrap_or(&default_meta);
+        if let Some(o) = resolve_optics(m, &ps.optics, stacked.width, stacked.height) {
+            (
+                Some(focal_px(o.focal_length_mm as f64, o.pixel_pitch_um as f64)),
+                Some(o.pixel_pitch_um as f64),
+            )
+        } else {
+            (
+                None,
+                ps.optics
+                    .pixel_pitch_um
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or(m.focal_plane_pitch_um.filter(|v| v.is_finite() && *v > 0.0))
+                    .map(|v| v as f64),
+            )
+        }
+    });
+    let stars = install_or_run(pool, || detect_for_solve(stacked, mask));
+    let hint_attempt = prev_solve.as_ref().and_then(|(prev, prev_time)| {
+        let (t_prev, t_cur) = ((*prev_time)?, time_s?);
+        let dt = t_cur - t_prev;
+        if dt > 0.0 && dt <= MAX_HINT_GAP_S {
+            Some((prev.focal_px, rz(SIDEREAL_RATE_RAD_S * dt) * prev.rotation_matrix()))
+        } else {
+            None
+        }
+    });
+    let hinted_ok = hint_attempt.and_then(|(prev_focal, hint)| {
+        let input = SolveInput {
+            stars: &stars,
+            width: stacked.width,
+            height: stacked.height,
+            mask,
+            focal_px: Some(prev_focal),
+            pitch_um: pitch,
+            epoch: None,
+        };
+        let opts = SolveOptions {
+            budget: ps.budget,
+            focal_sweep: FocalSweep::Off,
+            hint: Some(hint),
+        };
+        solve(&input, &ps.catalog, &opts).ok()
+    });
+    let result = match hinted_ok {
+        Some(sol) => Ok(sol),
+        None => {
+            let input = SolveInput {
+                stars: &stars,
+                width: stacked.width,
+                height: stacked.height,
+                mask,
+                focal_px: blind_focal,
+                pitch_um: pitch,
+                epoch: None,
+            };
+            let opts = SolveOptions {
+                budget: ps.budget,
+                focal_sweep: FocalSweep::Auto,
+                hint: None,
+            };
+            solve(&input, &ps.catalog, &opts)
+        }
+    };
+    match &result {
+        Ok(sol) => {
+            log::info!(
+                "Window {} ({}): plate solved RA={:.3} Dec={:.3} matched={} hinted={} ({}ms)",
+                output_index + 1,
+                center_frame,
+                sol.center_ra_deg,
+                sol.center_dec_deg,
+                sol.matched,
+                sol.hinted,
+                sol.elapsed_ms,
+            );
+            *prev_solve = Some((sol.clone(), time_s));
+        }
+        Err(err) => {
+            log::info!(
+                "Window {} ({}): plate solve failed: {}",
+                output_index + 1,
+                center_frame,
+                err.reason,
+            );
+            *prev_solve = None;
+        }
+    }
+    WindowSolve {
+        output_index,
+        center_frame: center_frame.to_string(),
+        result,
+    }
+}
 
 /// How start/end boundary frames are handled when `window_size > 1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +378,9 @@ pub struct StackConfig {
     /// like keyframes: stored in the sidecar, not in presets.
     #[serde(default)]
     pub masks: MaskStack,
+    /// Optional plate solving of each stacked window before the astro stage.
+    #[serde(skip)]
+    pub plate_solve: Option<PlateSolveConfig>,
 }
 
 impl Default for StackConfig {
@@ -216,6 +411,7 @@ impl Default for StackConfig {
             develop: DevelopConfig::default(),
             keyframes: KeyframeConfig::default(),
             masks: MaskStack::default(),
+            plate_solve: None,
         }
     }
 }
@@ -233,6 +429,7 @@ pub struct StageTimings {
     pub meteor_detect_secs: f64,
     /// Anti-flicker first pass (brightness measurement of every input frame).
     pub flicker_measure_secs: f64,
+    pub plate_solve_secs: f64,
     pub astro_secs: f64,
     pub develop_secs: f64,
     /// Layered local adjustments (included separately from `develop_secs`).
@@ -279,6 +476,8 @@ pub struct RunReport {
     pub compute_backend_used: String,
     /// Warning emitted when GPU execution failed or was unavailable and fell back to CPU.
     pub gpu_fallback_warning: Option<String>,
+    /// Plate solve result for each stacked window (empty when plate solving is off).
+    pub plate_solutions: Vec<WindowSolve>,
 }
 
 /// Result of a fast single-window preview (for instant Before/After GUI inspection).
@@ -570,6 +769,9 @@ pub fn process_sequence_with_masters(
     let mut timings = StageTimings::default();
     let mut passthrough_frames = 0usize;
     let mut astro_state = AstroState::default();
+    let mut plate_solutions: Vec<WindowSolve> = Vec::new();
+    let mut prev_solve: Option<(PlateSolution, Option<f64>)> = None;
+    let mut solved_optics: Option<(Option<f64>, Option<f64>)> = None;
 
     // Holy Grail step compensation comes first: anti-flicker then measures frames that
     // already have their steps removed, so the two never correct the same jump twice.
@@ -944,6 +1146,24 @@ pub fn process_sequence_with_masters(
                 }
             }
 
+            // Plate solve before the astro stage when enabled.
+            if let Some(ps) = &cfg.plate_solve {
+                let t_ps = Instant::now();
+                let center_path = &input_frames[win_start + ref_rel];
+                plate_solutions.push(solve_window(
+                    out_idx,
+                    center_path,
+                    &cur_name,
+                    &stacked,
+                    prepared_mask.as_ref(),
+                    ps,
+                    &mut solved_optics,
+                    &mut prev_solve,
+                    worker_pool.as_ref(),
+                ));
+                timings.plate_solve_secs += t_ps.elapsed().as_secs_f64();
+            }
+
             // Astro stage: after the meteor scan (which compares against the plain stack),
             // before orientation, so the sky mask still lines up.
             if cfg.astro.is_active() {
@@ -1257,6 +1477,7 @@ pub fn process_sequence_with_masters(
         unmatched_keyframes: resolved_keyframes.unmatched.clone(),
         compute_backend_used,
         gpu_fallback_warning,
+        plate_solutions,
     })
 }
 
@@ -1583,4 +1804,21 @@ pub fn prepare_mask(
             resized
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exif_datetime_seconds;
+
+    #[test]
+    fn exif_datetime_seconds_parses_and_rejects_invalid() {
+        assert_eq!(exif_datetime_seconds("1970:01:01 00:00:00"), Some(0.0));
+        let a = exif_datetime_seconds("2026:12:19 23:59:50").unwrap();
+        let b = exif_datetime_seconds("2026:12:20 00:00:20").unwrap();
+        assert_eq!(b - a, 30.0);
+        assert!(exif_datetime_seconds("2026:02:29 00:00:00").is_none());
+        assert!(exif_datetime_seconds("2026:13:01 00:00:00").is_none());
+        assert!(exif_datetime_seconds("2026:12:19 24:00:00").is_none());
+        assert!(exif_datetime_seconds("not a date").is_none());
+    }
 }

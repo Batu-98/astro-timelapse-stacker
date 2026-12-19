@@ -69,6 +69,16 @@ pub struct StarCatalog {
     trees: [OnceLock<KdTree<4>>; QUAD_TABLE_COUNT],
 }
 
+impl std::fmt::Debug for StarCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StarCatalog")
+            .field("directory", &self.directory)
+            .field("version", &self.version)
+            .field("stars", &self.stars.len())
+            .finish()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CatalogError {
     #[error("Star catalog not found: {0}")]

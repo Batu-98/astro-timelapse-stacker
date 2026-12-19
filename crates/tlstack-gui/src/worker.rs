@@ -19,7 +19,7 @@ pub(crate) enum WorkerMsg {
     BatchProgress(ProgressUpdate),
     BatchDone {
         output_dir: PathBuf,
-        result: Result<RunReport, String>,
+        result: Box<Result<RunReport, String>>,
     },
     QueueProgress {
         job_idx: usize,
@@ -211,89 +211,85 @@ impl TlStackApp {
                     self.queue_progress_frac = None;
                     self.progress = Some(p);
                 }
-                WorkerMsg::BatchDone {
-                    output_dir,
-                    result: Ok(report),
-                } => {
-                    self.is_batch_running = false;
-                    self.cancel_flag = None;
-                    self.progress = None;
-                    self.queue_progress_frac = None;
-                    let peak_part = report
-                        .peak_rss_mb
-                        .map(|mb| format!(" | peak {:.0} MB", mb))
-                        .unwrap_or_default();
-                    let meteor_part = match &report.meteor_report {
-                        Some(mr) if mr.layers_written > 0 => format!(
-                            " | Meteor TIFF: {} layers ({} Meteor, {} Plane?, {} Sat?)",
-                            mr.layers_written, mr.meteor_count, mr.plane_count, mr.satellite_count
-                        ),
-                        Some(mr) => format!(
-                            " | Meteor scan: 0 trails found ({} scanned)",
-                            mr.scanned_frames
-                        ),
-                        None => String::new(),
-                    };
-                    let summary = if report.output_frames == 0 && report.meteor_report.is_some() {
-                        format!(
-                            "Meteor scan done in {:.2}s{}!{}",
-                            report.elapsed_secs,
-                            peak_part,
-                            meteor_part
-                        )
-                    } else if report.alignment_failures > 0 {
-                        format!(
-                            "Done! {} stacked frames in {:.2}s ({:.2} fps{}) | avg stars={:.1}, avg RMS={:.2}px | skipped {} unaligned{}",
-                            report.output_frames,
-                            report.elapsed_secs,
-                            report.output_frames as f64 / report.elapsed_secs.max(1e-6),
-                            peak_part,
-                            report.avg_matched_stars,
-                            report.avg_rms_error_px,
-                            report.alignment_failures,
-                            meteor_part
-                        )
-                    } else {
-                        format!(
-                            "Done! {} stacked frames in {:.2}s ({:.2} fps{}) | avg stars={:.1}, avg RMS={:.2}px{}",
-                            report.output_frames,
-                            report.elapsed_secs,
-                            report.output_frames as f64 / report.elapsed_secs.max(1e-6),
-                            peak_part,
-                            report.avg_matched_stars,
-                            report.avg_rms_error_px,
-                            meteor_part
-                        )
-                    };
-                    let summary = if report.passthrough_frames > 0 {
-                        format!("{summary} | {} starless passed through", report.passthrough_frames)
-                    } else {
-                        summary
-                    };
-                    let kind = if report.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
-                    let mut actions = Vec::new();
-                    if !output_dir.as_os_str().is_empty() {
-                        actions.push(ToastAction::OpenFolder(output_dir));
+                WorkerMsg::BatchDone { output_dir, result } => match *result {
+                    Ok(report) => {
+                        self.is_batch_running = false;
+                        self.cancel_flag = None;
+                        self.progress = None;
+                        self.queue_progress_frac = None;
+                        let peak_part = report
+                            .peak_rss_mb
+                            .map(|mb| format!(" | peak {:.0} MB", mb))
+                            .unwrap_or_default();
+                        let meteor_part = match &report.meteor_report {
+                            Some(mr) if mr.layers_written > 0 => format!(
+                                " | Meteor TIFF: {} layers ({} Meteor, {} Plane?, {} Sat?)",
+                                mr.layers_written, mr.meteor_count, mr.plane_count, mr.satellite_count
+                            ),
+                            Some(mr) => format!(
+                                " | Meteor scan: 0 trails found ({} scanned)",
+                                mr.scanned_frames
+                            ),
+                            None => String::new(),
+                        };
+                        let summary = if report.output_frames == 0 && report.meteor_report.is_some() {
+                            format!(
+                                "Meteor scan done in {:.2}s{}!{}",
+                                report.elapsed_secs,
+                                peak_part,
+                                meteor_part
+                            )
+                        } else if report.alignment_failures > 0 {
+                            format!(
+                                "Done! {} stacked frames in {:.2}s ({:.2} fps{}) | avg stars={:.1}, avg RMS={:.2}px | skipped {} unaligned{}",
+                                report.output_frames,
+                                report.elapsed_secs,
+                                report.output_frames as f64 / report.elapsed_secs.max(1e-6),
+                                peak_part,
+                                report.avg_matched_stars,
+                                report.avg_rms_error_px,
+                                report.alignment_failures,
+                                meteor_part
+                            )
+                        } else {
+                            format!(
+                                "Done! {} stacked frames in {:.2}s ({:.2} fps{}) | avg stars={:.1}, avg RMS={:.2}px{}",
+                                report.output_frames,
+                                report.elapsed_secs,
+                                report.output_frames as f64 / report.elapsed_secs.max(1e-6),
+                                peak_part,
+                                report.avg_matched_stars,
+                                report.avg_rms_error_px,
+                                meteor_part
+                            )
+                        };
+                        let summary = if report.passthrough_frames > 0 {
+                            format!("{summary} | {} starless passed through", report.passthrough_frames)
+                        } else {
+                            summary
+                        };
+                        let kind = if report.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
+                        let mut actions = Vec::new();
+                        if !output_dir.as_os_str().is_empty() {
+                            actions.push(ToastAction::OpenFolder(output_dir));
+                        }
+                        actions.push(ToastAction::NewSession);
+                        self.status_line.clear();
+                        self.notify_with(kind, summary, actions);
+                        if let Some(warn) = report.gpu_fallback_warning {
+                            self.notify(ToastKind::Warning, warn);
+                        }
                     }
-                    actions.push(ToastAction::NewSession);
-                    self.status_line.clear();
-                    self.notify_with(kind, summary, actions);
-                    if let Some(warn) = report.gpu_fallback_warning {
-                        self.notify(ToastKind::Warning, warn);
+                    Err(e) => {
+                        self.is_batch_running = false;
+                        self.cancel_flag = None;
+                        self.progress = None;
+                        self.queue_progress_frac = None;
+                        let msg = format!("Batch stopped: {e}");
+                        self.status_line.clear();
+                        self.notify(ToastKind::Error, msg);
                     }
-                }
-                WorkerMsg::BatchDone {
-                    output_dir: _,
-                    result: Err(e),
-                } => {
-                    self.is_batch_running = false;
-                    self.cancel_flag = None;
-                    self.progress = None;
-                    self.queue_progress_frac = None;
-                    let msg = format!("Batch stopped: {e}");
-                    self.status_line.clear();
-                    self.notify(ToastKind::Error, msg);
-                }
+                },
                 WorkerMsg::QueueProgress {
                     job_idx,
                     job_count,

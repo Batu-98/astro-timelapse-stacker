@@ -345,7 +345,7 @@ impl TlStackApp {
             };
             let _ = tx.send(WorkerMsg::BatchDone {
                 output_dir: out_dir_done,
-                result: res,
+                result: Box::new(res),
             });
         });
     }

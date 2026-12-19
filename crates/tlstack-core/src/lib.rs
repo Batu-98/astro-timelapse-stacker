@@ -83,8 +83,8 @@ pub use meteor::{
 pub use pipeline::{
     build_calibration_masters, plan_windows, prepare_mask, preview_single_window,
     preview_single_window_with_masters, process_sequence, process_sequence_with_masters,
-    EdgeHandling, PassthroughConfig, PassthroughMode, PreviewResult, ProgressUpdate, RunReport, StackConfig, StageTimings,
-    VideoExportConfig,
+    EdgeHandling, PassthroughConfig, PassthroughMode, PlateSolveConfig, PreviewResult,
+    ProgressUpdate, RunReport, StackConfig, StageTimings, VideoExportConfig, WindowSolve,
 };
 pub use preset::{LoadedPresetFile, PresetStackMode, StackPreset};
 pub use sidecar::{

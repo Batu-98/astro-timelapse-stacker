@@ -935,7 +935,7 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
     app3.tx
         .send(WorkerMsg::BatchDone {
             output_dir: PathBuf::new(),
-            result: Ok(RunReport {
+            result: Box::new(Ok(RunReport {
                 input_frames: 5,
                 output_frames: 3,
                 elapsed_secs: 1.5,
@@ -951,7 +951,8 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
                 unmatched_keyframes: Vec::new(),
                 compute_backend_used: "CPU (fallback)".to_string(),
                 gpu_fallback_warning: Some("GPU unavailable — running on CPU (batch)".into()),
-            }),
+                plate_solutions: Vec::new(),
+            })),
         })
         .unwrap();
     app3.poll_messages(&egui::Context::default());

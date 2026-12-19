@@ -3275,3 +3275,256 @@ fn plate_solve_off_is_bit_identical() {
         serde_json::from_str(&std::fs::read_to_string(&baseline).unwrap()).unwrap();
     assert_eq!(hashes, expected, "plate_solve off changed the pipeline output");
 }
+
+fn plate_solve_sequence(
+    tag: &str,
+    empty_frames: &[usize],
+    time_override: Option<(usize, i64)>,
+) -> (
+    std::path::PathBuf,
+    Vec<std::path::PathBuf>,
+    Vec<nalgebra::Matrix3<f64>>,
+) {
+    use kexif::experimental::Writer;
+    use kexif::{Field, In, Tag, Value};
+    use tlstack_core::exif::read_frame_meta;
+    use tlstack_core::pipeline::SIDEREAL_RATE_RAD_S;
+    use tlstack_core::platesolve::synthetic::{project_field, synthetic_catalog, FieldOptions};
+    use tlstack_core::platesolve::{rotation_looking_at, SolveCamera};
+
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        fn next_f64(&mut self) -> f64 {
+            ((self.next_u64() >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+        }
+        fn next_normal(&mut self) -> f32 {
+            let u1 = self.next_f64().max(1e-300);
+            let u2 = self.next_f64();
+            ((-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()) as f32
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("tlstack_ps_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let in_dir = dir.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    let camera = SolveCamera {
+        width: 1200,
+        height: 800,
+        focal_px: 1000.0,
+        k1: -0.02,
+    };
+    let base_rot = rotation_looking_at(280.0, 40.0, 10.0);
+    let catalog = synthetic_catalog();
+    let mut paths = Vec::with_capacity(10);
+    let mut truths = Vec::with_capacity(10);
+
+    for k in 0..10usize {
+        let a = SIDEREAL_RATE_RAD_S * (30.0 * k as f64);
+        let (sa, ca) = a.sin_cos();
+        let rz = nalgebra::Matrix3::new(ca, -sa, 0.0, sa, ca, 0.0, 0.0, 0.0, 1.0);
+        let truth_k = rz * base_rot;
+        truths.push(truth_k);
+
+        let (w, h) = (camera.width as usize, camera.height as usize);
+        let mut rng = Rng(0x5053_0000 + k as u64);
+        let mut buf = vec![0.0_f32; w * h];
+        for px in &mut buf {
+            *px = 1000.0 + 20.0 * rng.next_normal();
+        }
+        if !empty_frames.contains(&k) {
+            let stars = project_field(
+                catalog,
+                &camera,
+                &truth_k,
+                &FieldOptions {
+                    centroid_sigma_px: 0.0,
+                    drop_fraction: 0.0,
+                    extra_fraction: 0.0,
+                    max_stars: 600,
+                    mirror_x: false,
+                    seed: k as u64,
+                },
+            );
+            let max_flux = stars.iter().map(|s| s.flux).fold(0.0_f32, f32::max).max(1.0);
+            let inv_2s2 = 1.0_f32 / (2.0 * 1.3 * 1.3);
+            for s in &stars {
+                let amp = 50_000.0 * (s.flux / max_flux);
+                let cx = s.x;
+                let cy = s.y;
+                let x0 = (cx.floor() as i32 - 6).max(0) as usize;
+                let x1 = (cx.ceil() as i32 + 6).min(w as i32 - 1) as usize;
+                let y0 = (cy.floor() as i32 - 6).max(0) as usize;
+                let y1 = (cy.ceil() as i32 + 6).min(h as i32 - 1) as usize;
+                for y in y0..=y1 {
+                    let dy = y as f32 - cy;
+                    let row = y * w;
+                    for x in x0..=x1 {
+                        let dx = x as f32 - cx;
+                        buf[row + x] += amp * (-(dx * dx + dy * dy) * inv_2s2).exp();
+                    }
+                }
+            }
+        }
+        let mut img = LinearImage::new_zeroed(camera.width, camera.height);
+        for (i, &v) in buf.iter().enumerate() {
+            let u = v.clamp(0.0, 65535.0).round() as u16;
+            img.data[i * 3] = u;
+            img.data[i * 3 + 1] = u;
+            img.data[i * 3 + 2] = u;
+        }
+        let p = in_dir.join(format!("frame_{k:03}.png"));
+        save_image(&img, &p, OutputFormat::Png16, OutputGamma::Linear, 0.0).unwrap();
+
+        let extra = match time_override {
+            Some((idx, off)) if idx == k => off,
+            _ => 0,
+        };
+        let total = 21_i64 * 3600 + 30 * k as i64 + extra;
+        let day = 19 + total.div_euclid(86_400);
+        let rem = total.rem_euclid(86_400);
+        let dt = format!(
+            "2026:12:{day:02} {:02}:{:02}:{:02}",
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60
+        );
+        let mut writer = Writer::new();
+        let field = Field {
+            tag: Tag::DateTimeOriginal,
+            ifd_num: In::PRIMARY,
+            value: Value::Ascii(vec![dt.as_bytes().to_vec()]),
+        };
+        writer.push_field(&field);
+        let mut exif_buf = std::io::Cursor::new(Vec::new());
+        writer.write(&mut exif_buf, false).unwrap();
+        let exif_data = exif_buf.into_inner();
+        let mut crc = flate2::Crc::new();
+        crc.update(b"eXIf");
+        crc.update(&exif_data);
+        let mut png = std::fs::read(&p).unwrap();
+        let mut chunk = Vec::with_capacity(12 + exif_data.len());
+        chunk.extend_from_slice(&(exif_data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"eXIf");
+        chunk.extend_from_slice(&exif_data);
+        chunk.extend_from_slice(&crc.sum().to_be_bytes());
+        png.splice(33..33, chunk);
+        std::fs::write(&p, png).unwrap();
+        paths.push(p);
+    }
+    assert_eq!(
+        read_frame_meta(&paths[0]).unwrap().datetime_original.as_deref(),
+        Some("2026:12:19 21:00:00")
+    );
+    (dir, paths, truths)
+}
+
+fn plate_solve_test_config() -> StackConfig {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tlstack_core::catalog::StarCatalog;
+    use tlstack_core::compute::{ComputeMode, ComputeSettings};
+    use tlstack_core::exif::OpticsOverride;
+    use tlstack_core::pipeline::PlateSolveConfig;
+    use tlstack_core::platesolve::synthetic::synthetic_catalog;
+
+    StackConfig {
+        window_size: 3,
+        stride: 1,
+        edge_handling: EdgeHandling::FullWindowsOnly,
+        input_color: InputColorSpace::Linear,
+        compute: ComputeSettings {
+            compute_mode: ComputeMode::Cpu,
+            ..Default::default()
+        },
+        plate_solve: Some(PlateSolveConfig {
+            catalog: Arc::new(StarCatalog::open(&synthetic_catalog().directory, false).unwrap()),
+            optics: OpticsOverride {
+                focal_length_mm: Some(5.0),
+                pixel_pitch_um: Some(5.0),
+            },
+            budget: Duration::from_secs(10),
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn every_window_gets_a_solution() {
+    use tlstack_core::platesolve::rotation_angle_deg;
+
+    let (dir, paths, truths) = plate_solve_sequence("all_ok", &[], None);
+    let out = dir.join("out");
+    let cfg = plate_solve_test_config();
+    let report = process_sequence(&paths, &out, None, &[], &[], &cfg, None, |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(report.plate_solutions.len(), 8);
+    assert!(report.stage_timings.plate_solve_secs > 0.0);
+    for (i, ws) in report.plate_solutions.iter().enumerate() {
+        assert_eq!(ws.output_index, i);
+        let sol = ws.result.as_ref().expect("window should solve");
+        assert_eq!(sol.hinted, i > 0, "window {i} hinted={}", sol.hinted);
+        let err = rotation_angle_deg(&truths[i + 1], &sol.rotation_matrix());
+        assert!(err < 0.1, "window {i} rotation err={err:.4} deg");
+        assert!(sol.fit_px < 1.0, "window {i} fit_px={:.4}", sol.fit_px);
+    }
+}
+
+#[test]
+fn hint_failure_falls_back_to_blind() {
+    let (dir, paths, _) = plate_solve_sequence("gap", &[], Some((5, 7200)));
+    let out = dir.join("out");
+    let cfg = plate_solve_test_config();
+    let report = process_sequence(&paths, &out, None, &[], &[], &cfg, None, |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(report.plate_solutions.len(), 8);
+    // Frame 5 is the centre of window output_index 4 (window frames 4, 5, 6).
+    let sol = report.plate_solutions[4].result.as_ref().expect("window 4 should solve blind");
+    assert!(!sol.hinted, "window centred on frame 5 must fall back to blind");
+}
+
+#[test]
+fn cloudy_window_does_not_stop_the_run() {
+    let (dir, paths, _) = plate_solve_sequence("cloudy", &[3, 4, 5], None);
+    let out = dir.join("out");
+    let cfg = plate_solve_test_config();
+    let report = process_sequence(&paths, &out, None, &[], &[], &cfg, None, |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(report.output_frames, 8);
+    assert_eq!(report.plate_solutions.len(), 8);
+    // Window centred on frame 4 is output_index 3.
+    assert!(report.plate_solutions[3].result.is_err());
+    let last_err = report
+        .plate_solutions
+        .iter()
+        .rposition(|ws| ws.result.is_err())
+        .unwrap();
+    let first_ok_after = report.plate_solutions[last_err + 1..]
+        .iter()
+        .find_map(|ws| ws.result.as_ref().ok())
+        .expect("at least one window after clouds should solve");
+    assert!(!first_ok_after.hinted, "first ok after error must not be hinted");
+}
+
+#[test]
+fn plate_solve_report_serialises() {
+    let (dir, paths, _) = plate_solve_sequence("serde", &[], None);
+    let out = dir.join("out");
+    let cfg = plate_solve_test_config();
+    let report = process_sequence(&paths, &out, None, &[], &[], &cfg, None, |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let json = serde_json::to_string(&report.plate_solutions).unwrap();
+    assert!(json.contains("\"center_ra_deg\""));
+}
