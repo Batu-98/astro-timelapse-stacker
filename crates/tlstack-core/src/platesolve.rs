@@ -44,6 +44,8 @@ const LENS_REFITS: usize = 4;
 const K1_MIN_MATCHES: usize = 60;
 /// Largest plausible |k1| (normalised division model); larger fits are rejected.
 const K1_MAX: f64 = 0.5;
+/// Largest principal-point shift a lens refit may report, as a fraction of the shorter image side.
+const PP_MAX_SHIFT_FRACTION: f64 = 0.05;
 const MIN_CROP_STARS: usize = 6;
 const REASON_TOO_FEW: &str = "Too few stars in the usable sky area.";
 const REASON_TIMEOUT: &str = "The pattern search ran out of time.";
@@ -58,11 +60,20 @@ pub struct SolveCamera {
     pub height: u32,
     pub focal_px: f64,
     pub k1: f64,
+    /// Principal-point shift from the image centre, in pixels (x right, y down).
+    pub pp_shift: (f64, f64),
 }
 
 impl SolveCamera {
-    pub fn principal_point(&self) -> (f64, f64) {
+    /// Pixel centre of the image (independent of the principal-point shift).
+    pub fn image_center(&self) -> (f64, f64) {
         ((self.width as f64 - 1.0) * 0.5, (self.height as f64 - 1.0) * 0.5)
+    }
+
+    /// Principal point: the image centre plus `pp_shift`; the centre of the distortion model.
+    pub fn principal_point(&self) -> (f64, f64) {
+        let (cx, cy) = self.image_center();
+        (cx + self.pp_shift.0, cy + self.pp_shift.1)
     }
 
     /// Unit ray of pixel `(x, y)`.
@@ -311,7 +322,7 @@ pub(crate) fn pattern_zone(
     if camera.width == 0 || camera.height == 0 {
         return vec![false; n];
     }
-    let (cx, cy) = camera.principal_point();
+    let (cx, cy) = camera.image_center();
     let max_r = ZONE * (camera.width as f64).hypot(camera.height as f64) * 0.5;
     let min_dist_px = HORIZON_DEG.to_radians() * camera.focal_px;
 
@@ -438,7 +449,7 @@ pub fn central_crop(camera: &SolveCamera) -> Region {
         .clamp(0.0, long);
     let width = ((size * w as f64 / long).round_ties_even() as u32).min(w);
     let height = ((size * h as f64 / long).round_ties_even() as u32).min(h);
-    let (px, py) = camera.principal_point();
+    let (px, py) = camera.image_center();
     let x = (px - width as f64 * 0.5)
         .round_ties_even()
         .clamp(0.0, (w - width) as f64) as u32;
@@ -546,6 +557,8 @@ pub struct PlateSolution {
     pub rotation: [[f64; 3]; 3],
     pub focal_px: f64,
     pub k1: f64,
+    /// Principal-point shift from the image centre in pixels (x right, y down).
+    pub pp_shift_px: (f64, f64),
     pub center_ra_deg: f64,
     pub center_dec_deg: f64,
     pub roll_deg: f64,
@@ -798,69 +811,169 @@ fn refine(
     (cur_r, cur)
 }
 
-/// Least-squares lens fit from the matches of a rotation: focal length and radial distortion.
+/// Lens fit from the matches of a rotation: focal length, radial distortion and principal-point
+/// shift, with a small rotation correction.
 ///
-/// For a catalog star in the camera frame q = Rᵀ·s, its gnomonic coordinates are p = q.xy / q.z.
-/// The camera's division model (`SolveCamera::ray`) maps the measured offset d from the
-/// principal point to p = (d/f) / (1 + k1·w) with w = |d|²/f², so d = f·p + f·k1·w·p exactly.
-/// With w taken at the current focal length this is linear in (f, f·k1); repeated refits
-/// converge as f settles.
-/// With fewer than `K1_MIN_MATCHES` matches only f is fitted and `k1` is kept. None when the
-/// matches cannot determine the lens or the result is implausible.
+/// For a catalog star in the camera frame q = Rᵀ·s its gnomonic coordinates are p = q.xy / q.z,
+/// and the camera's division model (`SolveCamera::ray`) maps the measured offset d = x − c − s
+/// from the principal point (image centre c plus shift s) to p = (d/f) / (1 + k1·w), w = |d|²/f².
+///
+/// A principal-point shift is, to first order, the same as a small rotation, so the shift is
+/// only identifiable through the distortion and must be fitted jointly with the rotation:
+/// with at least `K1_MIN_MATCHES` matches, Gauss-Newton on the pixel residuals over
+/// (small rotation, f, k1, sx, sy). If that fails or gives an implausible lens, the linear fit
+/// of (f, f·k1) at the current shift and rotation is used (x − c − s = f·p + f·k1·w·p, with w at
+/// the current lens); with fewer matches only f is fitted. Returns the new camera and rotation;
+/// None when the matches cannot determine the lens.
 fn refit_lens(
     panel: &Panel<'_>,
     rot: &Matrix3<f64>,
     sc: &Score,
     catalog: &StarCatalog,
     epoch: Option<f64>,
-) -> Option<(f64, f64)> {
+) -> Option<(SolveCamera, Matrix3<f64>)> {
     if sc.matches < MIN_MATCHES {
         return None;
     }
-    let (cx, cy) = panel.camera.principal_point();
+    let cam = panel.camera;
+    let (cx, cy) = cam.principal_point();
     let rt = rot.transpose();
-    let f_cur = panel.camera.focal_px;
-    // Normal equations of d = a·p + b·w·p (a = f, b = f·k1).
-    let (mut s11, mut s12, mut s22, mut t1, mut t2) = (0.0_f64, 0.0, 0.0, 0.0, 0.0);
-    let mut sw_pp: Vec<(f64, f64, f64)> = Vec::with_capacity(sc.star_idx.len());
+    let f_cur = cam.focal_px;
+    // Per match: camera-frame catalog vector q, pixel (x, y), and w at the current lens.
+    let mut rows: Vec<(Vector3<f64>, f64, f64, f64)> = Vec::with_capacity(sc.star_idx.len());
     for (&si, &ci) in sc.star_idx.iter().zip(sc.cat_idx.iter()) {
         let q = rt * Vector3::from(catalog.vector(ci, epoch));
         if q.z <= 1e-9 {
             continue;
         }
-        let (px, py) = (q.x / q.z, q.y / q.z);
-        let (dx, dy) = (panel.xs[si] - cx, panel.ys[si] - cy);
-        let w = (dx * dx + dy * dy) / (f_cur * f_cur);
-        let pp = px * px + py * py;
-        let dp = dx * px + dy * py;
-        s11 += pp;
-        s12 += w * pp;
-        s22 += w * w * pp;
-        t1 += dp;
-        t2 += w * dp;
-        sw_pp.push((w, pp, dp));
+        let (x, y) = (panel.xs[si], panel.ys[si]);
+        let (dx, dy) = (x - cx, y - cy);
+        rows.push((q, x, y, (dx * dx + dy * dy) / (f_cur * f_cur)));
     }
-    let focal_only = |k1: f64| {
-        // Fixed k1: d = f·(1 + k1·w)·p.
-        let den: f64 = sw_pp.iter().map(|&(w, pp, _)| (1.0 + k1 * w).powi(2) * pp).sum();
-        let num: f64 = sw_pp.iter().map(|&(w, _, dp)| (1.0 + k1 * w) * dp).sum();
-        let f = num / den;
-        (den > 0.0 && f.is_finite() && f > 0.0).then_some((f, k1))
+    let with = |focal_px: f64, k1: f64, pp_shift: (f64, f64)| SolveCamera {
+        focal_px,
+        k1,
+        pp_shift,
+        ..cam
+    };
+    let plausible = |c: &SolveCamera| {
+        let limit = PP_MAX_SHIFT_FRACTION * c.width.min(c.height) as f64;
+        c.focal_px.is_finite()
+            && c.focal_px > 0.0
+            && c.k1.is_finite()
+            && c.k1.abs() <= K1_MAX
+            && c.pp_shift.0.is_finite()
+            && c.pp_shift.1.is_finite()
+            && c.pp_shift.0.hypot(c.pp_shift.1) <= limit
+    };
+    // Linear fit at the current shift and rotation over the columns [p, w·p] (or [(1+k1·w)·p]).
+    let linear = |fit_k1: bool| -> Option<SolveCamera> {
+        let n = if fit_k1 { 2 } else { 1 };
+        let mut ata = nalgebra::DMatrix::<f64>::zeros(n, n);
+        let mut atb = nalgebra::DVector::<f64>::zeros(n);
+        for (q, x, y, w) in &rows {
+            let p = [q.x / q.z, q.y / q.z];
+            let d = [x - cx, y - cy];
+            for axis in 0..2 {
+                let a = if fit_k1 {
+                    [p[axis], w * p[axis]]
+                } else {
+                    [(1.0 + cam.k1 * w) * p[axis], 0.0]
+                };
+                for i in 0..n {
+                    atb[i] += a[i] * d[axis];
+                    for j in 0..n {
+                        ata[(i, j)] += a[i] * a[j];
+                    }
+                }
+            }
+        }
+        let x = ata.lu().solve(&atb)?;
+        let c = if fit_k1 {
+            with(x[0], x[1] / x[0], cam.pp_shift)
+        } else {
+            with(x[0], cam.k1, cam.pp_shift)
+        };
+        plausible(&c).then_some(c)
     };
     if sc.matches < K1_MIN_MATCHES {
-        return focal_only(panel.camera.k1);
+        return linear(false).map(|c| (c, *rot));
     }
-    let det = s11 * s22 - s12 * s12;
-    if det.is_nan() || det <= 1e-12 * s11 * s22 {
-        return focal_only(panel.camera.k1);
+    joint_lens_fit(&rows, &cam, rot)
+        .filter(|(c, _)| plausible(c))
+        .or_else(|| linear(true).map(|c| (c, *rot)))
+        .or_else(|| linear(false).map(|c| (c, *rot)))
+}
+
+/// Gauss-Newton over (small camera rotation ω, f, k1, sx, sy) on the pixel residuals of the
+/// matched pairs (q in the current camera frame, measured x, y), numeric Jacobian.
+/// The new rotation is R·Eᵀ with E = exp(ω), so the camera-frame vectors become E·q.
+fn joint_lens_fit(
+    rows: &[(Vector3<f64>, f64, f64, f64)],
+    cam: &SolveCamera,
+    rot: &Matrix3<f64>,
+) -> Option<(SolveCamera, Matrix3<f64>)> {
+    const PARAMS: usize = 7;
+    const ITERATIONS: usize = 12;
+    let camera_of = |p: &[f64; PARAMS]| SolveCamera {
+        focal_px: p[3],
+        k1: p[4],
+        pp_shift: (p[5], p[6]),
+        ..*cam
+    };
+    let residuals = |p: &[f64; PARAMS]| -> Option<Vec<f64>> {
+        let e = nalgebra::Rotation3::new(Vector3::new(p[0], p[1], p[2]));
+        let c = camera_of(p);
+        let mut out = Vec::with_capacity(rows.len() * 2);
+        for (q, x, y, _) in rows {
+            let v = e * q;
+            let (px, py) = c.project([v.x, v.y, v.z])?;
+            out.push(x - px);
+            out.push(y - py);
+        }
+        Some(out)
+    };
+    let sq = |r: &[f64]| r.iter().map(|v| v * v).sum::<f64>();
+    let mut p = [0.0, 0.0, 0.0, cam.focal_px, cam.k1, cam.pp_shift.0, cam.pp_shift.1];
+    let mut r0 = residuals(&p)?;
+    let mut cost = sq(&r0);
+    for _ in 0..ITERATIONS {
+        let mut j = nalgebra::DMatrix::<f64>::zeros(r0.len(), PARAMS);
+        for k in 0..PARAMS {
+            let h = match k {
+                0..=2 => 1e-7,
+                3 => 1e-4 * p[3],
+                4 => 1e-5,
+                _ => 1e-2,
+            };
+            let mut q = p;
+            q[k] += h;
+            let r1 = residuals(&q)?;
+            for i in 0..r0.len() {
+                j[(i, k)] = (r1[i] - r0[i]) / h;
+            }
+        }
+        let r = nalgebra::DVector::from_column_slice(&r0);
+        let step = (j.transpose() * &j).lu().solve(&(j.transpose() * &r))?;
+        let mut next = p;
+        for k in 0..PARAMS {
+            next[k] -= step[k];
+        }
+        let Some(r_next) = residuals(&next) else { break };
+        let next_cost = sq(&r_next);
+        if !next_cost.is_finite() || next_cost >= cost {
+            break;
+        }
+        let converged = cost - next_cost <= 1e-9 * cost;
+        p = next;
+        r0 = r_next;
+        cost = next_cost;
+        if converged {
+            break;
+        }
     }
-    let a = (t1 * s22 - t2 * s12) / det;
-    let b = (s11 * t2 - s12 * t1) / det;
-    let k1 = b / a;
-    if !(a.is_finite() && a > 0.0 && k1.is_finite() && k1.abs() <= K1_MAX) {
-        return focal_only(panel.camera.k1);
-    }
-    Some((a, k1))
+    let e = nalgebra::Rotation3::new(Vector3::new(p[0], p[1], p[2]));
+    Some((camera_of(&p), rot * e.matrix().transpose()))
 }
 
 /// RMS angular residual over all matches, in pixels at the camera's focal length.
@@ -899,8 +1012,8 @@ struct Refined {
     rms_px: f64,
 }
 
-/// Refine the rotation at the panel's lens, then refit focal length and k1 from all matches and
-/// refine again (spec §5.3 step 6), up to `LENS_REFITS` times while the RMS over all matches
+/// Refine the rotation at the panel's lens, then refit focal length, k1 and the principal-point
+/// shift from all matches (`refit_lens`) and refine again (spec §5.3 step 6), up to `LENS_REFITS` times while the RMS over all matches
 /// improves and the candidate is still accepted.
 #[allow(clippy::too_many_arguments)]
 fn refine_with_lens(
@@ -927,17 +1040,12 @@ fn refine_with_lens(
     };
     for _ in 0..LENS_REFITS {
         let cur_panel = Panel::build(best.camera, xs, ys, radius_px, zone);
-        let Some((f_new, k1_new)) = refit_lens(&cur_panel, &best.rot, &best.score, catalog, epoch)
+        let Some((cam, rot_new)) = refit_lens(&cur_panel, &best.rot, &best.score, catalog, epoch)
         else {
             break;
         };
-        let cam = SolveCamera {
-            focal_px: f_new,
-            k1: k1_new,
-            ..best.camera
-        };
         let p = Panel::build(cam, xs, ys, radius_px, zone);
-        let (r, sc) = refine(&p, &best.rot, given, catalog, epoch);
+        let (r, sc) = refine(&p, &rot_new, given, catalog, epoch);
         let (fit, p95) = fit_and_p95(&p, &r, &sc.star_idx, &sc.cat_idx, catalog, epoch);
         let rms = rms_all_px(&p, &r, &sc, catalog, epoch);
         if !(accept(sc.matches, sc.odds, fit) && rms < best.rms_px) {
@@ -1016,7 +1124,10 @@ fn build_solution(
     state: &SolveState,
 ) -> PlateSolution {
     let z = rot * Vector3::new(0.0, 0.0, 1.0);
-    let (center_ra_deg, center_dec_deg) = vector_to_radec([z.x, z.y, z.z]);
+    // Centre of the image, which differs from the optical axis when the principal point is shifted.
+    let (icx, icy) = cam.image_center();
+    let center = rot * Vector3::from(cam.ray(icx, icy));
+    let (center_ra_deg, center_dec_deg) = vector_to_radec([center.x, center.y, center.z]);
     let up = rot * Vector3::new(0.0, -1.0, 0.0);
     let (n, e) = north_east(center_ra_deg, center_dec_deg, z);
     let raw_roll = up.dot(&e).atan2(up.dot(&n)).to_degrees();
@@ -1038,6 +1149,7 @@ fn build_solution(
         rotation,
         focal_px: cam.focal_px,
         k1: cam.k1,
+        pp_shift_px: cam.pp_shift,
         center_ra_deg,
         center_dec_deg,
         roll_deg,
@@ -1077,6 +1189,7 @@ fn blind_pass(
         height: input.height,
         focal_px: f,
         k1: 0.0,
+        pp_shift: (0.0, 0.0),
     };
     let zone = pattern_zone(xs, ys, &camera, input.mask);
     let zone_count = zone.iter().filter(|&&ok| ok).count();
@@ -1241,6 +1354,7 @@ pub fn solve(
             height: input.height,
             focal_px: f0,
             k1: 0.0,
+            pp_shift: (0.0, 0.0),
         };
         let zone = pattern_zone(&xs, &ys, &camera, input.mask);
         let panel = Panel::build(camera, &xs, &ys, &radius_px, &zone);
@@ -1380,6 +1494,7 @@ mod tests {
                 height: 4000,
                 focal_px: 4040.0,
                 k1,
+                pp_shift: (0.0, 0.0),
             };
             let (cx, cy) = cam.principal_point();
             let center_ray = cam.ray(cx, cy);
@@ -1504,6 +1619,7 @@ mod tests {
             height: 4000,
             focal_px: 4040.0,
             k1: 0.0,
+            pp_shift: (0.0, 0.0),
         };
         assert_eq!(
             central_crop(&cam),
@@ -1520,6 +1636,7 @@ mod tests {
             height: 4000,
             focal_px: 30_000.0,
             k1: 0.0,
+            pp_shift: (0.0, 0.0),
         };
         assert_eq!(
             central_crop(&long_cam),
@@ -1539,6 +1656,7 @@ mod tests {
             height: 4000,
             focal_px: 4040.0,
             k1: 0.0,
+            pp_shift: (0.0, 0.0),
         };
         let mut alpha = vec![1.0_f32; 6000 * 4000];
         for y in 2400..4000 {
@@ -1654,6 +1772,7 @@ mod tests {
             height: 4000,
             focal_px: focal_px(focal_mm, 5.94),
             k1: 0.0,
+            pp_shift: (0.0, 0.0),
         }
     }
 
@@ -1827,6 +1946,33 @@ mod tests {
     }
 
     #[test]
+    fn recovers_principal_point_shift() {
+        let cat = synthetic::synthetic_catalog();
+        let cam = SolveCamera {
+            k1: -0.05,
+            pp_shift: (20.0, -15.0),
+            ..common_cam(24.0)
+        };
+        let truth = rotation_looking_at(280.0, 35.0, 20.0);
+        let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());
+        let input = SolveInput {
+            stars: &stars,
+            width: cam.width,
+            height: cam.height,
+            mask: None,
+            focal_px: Some(cam.focal_px),
+            pitch_um: Some(5.94),
+            epoch: None,
+        };
+        let sol = solve(&input, cat, &SolveOptions::default()).unwrap();
+        let (sx, sy) = sol.pp_shift_px;
+        assert!((sx - 20.0).abs() < 1.5 && (sy + 15.0).abs() < 1.5, "shift ({sx}, {sy})");
+        assert!((sol.k1 - cam.k1).abs() < 0.005, "k1 {}", sol.k1);
+        assert!(sol.residual_p95_px < 1.5, "p95 {}", sol.residual_p95_px);
+        assert!(rotation_angle_deg(&truth, &sol.rotation_matrix()) < 0.05);
+    }
+
+    #[test]
     fn solves_without_focal_length() {
         let cat = synthetic::synthetic_catalog();
         let cam = SolveCamera {
@@ -1834,6 +1980,7 @@ mod tests {
             height: 3648,
             focal_px: focal_px(35.0, 6.55),
             k1: 0.0,
+            pp_shift: (0.0, 0.0),
         };
         let truth = rotation_looking_at(280.0, 35.0, 20.0);
         let stars = synthetic::project_field(cat, &cam, &truth, &synthetic::FieldOptions::default());

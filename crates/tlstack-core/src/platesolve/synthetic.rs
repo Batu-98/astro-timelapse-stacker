@@ -210,6 +210,7 @@ mod tests {
             height: 4000,
             focal_px: focal_px(24.0, 5.94),
             k1: 0.0,
+            pp_shift: (0.0, 0.0),
         };
         let rot = rotation_looking_at(90.0, 20.0, 0.0);
         let stars = project_field(cat1, &cam, &rot, &FieldOptions::default());

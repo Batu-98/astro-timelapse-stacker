@@ -109,19 +109,28 @@ fn tl01_residual_map() {
     use nalgebra::Vector3;
     use tlstack_core::platesolve::SolveCamera;
     let Some(catalog) = catalog() else { return };
-    let dir = repo_tests_dir("TL01");
-    let Ok(frames) = discover_frames_in_dir(&dir) else { return };
-    let middle = &frames[frames.len() / 2];
+    // TLSTACK_RESIDUAL_FRAME picks another frame; default is the TL01 middle frame.
+    let middle = match std::env::var("TLSTACK_RESIDUAL_FRAME") {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => {
+            let Ok(frames) = discover_frames_in_dir(&repo_tests_dir("TL01")) else { return };
+            frames[frames.len() / 2].clone()
+        }
+    };
+    let middle = &middle;
     let sol = solve_frame(middle, &catalog, &OpticsOverride::default(), FocalSweep::Auto)
         .expect("solves");
     let img = load_linear(middle);
     let stars = detect_for_solve(&img, None);
-    let cam = SolveCamera { width: img.width, height: img.height, focal_px: sol.focal_px, k1: sol.k1 };
+    let cam = SolveCamera { width: img.width, height: img.height, focal_px: sol.focal_px, k1: sol.k1, pp_shift: sol.pp_shift_px };
     let r = sol.rotation_matrix();
     let (cx, cy) = cam.principal_point();
     let half_diag = (img.width as f64).hypot(img.height as f64) / 2.0;
+    let mut pairs: Vec<(f64, f64, [f64; 3])> = Vec::new();
     let mut rows = [(0.0f64, 0.0f64, 0.0f64, 0usize); 8];
     let mut rings = [(0.0f64, 0.0f64, 0usize); 6];
+    // 4x4 grid: sum dx, sum dy, sum radial, sum tangential, count.
+    let mut grid = [[(0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize); 4]; 4];
     for s in stars.iter().take(400) {
         let (x, y) = (s.x as f64, s.y as f64);
         let sky = r * Vector3::from(cam.ray(x, y));
@@ -131,6 +140,7 @@ fn tl01_residual_map() {
         let q = r.transpose() * Vector3::from(catalog.vector(j, None));
         let Some((px, py)) = cam.project([q.x, q.y, q.z]) else { continue };
         let (dx, dy) = (x - px, y - py);
+        pairs.push((x, y, [q.x, q.y, q.z]));
         let row = ((y / img.height as f64) * 8.0).min(7.0) as usize;
         rows[row].0 += dx;
         rows[row].1 += dy;
@@ -142,6 +152,29 @@ fn tl01_residual_map() {
         rings[ring].0 += radial;
         rings[ring].1 += dx * dx + dy * dy;
         rings[ring].2 += 1;
+        let (gx, gy) = (
+            ((x / img.width as f64) * 4.0).min(3.0) as usize,
+            ((y / img.height as f64) * 4.0).min(3.0) as usize,
+        );
+        let rn = (x - cx).hypot(y - cy).max(1.0);
+        let tangential = (-(y - cy) * dx + (x - cx) * dy) / rn;
+        let g = &mut grid[gy][gx];
+        g.0 += dx;
+        g.1 += dy;
+        g.2 += radial;
+        g.3 += tangential;
+        g.4 += 1;
+    }
+    lens_model_experiment(&pairs, &cam);
+    for (gy, row) in grid.iter().enumerate() {
+        let line: Vec<String> = row
+            .iter()
+            .map(|(sx, sy, sr, st, n)| {
+                let n = (*n).max(1) as f64;
+                format!("({:+.1},{:+.1} r{:+.1} t{:+.1})", sx / n, sy / n, sr / n, st / n)
+            })
+            .collect();
+        eprintln!("grid {gy}: {}", line.join(" "));
     }
     for (i, (sx, sy, ss, n)) in rows.iter().enumerate() {
         if *n > 0 {
@@ -215,4 +248,69 @@ fn tl01_stacked_windows_solve() {
     );
     assert_eq!(p95.len(), report.plate_solutions.len(), "every window solves");
     assert!(median(&mut p95) < 2.0, "median P95 {}", median(&mut p95));
+}
+
+/// Diagnostic: refit small rotation, focal, k1 (and optionally a principal-point shift) to the
+/// matched pairs by Gauss-Newton with a numeric Jacobian; prints RMS and P95 for both models.
+fn lens_model_experiment(
+    pairs: &[(f64, f64, [f64; 3])],
+    cam: &tlstack_core::platesolve::SolveCamera,
+) {
+    use nalgebra::{DMatrix, DVector, Rotation3, Vector3};
+    let residuals = |p: &[f64; 8]| -> Option<Vec<f64>> {
+        let rot = Rotation3::new(Vector3::new(p[0], p[1], p[2]));
+        let c = tlstack_core::platesolve::SolveCamera { focal_px: p[3], k1: p[4], ..*cam };
+        let mut out = Vec::with_capacity(pairs.len() * 2);
+        for (x, y, q) in pairs {
+            let v = rot * Vector3::from(*q);
+            let (px, py) = c.project([v.x, v.y, v.z])?;
+            // Extra r^4 term about the (shifted) principal point: approximates k2.
+            let (cx0, cy0) = c.principal_point();
+            let (ex, ey) = (px - cx0, py - cy0);
+            let r4 = ((ex * ex + ey * ey) / (p[3] * p[3])).powi(2);
+            let s = 1.0 + p[7] * r4;
+            out.push(x - (cx0 + ex * s + p[5]));
+            out.push(y - (cy0 + ey * s + p[6]));
+        }
+        Some(out)
+    };
+    let stats = |r: &[f64]| {
+        let mut d: Vec<f64> = r.chunks(2).map(|c| c[0].hypot(c[1])).collect();
+        let rms = (d.iter().map(|v| v * v).sum::<f64>() / d.len() as f64).sqrt();
+        d.sort_by(f64::total_cmp);
+        (rms, d[((d.len() as f64 * 0.95) as usize).min(d.len() - 1)])
+    };
+    for (free_pp, free_k2) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut p = [0.0, 0.0, 0.0, cam.focal_px, cam.k1, 0.0, 0.0, 0.0];
+        let idx: Vec<usize> = (0..5)
+            .chain(if free_pp { vec![5, 6] } else { vec![] })
+            .chain(if free_k2 { vec![7] } else { vec![] })
+            .collect();
+        let n_free = idx.len();
+        for _ in 0..15 {
+            let Some(r0) = residuals(&p) else { break };
+            let mut j = DMatrix::<f64>::zeros(r0.len(), n_free);
+            for (col, &k) in idx.iter().enumerate() {
+                let h = match k { 3 => 1e-3 * p[3], 5 | 6 => 0.1, 7 => 1e-4, _ => 1e-6 };
+                let mut q = p;
+                q[k] += h;
+                let Some(r1) = residuals(&q) else { return };
+                for i in 0..r0.len() {
+                    j[(i, col)] = (r1[i] - r0[i]) / h;
+                }
+            }
+            let r = DVector::from_vec(r0);
+            let Some(step) = (j.transpose() * &j).lu().solve(&(j.transpose() * &r)) else { break };
+            for (col, &k) in idx.iter().enumerate() {
+                p[k] -= step[col];
+            }
+        }
+        if let Some(r) = residuals(&p) {
+            let (rms, p95) = stats(&r);
+            eprintln!(
+                "model pp={free_pp:<5} k2={free_k2:<5}: n {} rms {rms:.2} p95 {p95:.2} focal {:.1} k1 {:+.4} k2 {:+.4} pp ({:+.1}, {:+.1})",
+                pairs.len(), p[3], p[4], p[7], p[5], p[6]
+            );
+        }
+    }
 }

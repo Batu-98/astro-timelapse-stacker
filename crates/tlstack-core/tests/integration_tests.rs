@@ -3321,6 +3321,7 @@ fn plate_solve_sequence(
         height: 800,
         focal_px: 1000.0,
         k1: -0.02,
+        pp_shift: (0.0, 0.0),
     };
     let base_rot = rotation_looking_at(280.0, 40.0, 10.0);
     let catalog = synthetic_catalog();
