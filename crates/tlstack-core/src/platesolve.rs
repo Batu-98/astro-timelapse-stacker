@@ -540,6 +540,9 @@ pub struct SolveOptions {
     pub budget: Duration,
     pub focal_sweep: FocalSweep,
     pub hint: Option<Matrix3<f64>>,
+    /// Lens to start a hinted solve from, `(k1, pp_shift)`, usually the previous window's
+    /// solution; `None` starts from `k1 = 0` and no shift.
+    pub hint_lens: Option<(f64, (f64, f64))>,
 }
 
 impl Default for SolveOptions {
@@ -548,6 +551,7 @@ impl Default for SolveOptions {
             budget: Duration::from_secs_f64(BUDGET_SECONDS),
             focal_sweep: FocalSweep::Auto,
             hint: None,
+            hint_lens: None,
         }
     }
 }
@@ -1349,12 +1353,13 @@ pub fn solve(
         .collect();
 
     if let Some(hint) = opts.hint {
+        let (k1, pp_shift) = opts.hint_lens.unwrap_or((0.0, (0.0, 0.0)));
         let camera = SolveCamera {
             width: input.width,
             height: input.height,
             focal_px: f0,
-            k1: 0.0,
-            pp_shift: (0.0, 0.0),
+            k1,
+            pp_shift,
         };
         let zone = pattern_zone(&xs, &ys, &camera, input.mask);
         let panel = Panel::build(camera, &xs, &ys, &radius_px, &zone);
@@ -2118,6 +2123,7 @@ mod tests {
             budget: Duration::from_secs(3),
             focal_sweep: FocalSweep::Off,
             hint: None,
+            hint_lens: None,
         };
         let accepted: usize = (0..200_u64)
             .into_par_iter()

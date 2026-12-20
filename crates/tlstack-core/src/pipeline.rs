@@ -156,18 +156,18 @@ fn solve_window(
         let (t_prev, t_cur) = ((*prev_time)?, time_s?);
         let dt = t_cur - t_prev;
         if dt > 0.0 && dt <= MAX_HINT_GAP_S {
-            Some((prev.focal_px, rz(SIDEREAL_RATE_RAD_S * dt) * prev.rotation_matrix()))
+            Some((prev.clone(), rz(SIDEREAL_RATE_RAD_S * dt) * prev.rotation_matrix()))
         } else {
             None
         }
     });
-    let hinted_ok = hint_attempt.and_then(|(prev_focal, hint)| {
+    let hinted_ok = hint_attempt.and_then(|(prev, hint)| {
         let input = SolveInput {
             stars: &stars,
             width: stacked.width,
             height: stacked.height,
             mask,
-            focal_px: Some(prev_focal),
+            focal_px: Some(prev.focal_px),
             pitch_um: pitch,
             epoch: None,
         };
@@ -175,6 +175,7 @@ fn solve_window(
             budget: ps.budget,
             focal_sweep: FocalSweep::Off,
             hint: Some(hint),
+            hint_lens: Some((prev.k1, prev.pp_shift_px)),
         };
         solve(&input, &ps.catalog, &opts).ok()
     });
@@ -194,6 +195,7 @@ fn solve_window(
                 budget: ps.budget,
                 focal_sweep: FocalSweep::Auto,
                 hint: None,
+                hint_lens: None,
             };
             solve(&input, &ps.catalog, &opts)
         }
