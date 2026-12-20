@@ -303,8 +303,11 @@ catalog-match residual over all matches of the accepted solution.
   from frame index 10. The spec's "narrow end" is therefore tested on the two 15 s frames.
   The eight 60-90 s frames are untracked trails of 35-55 px at 50 mm: they are tried and
   reported only (7 solve, P95 1.1-12.8 px; one does not solve).
-- **z6_kartal starts with 5 setup frames** (ISO 6400, minutes apart, re-aimed); windows that
-  include them do not stack cleanly and do not solve. The timelapse starts at index 5.
+- **z6_kartal starts with 5 setup frames** (ISO 6400, minutes apart). Solved one by one they
+  all solve (P95 0.91-1.27 px) but at different pointings, up to 1.5 h in RA and 11° in Dec
+  apart, so the camera was re-aimed between them. The two windows centred on SHZ_6226 and
+  SHZ_6227 mix those pointings and did not solve; the one centred on SHZ_6228 did (P95 1.40
+  px). The timelapse (10 s cadence, fixed pointing) starts at index 5, where the test starts.
 - **Canon 6D focal length:** the sweep and the manual `--focal-length 35` solve refit to the
   same focal length to 0.0 % (5,571.3 px = 36.45 mm at the sensor table's 6.54 µm), 4.1 %
   above the nominal 35 mm. The acceptance compares the sweep with the manual solve's refit
@@ -312,10 +315,14 @@ catalog-match residual over all matches of the accepted solution.
 
 ### 8.3 Deviations from §5.3 and the plan
 
-1. **Lens refit (spec §5.3 step 6), added because the real data needed it.** After a candidate
-   is accepted, the solver refits the lens from all matches and refines again, keeping the
-   result only while the RMS over all matches improves and the candidate still passes the
-   acceptance test:
+1. **Lens refit (spec §5.3 step 6), added because the real data needed it.** In a blind solve
+   the refit runs only after a candidate passed the acceptance test at a fixed lens; in a
+   hinted solve it runs on the hint's matches before any acceptance check, and only its result
+   is accepted or rejected (it needs at least 60 matches to fit `k1` and the shift; the
+   "hint far off does not verify" test covers a wrong hint). The 1,000-field false-solve test
+   covers the blind path only. The solver refits the lens from all matches and refines again,
+   keeping the result only while the RMS over all matches improves and the candidate still
+   passes the acceptance test:
    - focal length and `k1` (division model) by linear least squares; `k1` only with at least
      60 matches (with 20 matches it absorbed a focal error), `|k1| ≤ 0.5`;
    - **principal point:** a shift from the image centre is, to first order, a rotation, so it
@@ -350,5 +357,8 @@ catalog-match residual over all matches of the accepted solution.
 
 - The in-app download against the real `catalog-v1` release (not published yet; the download
   code is tested against local servers and reports a missing release clearly).
-- Solving with a SkyMask in the real sequences above (none of the tested frames had ground in
-  the solved area; the mask path is covered by the synthetic tests).
+- Solving with a SkyMask on real frames: all real tests ran without a mask, and whether their
+  frames contain ground was checked only for z6_kartal (none). The mask path is covered by the
+  synthetic tests.
+- A 50 mm timelapse: the only 50 mm data are the ten Z6_topuklu test shots (§8.2).
+- False solves of hinted solves against the real catalog (§8.3.1).

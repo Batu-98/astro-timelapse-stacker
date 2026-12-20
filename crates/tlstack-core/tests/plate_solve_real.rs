@@ -330,8 +330,9 @@ const CANON_6D: &str = r"C:\Astro\2026-11-08_Gonen\D6-raw";
 /// Z6_topuklu starts with 10 frames at 50 mm (test shots, 15-90 s, minutes apart); the timelapse
 /// itself is at 24 mm from this index on.
 const TOPUKLU_50MM_FRAMES: usize = 10;
-/// z6_kartal starts with 5 setup frames (ISO 6400, minutes apart, re-aimed); the timelapse
-/// (10 s cadence) starts at this index.
+/// z6_kartal starts with 5 setup frames (ISO 6400, minutes apart, each at a different pointing:
+/// they solve one by one, but windows mixing them do not stack); the timelapse (10 s cadence)
+/// starts at this index.
 const KARTAL_SETUP_FRAMES: usize = 5;
 const WINDOW: usize = 5;
 const CONSECUTIVE_WINDOWS: usize = 20;
