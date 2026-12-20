@@ -262,3 +262,93 @@ From roadmap §9, made specific:
   (each recorded where decided).
 - `BP−RP` → temperature relation and black-body → sRGB table (cite the source used).
 - Exact CLI flag names and JSON field names, following the existing CLI style.
+
+## 8. As implemented (v0.6.0, measured 2026-12-21)
+
+Machine: Intel Core i5-14600K, 64 GB, RTX 4070 (the solver runs on the CPU), Windows 11,
+rustc 1.100.1, `--release`. Catalog: AstroMosaic R8 `dr4-g10-1` (474,790 stars, 13 MB).
+Commands: `TLSTACK_STAR_CATALOG=<catalog> cargo test --release -p tlstack-core --test
+plate_solve_real -- --ignored --nocapture --test-threads=1` (all `#[ignore]`; each test skips
+when its data folder is absent).
+
+### 8.1 Real-data acceptance
+
+Windows are 5-frame stacks (stride 1) solved by the pipeline: window 0 blind, the rest hinted
+from the previous window (falling back to blind). P95 is the 95th percentile of the
+catalog-match residual over all matches of the accepted solution.
+
+| Sequence | Frames used | Solved | Median P95 | Median fit | Blind (window 0) | Median hinted |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `tests/TL01` (D5300, 24 mm) | all 20 | 16/16 | 0.59 px | 0.29 px | 21 ms | 8 ms |
+| `z6_kartal` (Z6 II, Sigma 24-35 at 24 mm, 73.6° × 52.9°) | 24 from index 5 | 20/20 | 0.64 px | 0.61 px | 24 ms | 18 ms |
+| `Z6_topuklu` 24 mm timelapse | 24 from index 10 | 20/20 | 1.17 px | 0.53 px | 17 ms | 17 ms |
+| `Z6_topuklu` 50 mm frames (single frames, blind) | 2 at 15 s | 2/2 | 1.00, 1.05 px | — | 14-17 ms | — |
+| `D6-raw` (Canon 6D, no EXIF focal), `--focal-length 35` | window 0 | 1/1 | 1.33 px | 0.74 px | 28 ms | — |
+| `D6-raw`, blind with the focal sweep | window 0 | 1/1 | 1.33 px | 0.74 px | 1,022 ms (691 candidates) | — |
+
+- **Median blind solve** over the five blind cases (TL01, kartal, topuklu, 6D manual, 6D sweep):
+  **28 ms** (target < 3 s); the slowest is the 6D focal sweep at 1.0 s (target max 10 s).
+- **Every hinted solve** was under 1 s (max 32 ms).
+- **False solves:** 1,000 random star fields (150-1,000 stars with a realistic brightness
+  spread, 6048 × 4024, at 14/24/35/50 mm, blind with the focal sweep, full 10 s budget,
+  `real_catalog_random_fields_never_accepted`): **0 accepted**, 3,537,247 candidates verified,
+  292 s with the fields in parallel. The synthetic-catalog test (200 fields) also accepts none.
+- **Plate solve off** (default): output bit-identical to v0.5.3
+  (`plate_solve_off_is_bit_identical`, hashes recorded before the pipeline change).
+
+### 8.2 Data-set notes found during acceptance
+
+- **Z6_topuklu is two shoots.** Only its first 10 frames are 50 mm (EXIF), and they are test
+  shots at 15-90 s, minutes apart, not a timelapse; the timelapse is 24 mm, 8 s, 10 s cadence,
+  from frame index 10. The spec's "narrow end" is therefore tested on the two 15 s frames.
+  The eight 60-90 s frames are untracked trails of 35-55 px at 50 mm: they are tried and
+  reported only (7 solve, P95 1.1-12.8 px; one does not solve).
+- **z6_kartal starts with 5 setup frames** (ISO 6400, minutes apart, re-aimed); windows that
+  include them do not stack cleanly and do not solve. The timelapse starts at index 5.
+- **Canon 6D focal length:** the sweep and the manual `--focal-length 35` solve refit to the
+  same focal length to 0.0 % (5,571.3 px = 36.45 mm at the sensor table's 6.54 µm), 4.1 %
+  above the nominal 35 mm. The acceptance compares the sweep with the manual solve's refit
+  (within 1 %), not with the nominal 35 mm (maintainer's decision, 2026-12-21).
+
+### 8.3 Deviations from §5.3 and the plan
+
+1. **Lens refit (spec §5.3 step 6), added because the real data needed it.** After a candidate
+   is accepted, the solver refits the lens from all matches and refines again, keeping the
+   result only while the RMS over all matches improves and the candidate still passes the
+   acceptance test:
+   - focal length and `k1` (division model) by linear least squares; `k1` only with at least
+     60 matches (with 20 matches it absorbed a focal error), `|k1| ≤ 0.5`;
+   - **principal point:** a shift from the image centre is, to first order, a rotation, so it
+     is fitted jointly with a small rotation by Gauss-Newton over (rotation, f, k1, sx, sy),
+     with at least 60 matches and a shift of at most 5 % of the shorter side. It was the
+     largest single gain (maintainer's decision, 2026-12-21): single-frame P95 TL01 1.83 →
+     0.60, Z6 50 mm 1.91 → 1.00, Z6 24 mm kartal 4.88 → 0.69, Canon 6D 1.65 → 1.44 px. A
+     shift of 19-45 px was fitted on every camera. A `k2` term was tried and gave nothing.
+   - The reported centre RA/Dec is that of the image centre (it differs from the optical
+     axis when the principal point is shifted). `PlateSolution` carries `k1` and
+     `pp_shift_px`.
+2. **Hinted solves start from the previous window's lens** (`SolveOptions::hint_lens`), not
+   from `k1 = 0`: at 24 mm the uncorrected distortion moved corner stars by about 170 px.
+3. **Focal correction per candidate** is `f / ratio` (the plan's `f · ratio` was inverted).
+4. **Focal sweep** always also retries the starting focal length, and the `k = 0` step uses a
+   wider arc tolerance of 0.125 (only in the sweep; the default `ARC_TOLERANCE` is unchanged).
+5. **Wider centroids for solving:** `detect_for_solve` re-centroids each star in a 15 × 15
+   window with a ring background, because the 5 × 5 alignment centroid truncated saturated,
+   trailed stars (TL01 fit 1.74 → 0.71 px). The alignment detector is unchanged.
+6. **`PlateSolution.tried`** (candidates verified) was added for diagnostics.
+7. **Test changes:** synthetic extra stars take their fluxes from the field's own stars; the
+   "6 % focal error without the sweep" test became "Auto solves 6 %", and a 20 % test shows
+   that the sweep is needed; the hinted-speed test compares the fastest of five runs.
+8. **Global Constraints thresholds are unchanged** (`ACCEPT_LOG_ODDS`, `MIN_MATCHES`,
+   `CODE_TOLERANCE`, `ARC_TOLERANCE`, `ZONE`, `HORIZON_DEG`, `TEST_STARS`, `QUADS_PER_BAND`,
+   `BUDGET_SECONDS`, `MATCH_PX`, `MATCH_GROWTH`, `INNER_STARS`, `MAX_FIT_PX`).
+9. **CLI/GUI details:** `catalog status` prints "layout checked" (the full checksum check is
+   `catalog verify`); `--catalog` never falls back to another install; a completed GUI
+   download switches the catalog folder back to the default location.
+
+### 8.4 Not verified
+
+- The in-app download against the real `catalog-v1` release (not published yet; the download
+  code is tested against local servers and reports a missing release clearly).
+- Solving with a SkyMask in the real sequences above (none of the tested frames had ground in
+  the solved area; the mask path is covered by the synthetic tests).

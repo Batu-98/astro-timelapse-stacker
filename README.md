@@ -41,6 +41,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - **Starless / Daytime Passthrough**: Automatically detects twilight, daytime, or cloudy frames below the star threshold and routes them through configurable `reference` or unaligned `blend` passthrough instead of failing.
 - **Star Alignment + Wide-Angle Local Distortion Compensation**: Masked sub-pixel star detection, triangle-hash + proximity RANSAC projective Homography (`3×3`), and a regularized `16×12` 2D local displacement mesh for 14–24 mm wide-angle lenses.
 - **Freeze Ground + Anti-Ghosting Horizon Warp**: Warps the Sky Mask alongside each neighbor frame so foreground mountain/tree pixels are never pulled into the sky stack (`WindowStack`, `ReferenceOnly`, or `AllSky` modes + proportional Gaussian feathering).
+- **Plate Solving (optional star catalog)**: Blind and hinted plate solving of every stacked window against a Gaia/Hipparcos star catalog (`tlstack solve`, `tlstack stack --plate-solve`): centre RA/Dec, roll, field of view, refined focal length, radial distortion `k1` and principal point, with a focal-length sweep for lenses that report none. The catalog (about 13 MB) is downloaded separately under its own CC BY-NC 3.0 IGO data licence; nothing is downloaded unless you ask.
 - **Airplane / Satellite Trail Removal**: Robust MAD-based **Kappa-Sigma Clipping** (plus optional $N=2$ bright-streak guard & per-window sky brightness normalization for twilight/moonrise transitions).
 
 ### Astro Processing, Develop, Holy Grail & Masks
@@ -176,6 +177,33 @@ tlstack stack \
   --horizon 0.8 \
   --meteor-only \
   --meteor-align reference
+```
+
+### Star Catalog and Plate Solving
+
+Plate solving needs the star catalog, which is not bundled. It is derived from ESA Gaia DR4 and the Hipparcos new reduction and licensed separately under **CC BY-NC 3.0 IGO** (credit: ESA, Gaia DPAC; commercial use needs permission from ESA). The program shows the licence and asks before downloading; it never downloads on its own.
+
+Install it from the GUI (**Settings ▸ Star catalog ▸ Download**) or the CLI:
+
+```bash
+tlstack catalog download            # shows the data licence, asks, installs into the user data folder
+tlstack catalog status              # installed version and folder (exit 0), not installed (1), damaged (2)
+tlstack catalog verify              # full SHA-256 check of every file
+```
+
+The catalog is looked up in this order: `--catalog <dir>` (only that folder), `$TLSTACK_STAR_CATALOG`, a `catalog` folder next to the program, then the user data folder (`%LOCALAPPDATA%\AstroTimelapseStacker\catalog` on Windows, `$XDG_DATA_HOME` or `~/.local/share/AstroTimelapseStacker/catalog` elsewhere). To install by hand, put the release's `manifest.json`, `LICENSE-DATA.txt` and `.npy` files in one of those folders.
+
+Solve one frame, or the middle frame of a folder (`--json` prints the full result):
+
+```bash
+tlstack solve --input ./raw_night
+tlstack solve --input ./raw_night/IMG_0001.CR2 --focal-length 35   # lenses without EXIF focal length
+```
+
+Solve every stacked window during a run; one line per window is printed and `plate_solve.json` is written to the output folder:
+
+```bash
+tlstack stack --input ./raw_night --output ./night_out --window 5 --plate-solve
 ```
 
 ### GUI Keyboard Shortcuts

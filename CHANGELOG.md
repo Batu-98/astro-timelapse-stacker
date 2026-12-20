@@ -4,6 +4,16 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Plate solving** against an optional star catalog derived from ESA Gaia DR4 and the Hipparcos new reduction: blind solving with four-star patterns (method of astrometry.net and tetra3, written for this project), a focal-length sweep for lenses without EXIF focal length, hinted solving from the previous window, and a refit of focal length, radial distortion `k1` and the principal point. On four real sequences (Nikon D5300 24 mm, Nikon Z6 II at 24 mm and 50 mm, Canon 6D 35 mm) every window solved with a median catalog-match P95 of 0.6-1.3 px; the median blind solve took 28 ms and no random field was accepted.
+- CLI: `tlstack catalog status|verify|download`, `tlstack solve` (text or `--json`), and `tlstack stack --plate-solve [--catalog] [--focal-length] [--pixel-pitch]`, which prints one line per window and writes `plate_solve.json`.
+- GUI: **Settings ▸ Star catalog** shows whether the catalog is installed (checked in the background), lets you pick its folder, and downloads it after a one-time data-licence dialog, with progress and Cancel.
+- In-app catalog download over HTTPS with pinned SHA-256 hashes; an interrupted or failed download leaves the previous install untouched. Nothing is downloaded unless you start it.
+
+### Notes
+- The star catalog is a separate data component under CC BY-NC 3.0 IGO (credit: ESA, Gaia DPAC), not under the MIT licence of the code. See `THIRD_PARTY_NOTICES.md`.
+- With plate solving off (the default), output is bit-identical to v0.5.3.
+
 ## [0.5.3] — 2026-12-17
 
 ### Fixed

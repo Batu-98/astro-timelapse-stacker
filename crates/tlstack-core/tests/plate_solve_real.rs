@@ -207,6 +207,7 @@ fn tl01_stacked_windows_solve() {
         window_size: 5,
         stride: 1,
         edge_handling: EdgeHandling::FullWindowsOnly,
+        output_format: tlstack_core::io::OutputFormat::Jpeg8,
         compute: ComputeSettings { compute_mode: ComputeMode::Cpu, ..Default::default() },
         plate_solve: Some(PlateSolveConfig {
             catalog: Arc::new(catalog),
@@ -313,4 +314,269 @@ fn lens_model_experiment(
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real-data acceptance on the maintainer's sequences (spec §6). Each test skips with a message
+// when its folder is absent. Run them one at a time so the timings are not shared:
+//
+//   TLSTACK_STAR_CATALOG=<catalog dir> cargo test --release -p tlstack-core --test plate_solve_real \
+//       -- --ignored --nocapture --test-threads=1
+// ---------------------------------------------------------------------------------------------
+
+const Z6_KARTAL: &str = r"C:\Astro\2026-08-12_Denizli\z6_kartal";
+const Z6_TOPUKLU: &str = r"C:\Astro\2026-08-12_Denizli\Z6_topuklu";
+const CANON_6D: &str = r"C:\Astro\2026-11-08_Gonen\D6-raw";
+/// Z6_topuklu starts with 10 frames at 50 mm (test shots, 15-90 s, minutes apart); the timelapse
+/// itself is at 24 mm from this index on.
+const TOPUKLU_50MM_FRAMES: usize = 10;
+/// z6_kartal starts with 5 setup frames (ISO 6400, minutes apart, re-aimed); the timelapse
+/// (10 s cadence) starts at this index.
+const KARTAL_SETUP_FRAMES: usize = 5;
+const WINDOW: usize = 5;
+const CONSECUTIVE_WINDOWS: usize = 20;
+
+fn frames_of(dir: &str) -> Option<Vec<PathBuf>> {
+    match discover_frames_in_dir(Path::new(dir)) {
+        Ok(f) if !f.is_empty() => Some(f),
+        _ => {
+            eprintln!("skipping: {dir} not found or empty");
+            None
+        }
+    }
+}
+
+/// Stack `frames` with `WINDOW`-frame windows (stride 1, CPU, small JPEGs to a temp folder) and plate-solve
+/// every window: blind on the first, hinted on the rest.
+fn stack_and_solve(
+    frames: &[PathBuf],
+    catalog: &std::sync::Arc<StarCatalog>,
+    optics: OpticsOverride,
+) -> Vec<tlstack_core::pipeline::WindowSolve> {
+    use std::time::Duration;
+    use tlstack_core::compute::{ComputeMode, ComputeSettings};
+    use tlstack_core::pipeline::{process_sequence, EdgeHandling, PlateSolveConfig, StackConfig};
+    let out = std::env::temp_dir().join(format!("tlstack_real_solve_{}", std::process::id()));
+    let cfg = StackConfig {
+        window_size: WINDOW,
+        stride: 1,
+        edge_handling: EdgeHandling::FullWindowsOnly,
+        output_format: tlstack_core::io::OutputFormat::Jpeg8,
+        compute: ComputeSettings { compute_mode: ComputeMode::Cpu, ..Default::default() },
+        plate_solve: Some(PlateSolveConfig {
+            catalog: std::sync::Arc::clone(catalog),
+            optics,
+            budget: Duration::from_secs(10),
+        }),
+        ..StackConfig::default()
+    };
+    let report = process_sequence(frames, &out, None, &[], &[], &cfg, None, |_| {}).expect("runs");
+    let _ = std::fs::remove_dir_all(&out);
+    report.plate_solutions
+}
+
+fn print_window(ws: &tlstack_core::pipeline::WindowSolve) {
+    match &ws.result {
+        Ok(s) => eprintln!(
+            "window {:>2} {}: hinted {:<5} matched {:>3} fit {:.2} p95 {:.2} focal {:.0} k1 {:+.3} pp ({:+.0}, {:+.0}) {} ms",
+            ws.output_index, ws.center_frame, s.hinted, s.matched, s.fit_px, s.residual_p95_px,
+            s.focal_px, s.k1, s.pp_shift_px.0, s.pp_shift_px.1, s.elapsed_ms
+        ),
+        Err(f) => eprintln!("window {:>2} {}: FAILED {}", ws.output_index, ws.center_frame, f.reason),
+    }
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+}
+
+/// Window 0 blind and the following windows hinted: all solve, P95 < 2 px, blind < 10 s,
+/// hinted < 1 s each.
+fn check_sequence(name: &str, frames: &[PathBuf], optics: OpticsOverride) {
+    let Some(catalog) = catalog() else { return };
+    let catalog = std::sync::Arc::new(catalog);
+    let n = (WINDOW - 1 + CONSECUTIVE_WINDOWS).min(frames.len());
+    let windows = stack_and_solve(&frames[..n], &catalog, optics);
+    windows.iter().for_each(print_window);
+    let solved: Vec<&PlateSolution> = windows.iter().filter_map(|w| w.result.as_ref().ok()).collect();
+    eprintln!(
+        "{name}: solved {}/{} | median P95 {:.2} | median fit {:.2} | median hinted {:.0} ms",
+        solved.len(),
+        windows.len(),
+        median(solved.iter().map(|s| s.residual_p95_px).collect()),
+        median(solved.iter().map(|s| s.fit_px).collect()),
+        median(solved.iter().filter(|s| s.hinted).map(|s| s.elapsed_ms as f64).collect()),
+    );
+    assert_eq!(windows.len(), n + 1 - WINDOW);
+    assert_eq!(solved.len(), windows.len(), "{name}: every window solves");
+    let first = solved[0];
+    assert!(!first.hinted && first.elapsed_ms < 10_000, "{name}: blind took {} ms", first.elapsed_ms);
+    for s in &solved {
+        assert!(s.residual_p95_px < 2.0, "{name}: P95 {}", s.residual_p95_px);
+        if s.hinted {
+            assert!(s.elapsed_ms < 1_000, "{name}: hinted took {} ms", s.elapsed_ms);
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs TLSTACK_STAR_CATALOG and the Z6 kartal sequence"]
+fn z6_kartal_solves() {
+    let Some(frames) = frames_of(Z6_KARTAL) else { return };
+    check_sequence("z6_kartal", &frames[KARTAL_SETUP_FRAMES..], OpticsOverride::default());
+}
+
+#[test]
+#[ignore = "needs TLSTACK_STAR_CATALOG and the Z6 topuklu sequence"]
+fn z6_topuklu_solves() {
+    let Some(frames) = frames_of(Z6_TOPUKLU) else { return };
+    check_sequence("z6_topuklu", &frames[TOPUKLU_50MM_FRAMES..], OpticsOverride::default());
+}
+
+/// Longest untracked exposure whose stars are still points at 50 mm for the P95 check
+/// (the sky moves about 15″/s, 0.6 px/s at 24.5″/px).
+const POINT_STAR_MAX_EXPOSURE_S: f32 = 20.0;
+
+/// The 50 mm narrow end: the ten 50 mm frames of Z6_topuklu, each solved blind on its own.
+/// Frames up to `POINT_STAR_MAX_EXPOSURE_S` must solve with P95 < 2 px. The 60-90 s frames
+/// (untracked, trails of 35-55 px, so no point-like centroids) are tried and reported only.
+#[test]
+#[ignore = "needs TLSTACK_STAR_CATALOG and the Z6 topuklu sequence"]
+fn z6_topuklu_50mm_frames_solve() {
+    let Some(catalog) = catalog() else { return };
+    let Some(frames) = frames_of(Z6_TOPUKLU) else { return };
+    for path in &frames[..TOPUKLU_50MM_FRAMES] {
+        let exposure = read_frame_meta(path).ok().and_then(|m| m.exposure_time_s).unwrap_or(f32::NAN);
+        let point_stars = exposure <= POINT_STAR_MAX_EXPOSURE_S;
+        let sol = match solve_frame(path, &catalog, &OpticsOverride::default(), FocalSweep::Auto) {
+            Ok(sol) => sol,
+            Err(f) if !point_stars => {
+                eprintln!("{} ({exposure} s): not solved ({}), trailed frame", path.display(), f.reason);
+                continue;
+            }
+            Err(f) => panic!("{} not solved: {}", path.display(), f.reason),
+        };
+        eprintln!(
+            "{} ({exposure} s): focal {:.0} k1 {:+.3} p95 {:.2} {} ms",
+            path.display(), sol.focal_px, sol.k1, sol.residual_p95_px, sol.elapsed_ms
+        );
+        if point_stars {
+            assert!(sol.residual_p95_px < 2.0, "P95 {}", sol.residual_p95_px);
+            assert!(sol.elapsed_ms < 10_000, "took {} ms", sol.elapsed_ms);
+        }
+    }
+}
+
+fn canon_6d_window0(optics: OpticsOverride) -> Option<PlateSolution> {
+    let catalog = std::sync::Arc::new(catalog()?);
+    let frames = frames_of(CANON_6D)?;
+    let windows = stack_and_solve(&frames[..WINDOW], &catalog, optics);
+    windows.iter().for_each(print_window);
+    let sol = windows[0].result.clone().expect("Canon 6D window 0 solves");
+    assert!(sol.residual_p95_px < 2.0, "P95 {}", sol.residual_p95_px);
+    assert!(sol.elapsed_ms < 10_000, "took {} ms", sol.elapsed_ms);
+    Some(sol)
+}
+
+#[test]
+#[ignore = "needs TLSTACK_STAR_CATALOG and the Canon 6D sequence"]
+fn canon_6d_solves_with_manual_focal() {
+    let optics = OpticsOverride { focal_length_mm: Some(35.0), pixel_pitch_um: None };
+    canon_6d_window0(optics);
+}
+
+/// No focal length anywhere: the sweep must land on the focal length that the manual-focal solve
+/// refits to (the lens is 35 mm nominal; both measure about 36.4 mm, see spec §8).
+#[test]
+#[ignore = "needs TLSTACK_STAR_CATALOG and the Canon 6D sequence"]
+fn canon_6d_solves_by_sweep() {
+    let Some(sweep) = canon_6d_window0(OpticsOverride::default()) else { return };
+    let manual = canon_6d_window0(OpticsOverride { focal_length_mm: Some(35.0), pixel_pitch_um: None })
+        .expect("manual-focal solve");
+    let rel = (sweep.focal_px - manual.focal_px).abs() / manual.focal_px;
+    eprintln!("sweep focal {:.1} px, manual {:.1} px, diff {:.3} %", sweep.focal_px, manual.focal_px, rel * 100.0);
+    assert!(rel < 0.01, "sweep focal {} vs manual {}", sweep.focal_px, manual.focal_px);
+}
+
+/// Median over the five blind solves (TL01, Z6 kartal, Z6 topuklu 24 mm, Canon 6D manual and
+/// sweep) of window 0 < 3 s.
+#[test]
+#[ignore = "needs TLSTACK_STAR_CATALOG and all real sequences"]
+fn median_blind_solve_under_3s() {
+    let Some(catalog) = catalog() else { return };
+    let catalog = std::sync::Arc::new(catalog);
+    let manual_35 = OpticsOverride { focal_length_mm: Some(35.0), pixel_pitch_um: None };
+    let cases: [(&str, String, usize, OpticsOverride); 5] = [
+        ("TL01", repo_tests_dir("TL01").display().to_string(), 0, OpticsOverride::default()),
+        ("z6_kartal", Z6_KARTAL.to_string(), KARTAL_SETUP_FRAMES, OpticsOverride::default()),
+        ("z6_topuklu", Z6_TOPUKLU.to_string(), TOPUKLU_50MM_FRAMES, OpticsOverride::default()),
+        ("6d_manual", CANON_6D.to_string(), 0, manual_35),
+        ("6d_sweep", CANON_6D.to_string(), 0, OpticsOverride::default()),
+    ];
+    let mut times = Vec::new();
+    for (name, dir, start, optics) in cases {
+        let Some(frames) = frames_of(&dir) else { return };
+        let windows = stack_and_solve(&frames[start..start + WINDOW], &catalog, optics);
+        let sol = windows[0].result.as_ref().unwrap_or_else(|f| panic!("{name}: {}", f.reason));
+        eprintln!("{name}: blind {} ms, {} tried", sol.elapsed_ms, sol.tried);
+        times.push(sol.elapsed_ms as f64);
+    }
+    let m = median(times);
+    eprintln!("median blind solve {m:.0} ms");
+    assert!(m < 3_000.0, "median blind {m} ms");
+}
+
+/// No false solves against the real catalog (spec §6): random star fields with realistic
+/// brightness spread, at 14/24/35/50 mm on a 6048x4024 Z6-sized frame, blind with the focal
+/// sweep (the widest search) and the full 10 s budget. `TLSTACK_FP_FIELDS` overrides the count
+/// (default 1,000). Fields run in parallel; the budget per field is unchanged.
+#[test]
+#[ignore = "slow; needs TLSTACK_STAR_CATALOG"]
+fn real_catalog_random_fields_never_accepted() {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tlstack_core::platesolve::synthetic::random_field;
+    let Some(catalog) = catalog() else { return };
+    let fields: usize = std::env::var("TLSTACK_FP_FIELDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1_000);
+    let (w, h) = (6048u32, 4024u32);
+    let accepted = AtomicUsize::new(0);
+    let started = std::time::Instant::now();
+    let tried: usize = (0..fields)
+        .into_par_iter()
+        .map(|i| {
+            let focal_mm = [14.0, 24.0, 35.0, 50.0][i % 4];
+            let count = 150 + (i * 37) % 850;
+            let stars = random_field(w, h, count, 0x5eed_0000 + i as u64);
+            let input = SolveInput {
+                stars: &stars,
+                width: w,
+                height: h,
+                mask: None,
+                focal_px: Some(focal_px(focal_mm, 5.94)),
+                pitch_um: Some(5.94),
+                epoch: None,
+            };
+            match solve(&input, &catalog, &SolveOptions::default()) {
+                Ok(sol) => {
+                    accepted.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "FALSE SOLVE field {i} ({focal_mm} mm, {count} stars): matched {} log-odds {:.1}",
+                        sol.matched, sol.log_odds
+                    );
+                    sol.tried
+                }
+                Err(f) => f.tried,
+            }
+        })
+        .sum();
+    let n = accepted.load(Ordering::Relaxed);
+    eprintln!(
+        "{fields} random fields: {n} accepted, {tried} candidates verified, {:.0} s",
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(n, 0, "{n} false solves");
 }
