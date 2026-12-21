@@ -357,8 +357,12 @@ catalog-match residual over all matches of the accepted solution.
 
 ### 8.4 Not verified
 
-- The in-app download against the real `catalog-v1` release (not published yet; the download
-  code is tested against local servers and reports a missing release clearly).
+(The download against the real `catalog-v1` release was verified on 2026-12-21:
+`tlstack catalog download --accept-data-licence` into an empty `LOCALAPPDATA`, then
+`tlstack catalog verify` reported all checksums verified, 474,790 stars. The published
+`LICENSE-DATA.txt` uses this program's wording, so its pinned hash changed from the
+AstroMosaic file's.)
+
 - Solving with a SkyMask on real frames: all real tests ran without a mask, and whether their
   frames contain ground was checked only for z6_kartal (none). The mask path is covered by the
   synthetic tests.
