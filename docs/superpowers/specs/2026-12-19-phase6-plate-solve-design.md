@@ -302,7 +302,9 @@ catalog-match residual over all matches of the accepted solution.
   shots at 15-90 s, minutes apart, not a timelapse; the timelapse is 24 mm, 8 s, 10 s cadence,
   from frame index 10. The spec's "narrow end" is therefore tested on the two 15 s frames.
   The eight 60-90 s frames are untracked trails of 35-55 px at 50 mm: they are tried and
-  reported only (7 solve, P95 1.1-12.8 px; one does not solve).
+  reported only (7 solve, P95 1.1-12.8 px; one does not solve). The maintainer accepted this
+  scope (two 15 s frames for the 50 mm end; trailed frames reported, not asserted) on
+  2026-12-21.
 - **z6_kartal starts with 5 setup frames** (ISO 6400, minutes apart). Solved one by one they
   all solve (P95 0.91-1.27 px) but at different pointings, up to 1.5 h in RA and 11° in Dec
   apart, so the camera was re-aimed between them. The two windows centred on SHZ_6226 and
