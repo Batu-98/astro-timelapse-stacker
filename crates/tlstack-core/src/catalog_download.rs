@@ -33,7 +33,7 @@ impl Default for CatalogSource {
                 .to_string(),
             manifest_sha256: "1094d538843a4c957db74d17a86ade6fc3663d20a6a2275be169e71d13597a03"
                 .to_string(),
-            licence_sha256: "c61a5d1dda536a719d2b7016da2596842654a91f6d8b5b7face3be793b60dc56"
+            licence_sha256: "113a14960fc716f17d227fcc5eef47d5760d39d67e5bc6e760dc6ec49eecccac"
                 .to_string(),
         }
     }
