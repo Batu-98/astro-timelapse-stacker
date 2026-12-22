@@ -36,7 +36,7 @@ impl Section {
             Section::Astro => "Astro Settings",
             Section::Mask => "Freeze Ground & Sky Mask",
             Section::Develop => "Photo Adjustments & Masks",
-            Section::Output => "Output & Video",
+            Section::Output => "Output",
             Section::Queue => "Batch Queue",
         }
     }
@@ -77,6 +77,7 @@ impl TlStackApp {
                 };
                 format!("{} frames · {darks}", self.enabled_frame_count())
             }
+            Section::Window if self.output_mode == OutputMode::SingleImage => "Preview only".into(),
             Section::Window => {
                 let n = self.cfg.window_size;
                 let mode = if n > 1 && self.cfg.stride == n {
@@ -140,13 +141,17 @@ impl TlStackApp {
                 GroundMode::AllSky => "All sky".into(),
             },
             Section::Output => {
+                let format = match self.cfg.output_format {
+                    OutputFormat::Tiff16 => "TIFF 16",
+                    OutputFormat::Png16 => "PNG 16",
+                    OutputFormat::Jpeg8 => "JPEG",
+                };
+                if self.output_mode == OutputMode::SingleImage {
+                    return format!("Single · {format}");
+                }
                 let mut parts: Vec<&str> = Vec::new();
                 if self.cfg.write_sequence {
-                    parts.push(match self.cfg.output_format {
-                        OutputFormat::Tiff16 => "TIFF 16",
-                        OutputFormat::Png16 => "PNG 16",
-                        OutputFormat::Jpeg8 => "JPEG",
-                    });
+                    parts.push(format);
                 }
                 if self.enable_video {
                     parts.push(match self.video_codec {
@@ -283,6 +288,94 @@ mod tests {
         assert_eq!(a.section_summary(Section::Sequence), "No folder");
         assert_eq!(a.section_summary(Section::Queue), "Empty");
         assert_eq!(a.section_summary(Section::Window), format!("N={} · Sliding", a.cfg.window_size));
+    }
+
+    #[test]
+    fn output_summary_and_status_follow_the_mode() {
+        let mut a = TlStackApp::new_for_test();
+        assert_eq!(Section::Output.title(), "Output");
+        a.enable_video = true;
+        let timelapse = a.section_summary(Section::Output);
+        assert_eq!(timelapse, "TIFF 16 · H.264");
+        a.output_mode = OutputMode::SingleImage;
+        assert_eq!(a.section_summary(Section::Output), "Single · TIFF 16");
+        a.output_mode = OutputMode::Timelapse;
+        assert_eq!(a.section_summary(Section::Output), timelapse);
+
+        a.enable_video = false;
+        a.cfg.write_sequence = false;
+        assert!(matches!(a.section_status(Section::Output), Status::Warn(_)));
+        a.output_mode = OutputMode::SingleImage;
+        assert_eq!(a.section_status(Section::Output), Status::Ok);
+        assert_eq!(a.section_summary(Section::Output), "Single · TIFF 16");
+    }
+
+    #[test]
+    fn window_summary_in_single_mode() {
+        let mut a = TlStackApp::new_for_test();
+        a.output_mode = OutputMode::SingleImage;
+        assert_eq!(a.section_summary(Section::Window), "Preview only");
+    }
+
+    #[test]
+    fn labels_follow_the_output_mode() {
+        let mut a = TlStackApp::new_for_test();
+        a.input_frames = (0..8).map(|i| PathBuf::from(format!("f{i}.tif"))).collect();
+        a.frame_enabled = vec![true; 8];
+        a.frame_enabled[5] = false;
+        a.current_frame_idx = 5;
+        a.cfg.window_size = 5;
+        assert_eq!(a.run_button_text().0, "Start Stacking");
+        assert_eq!(a.frames_footer(), ("N=5 stride=1 -> 3 output frame(s)".into(), false));
+        a.cfg.write_sequence = false;
+        a.enable_meteor_tiff = true;
+        assert_eq!(a.run_button_text().0, "Start Meteor Scan");
+
+        a.output_mode = OutputMode::SingleImage;
+        assert_eq!(a.run_button_text(), ("Stack Single Image", "Combine all included frames into one image"));
+        assert_eq!(a.single_image_info(), "7 frames · ref #5", "frame 6 is excluded, frame 5 is nearest");
+        assert_eq!(a.frames_footer(), ("7 frames -> 1 image".into(), false));
+        a.frame_enabled = vec![false; 8];
+        assert_eq!(a.single_image_info(), "0 frames");
+        a.frame_enabled[1] = true;
+        assert_eq!(a.frames_footer(), ("Need at least 2 frames".into(), true));
+    }
+
+    /// Both modes with every output on fit the narrowest sidebar, and drawing them changes nothing.
+    #[test]
+    fn output_card_fits_the_narrowest_sidebar() {
+        for mode in [OutputMode::Timelapse, OutputMode::SingleImage] {
+            let mut a = TlStackApp::new_for_test();
+            a.output_mode = mode;
+            a.enable_video = true;
+            a.video_resolution = VideoResolution::Custom { width: 3840, height: 2160 };
+            a.enable_meteor_tiff = true;
+            a.meteor_align_to_ref = true;
+            a.cfg.watermark.enabled = true;
+            a.input_frames = vec![PathBuf::from("a.tif"), PathBuf::from("b.tif")];
+            a.frame_enabled = vec![true, true];
+            a.current_image = Some(LinearImage::new_zeroed(600, 400));
+            a.open_section = Some(Section::Output);
+            let before = a.to_stack_preset();
+            let ctx = egui::Context::default();
+            crate::ui::icons::install_fonts(&ctx);
+            crate::ui::theme::install(&ctx, crate::ui::theme::ThemeChoice::Dark);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+            let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 800.0));
+            ctx.data_mut(|d| {
+                d.insert_persisted(egui::Id::new("controls_panel"), egui::containers::panel::PanelState { rect: narrow })
+            });
+            let mut width = 0.0;
+            for _ in 0..4 {
+                let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                let _ = ctx.run(raw, |ctx| {
+                    a.show_sidebar(ctx);
+                    width = ctx.used_rect().width();
+                });
+            }
+            assert!(width <= 301.0, "{mode:?}: sidebar grew to {width}");
+            assert_eq!(a.to_stack_preset(), before);
+        }
     }
 
     #[test]
@@ -495,6 +588,10 @@ mod tests {
             width
         };
 
+        // The first frame with the watermark on leaves its header open for the rest of the test.
+        a.cfg.watermark.enabled = true;
+        run_frame(&mut a);
+        a.cfg.watermark.enabled = false;
         let mut base_w = 0.0;
         for _ in 0..3 {
             base_w = run_frame(&mut a);

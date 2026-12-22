@@ -4,6 +4,20 @@ use crate::ui::theme::palette;
 use crate::ui::widgets::*;
 
 impl TlStackApp {
+    /// Label and hover text of the run button.
+    pub(crate) fn run_button_text(&self) -> (&'static str, &'static str) {
+        if self.output_mode == OutputMode::SingleImage {
+            ("Stack Single Image", "Combine all included frames into one image")
+        } else if !self.cfg.write_sequence && !self.enable_video && self.enable_meteor_tiff {
+            (
+                "Start Meteor Scan",
+                "Scan all enabled frames for meteor/sky trails and export a Layered TIFF without writing stacked frames",
+            )
+        } else {
+            ("Start Stacking", "Process all enabled frames with the current sliding-window settings")
+        }
+    }
+
     pub(crate) fn show_bottom_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("bottom_bar")
             .exact_height(52.0)
@@ -30,7 +44,11 @@ impl TlStackApp {
                         if excluded {
                             job.append("  (excluded)", 0.0, egui::TextFormat::simple(font, p.warn));
                         }
-                        ui.add(egui::Label::new(job).truncate()).on_hover_text(name);
+                        ui.scope(|ui| {
+                            // Leave room for the next-frame, preview and run buttons in a narrow window.
+                            ui.set_max_width((ui.available_width() - 400.0).max(60.0));
+                            ui.add(egui::Label::new(job).truncate()).on_hover_text(name);
+                        });
                         if icon_button(ui, ph::CARET_RIGHT, "Next frame (Right Arrow)", false).clicked() {
                             self.step_frame(1);
                         }
@@ -72,15 +90,7 @@ impl TlStackApp {
                         }
 
                         let can_run = self.enabled_frame_count() > 0 && !self.is_previewing;
-                        let meteor_only = !self.cfg.write_sequence && !self.enable_video && self.enable_meteor_tiff;
-                        let (run_label, run_tip) = if meteor_only {
-                            (
-                                "Start Meteor Scan",
-                                "Scan all enabled frames for meteor/sky trails and export a Layered TIFF without writing stacked frames",
-                            )
-                        } else {
-                            ("Start Stacking", "Process all enabled frames with the current sliding-window settings")
-                        };
+                        let (run_label, run_tip) = self.run_button_text();
                         if primary_button(ui, ph::PLAY, run_label, can_run).on_hover_text(run_tip).clicked() {
                             self.start_batch_stack();
                         }
@@ -88,13 +98,21 @@ impl TlStackApp {
                         let prev_text = if self.is_previewing { "Stacking Preview…" } else { "Preview Window" };
                         prev_job.append(prev_text, 0.0, egui::TextFormat::simple(egui::FontId::proportional(13.0), p.text));
                         prev_job.append("  Space", 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0), p.faint));
+                        let mut prev_tip =
+                            "Stack a single window around the current frame for before/after inspection".to_string();
+                        if self.output_mode == OutputMode::SingleImage {
+                            prev_tip.push_str(&format!(
+                                "\nUses only {} frames; the final image uses all {}",
+                                self.preview_window_original_indices().len(),
+                                self.enabled_frame_count()
+                            ));
+                        }
+                        if !self.preview_stats.is_empty() {
+                            prev_tip.push_str(&format!("\nLast: {}", self.preview_stats));
+                        }
                         if ui
                             .add_enabled(can_run, egui::Button::new(prev_job).min_size(egui::vec2(0.0, 32.0)))
-                            .on_hover_text(if self.preview_stats.is_empty() {
-                                "Stack a single window around the current frame for before/after inspection".to_string()
-                            } else {
-                                format!("Stack a single window around the current frame for before/after inspection\nLast: {}", self.preview_stats)
-                            })
+                            .on_hover_text(prev_tip)
                             .clicked()
                         {
                             self.request_preview_stack();

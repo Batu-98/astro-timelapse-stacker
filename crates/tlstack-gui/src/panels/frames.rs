@@ -96,7 +96,7 @@ impl TlStackApp {
 
                 let mut clicked_frame: Option<usize> = None;
                 let row_h = 26.0;
-                let footer_h = 26.0;
+                let footer_h = 40.0;
                 let scroll_h = (ui.available_height() - footer_h).max(80.0);
 
                 egui::ScrollArea::vertical()
@@ -192,33 +192,29 @@ impl TlStackApp {
                 }
 
                 ui.separator();
-                let footer_text = if enabled_cnt < self.cfg.window_size {
-                    egui::RichText::new(format!(
-                        "Need >= {} active frames (have {})",
-                        self.cfg.window_size, enabled_cnt
-                    ))
-                    .small()
-                    .color(palette(ui.visuals()).warn)
-                } else {
-                    match plan_windows(
-                        enabled_cnt,
-                        self.cfg.window_size,
-                        self.cfg.stride,
-                        self.cfg.edge_handling,
-                    ) {
-                        Ok(w) => egui::RichText::new(format!(
-                            "N={} stride={} -> {} output frame(s)",
-                            self.cfg.window_size,
-                            self.cfg.stride,
-                            w.len()
-                        ))
-                        .small()
-                        .weak(),
-                        Err(_) => egui::RichText::new("Adjust window settings").small().weak(),
-                    }
-                };
-                ui.label(footer_text);
+                let (footer, warn) = self.frames_footer();
+                let footer = egui::RichText::new(footer).small();
+                ui.label(if warn { footer.color(palette(ui.visuals()).warn) } else { footer.weak() });
             });
+    }
+
+    /// Text under the frame list, and whether it is a warning.
+    pub(crate) fn frames_footer(&self) -> (String, bool) {
+        let n = self.enabled_frame_count();
+        if self.output_mode == OutputMode::SingleImage {
+            return match n {
+                0 | 1 => ("Need at least 2 frames".into(), true),
+                _ => (format!("{n} frames -> 1 image"), false),
+            };
+        }
+        let (size, stride) = (self.cfg.window_size, self.cfg.stride);
+        if n < size {
+            return (format!("Need >= {size} active frames (have {n})"), true);
+        }
+        match plan_windows(n, size, stride, self.cfg.edge_handling) {
+            Ok(w) => (format!("N={size} stride={stride} -> {} output frame(s)", w.len()), false),
+            Err(_) => ("Adjust window settings".into(), false),
+        }
     }
 
 }

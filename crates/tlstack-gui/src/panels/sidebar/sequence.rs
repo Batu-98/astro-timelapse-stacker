@@ -37,6 +37,13 @@ impl TlStackApp {
             });
         });
 
+        ui.label(egui::RichText::new("Input gamma (non-RAW files)").weak());
+        segmented(
+            ui,
+            &mut self.cfg.input_color,
+            &[(InputColorSpace::Srgb, "sRGB"), (InputColorSpace::Linear, "Linear")],
+        );
+
         if self.input_dir.is_some() {
             self.sequence_metadata_block(ui);
         }

@@ -4,6 +4,10 @@ use crate::ui::widgets::*;
 
 impl TlStackApp {
     pub(crate) fn section_window(&mut self, ui: &mut egui::Ui) {
+        let single = self.output_mode == OutputMode::SingleImage;
+        if single {
+            info_box(ui, ph::INFO, "Single image uses all included frames. These settings only affect the preview.");
+        }
         slider_row(
             ui,
             "Frames per stack (N)",
@@ -46,7 +50,7 @@ impl TlStackApp {
         );
 
         let active = self.enabled_frame_count();
-        if active > 0 {
+        if active > 0 && !single {
             match plan_windows(active, self.cfg.window_size, self.cfg.stride, self.cfg.edge_handling) {
                 Ok(w) => {
                     let secs = w.len() as f32 / self.video_fps.max(1) as f32;
