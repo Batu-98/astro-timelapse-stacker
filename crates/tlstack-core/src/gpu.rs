@@ -2,6 +2,7 @@
 //! 1. Fused strip `Develop + Layered Masks` (`develop_and_mask.wgsl` + `luma_sqrt.wgsl` + `box_blur.wgsl`)
 //! 2. Strip `Warp + Stack` (`warp_and_stack.wgsl`: centered homography, LocalMesh, Catmull-Rom,
 //!    Mean / Median / Kappa-Sigma with Freeze Ground & Sky Mask)
+//! 3. `Combine` of already warped samples (`combine_u16.wgsl`) for single images of many frames
 //!
 //! Architectural invariants:
 //! - `LinearImage.data` (`&[u16]`) is transferred as packed `array<u32>` (2 pixels = 3 `u32`,
@@ -15,6 +16,7 @@
 use crate::align::StarTransform;
 use crate::compute::ComputeMode;
 use crate::develop::{apply_develop, DetailBase, DevelopConfig};
+use crate::frame_store::{BandCombiner, CombineRule, CpuCombiner};
 use crate::image_buf::{LinearImage, SkyMask};
 use crate::masks::{MaskPlanes, MaskStack};
 use crate::stack::{stack_window, StackParams};
@@ -291,6 +293,80 @@ pub fn stack_window_with_compute(
     )
 }
 
+/// Most frames the GPU combines: WGSL guarantees 8 KB for the sample array of a pixel.
+pub(crate) const GPU_MAX_COMBINE_FRAMES: usize = 2048;
+
+/// Combines on the GPU where the compute mode asks for it. After a GPU error the rest, including
+/// the failed block, runs on the CPU with the same result.
+pub(crate) struct AutoCombiner {
+    try_gpu: bool,
+    gpu_label: Option<String>,
+    warning: Option<String>,
+}
+
+// Used from the pipeline in the next change.
+#[allow(dead_code)]
+impl AutoCombiner {
+    pub(crate) fn new(mode: ComputeMode, pixels: usize) -> Self {
+        let wanted = should_attempt_gpu(mode, pixels);
+        let built_in = cfg!(feature = "gpu");
+        let warning = (!built_in && mode == ComputeMode::Gpu)
+            .then(|| "GPU unavailable — running on CPU (built without GPU support)".to_string());
+        Self {
+            try_gpu: wanted && built_in,
+            gpu_label: None,
+            warning,
+        }
+    }
+
+    pub(crate) fn run_info(&self) -> ComputeRunInfo {
+        let used_gpu = self.gpu_label.is_some() && self.warning.is_none();
+        ComputeRunInfo {
+            used_gpu,
+            backend_label: match (&self.gpu_label, &self.warning) {
+                (Some(label), None) => label.clone(),
+                (None, None) => "CPU".to_string(),
+                (_, Some(_)) => "CPU (fallback)".to_string(),
+            },
+            fallback_warning: self.warning.clone(),
+        }
+    }
+}
+
+impl BandCombiner for AutoCombiner {
+    fn combine(&mut self, samples: &[u16], frames: usize, rule: &CombineRule, out: &mut [u16]) {
+        if self.try_gpu {
+            let result = if frames > GPU_MAX_COMBINE_FRAMES {
+                Err(format!("more than {GPU_MAX_COMBINE_FRAMES} frames"))
+            } else if FORCE_GPU_FAILURE.load(Ordering::SeqCst) {
+                Err("simulated GPU error".to_string())
+            } else {
+                combine_on_gpu(samples, frames, rule, out)
+            };
+            match result {
+                Ok(label) => {
+                    self.gpu_label = Some(label);
+                    return;
+                }
+                Err(e) => {
+                    log::warn!("GPU combine failed ({e}); falling back to CPU");
+                    self.try_gpu = false;
+                    self.warning = Some(format!("GPU unavailable — running on CPU ({e})"));
+                }
+            }
+        }
+        CpuCombiner.combine(samples, frames, rule, out);
+    }
+}
+
+#[cfg(feature = "gpu")]
+use imp::run_combine_gpu as combine_on_gpu;
+
+#[cfg(not(feature = "gpu"))]
+fn combine_on_gpu(_: &[u16], _: usize, _: &CombineRule, _: &mut [u16]) -> Result<String, String> {
+    Err("built without GPU support".to_string())
+}
+
 #[cfg(feature = "gpu")]
 mod imp {
     use super::*;
@@ -301,12 +377,26 @@ mod imp {
     use bytemuck::{Pod, Zeroable};
     use rayon::prelude::*;
     use std::borrow::Cow;
+    use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     use wgpu::util::DeviceExt;
 
     const DEV_STRIP_H: u32 = 1024;
     const STACK_STRIP_H_MAX: u32 = 512;
     const STACK_STRIP_TARGET_BYTES: u64 = 112 * 1024 * 1024;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct CombineUniforms {
+        frames: u32,
+        len: u32,
+        mode: u32,
+        bright_guard_n2: u32,
+        factor: u32,
+        min_limit: u32,
+        row_invocations: u32,
+        _pad: u32,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Pod, Zeroable)]
@@ -419,6 +509,8 @@ mod imp {
         blur_v_pipeline: wgpu::ComputePipeline,
         dev_mask_pipeline: wgpu::ComputePipeline,
         stack_pipeline: wgpu::ComputePipeline,
+        /// Combine pipelines by the size of their sample array, built when first needed.
+        combine_pipelines: Mutex<HashMap<usize, wgpu::ComputePipeline>>,
         /// Serialize GPU submissions cleanly across concurrent callers (e.g. preview + tests).
         lock: Mutex<()>,
     }
@@ -583,6 +675,7 @@ mod imp {
             blur_v_pipeline,
             dev_mask_pipeline,
             stack_pipeline,
+            combine_pipelines: Mutex::new(HashMap::new()),
             lock: Mutex::new(()),
         })
     }
@@ -1285,6 +1378,156 @@ mod imp {
         }
 
         Ok(Some(out_data))
+    }
+
+    /// Pipeline whose sample array holds `frames` frames, rounded up to a power of two.
+    fn combine_pipeline(ctx: &GpuContext, frames: usize) -> Result<wgpu::ComputePipeline, String> {
+        let size = frames.next_power_of_two().max(64);
+        let mut pipelines = ctx
+            .combine_pipelines
+            .lock()
+            .map_err(|_| "GPU pipeline lock poisoned".to_string())?;
+        if let Some(found) = pipelines.get(&size) {
+            return Ok(found.clone());
+        }
+        let source = format!(
+            "const MAX_FRAMES: u32 = {size}u;\n{}",
+            include_str!("shaders/combine_u16.wgsl")
+        );
+        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("combine_u16.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let pipeline = ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("combine_u16"),
+                layout: None,
+                module: &module,
+                entry_point: Some("combine_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        if let Some(e) = pollster::block_on(ctx.device.pop_error_scope()) {
+            return Err(format!("GPU validation error: {e}"));
+        }
+        pipelines.insert(size, pipeline.clone());
+        Ok(pipeline)
+    }
+
+    /// Same contract as [`BandCombiner::combine`]; `out` is only valid after `Ok`.
+    pub(super) fn run_combine_gpu(
+        samples: &[u16],
+        frames: usize,
+        rule: &CombineRule,
+        out: &mut [u16],
+    ) -> Result<String, String> {
+        let ctx = get_context()?;
+        let _guard = ctx
+            .lock
+            .lock()
+            .map_err(|_| "GPU context lock poisoned".to_string())?;
+        let pipeline = combine_pipeline(ctx, frames)?;
+
+        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let result = run_combine_inner(ctx, &pipeline, samples, frames, rule, out);
+        let oom_err = pollster::block_on(ctx.device.pop_error_scope());
+        let val_err = pollster::block_on(ctx.device.pop_error_scope());
+        if let Some(e) = oom_err {
+            return Err(format!("GPU out of memory: {e}"));
+        }
+        if let Some(e) = val_err {
+            return Err(format!("GPU validation error: {e}"));
+        }
+        result?;
+        Ok(format!("GPU ({} / {})", ctx.info.name, ctx.info.backend))
+    }
+
+    fn run_combine_inner(
+        ctx: &GpuContext,
+        pipeline: &wgpu::ComputePipeline,
+        samples: &[u16],
+        frames: usize,
+        rule: &CombineRule,
+        out: &mut [u16],
+    ) -> Result<(), String> {
+        const GROUP: u32 = 64;
+        /// Workgroups per dispatch row, below the limit of 65,535 per dimension.
+        const ROW_GROUPS: u32 = 32_768;
+        let uniforms = CombineUniforms {
+            frames: frames as u32,
+            len: out.len() as u32,
+            mode: match rule.mode {
+                StackMode::Mean => 0,
+                StackMode::Median => 1,
+                StackMode::KappaSigma { .. } => 2,
+            },
+            bright_guard_n2: u32::from(rule.bright_guard_n2),
+            factor: rule.factor,
+            min_limit: rule.min_limit,
+            row_invocations: ROW_GROUPS * GROUP,
+            _pad: 0,
+        };
+        let words = (out.len() as u32).div_ceil(2);
+        let out_bytes = words as u64 * 4;
+        let uniform_buf = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("combine-uniforms"),
+                contents: bytemuck::bytes_of(&uniforms),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let samples_buf = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("combine-samples"),
+                contents: &pack_u16_slice(samples),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let out_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("combine-out"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("combine-bg"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: samples_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut enc = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("combine-enc"),
+            });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("combine"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            let groups = words.div_ceil(GROUP);
+            pass.dispatch_workgroups(groups.min(ROW_GROUPS), groups.div_ceil(ROW_GROUPS), 1);
+        }
+        submit_and_readback_into(&ctx.device, &ctx.queue, enc, &out_buf, out_bytes, out)
     }
 
     pub(super) fn run_stack_window_gpu(
@@ -2069,6 +2312,124 @@ mod tests {
                 "Stack {mode:?} parity failed: within_2={:.4}% (need >=99.9%), RMSE={rmse:.6} (need <1e-4)",
                 frac * 100.0
             );
+        }
+    }
+
+    /// `frames` samples per value: clustered, with outliers, extremes, gaps and one empty column.
+    fn combine_input(frames: usize, len: usize) -> Vec<u16> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ frames as u64;
+        (0..frames * len)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let r = (x >> 24) as u32;
+                match r % 40 {
+                    _ if i % len == 5 => 0,
+                    0 | 1 => 0,
+                    2 => 65_535,
+                    3 => 1,
+                    4 => (r >> 8) as u16,
+                    _ => ((i % len) * 60 % 60_000) as u16 + 2000 + ((r >> 8) % 900) as u16,
+                }
+            })
+            .collect()
+    }
+
+    fn combine_rules() -> Vec<CombineRule> {
+        let mut rules = Vec::new();
+        for mode in [
+            StackMode::Mean,
+            StackMode::Median,
+            StackMode::KappaSigma { kappa: 2.5 },
+            StackMode::KappaSigma { kappa: 40.0 },
+        ] {
+            for bright_outlier_guard_n2 in [false, true] {
+                rules.push(CombineRule::new(&StackParams {
+                    mode,
+                    bright_outlier_guard_n2,
+                    ..Default::default()
+                }));
+            }
+        }
+        rules
+    }
+
+    #[test]
+    fn gpu_combine_is_identical_to_cpu() {
+        let _guard = lock_gpu_test();
+        if !gpu_device_info().available {
+            return;
+        }
+        // An odd length covers the half-filled last output word.
+        let len = 4001;
+        for frames in [1, 2, 3, 32, 33, 64, 150, 700, 2048] {
+            let samples = combine_input(frames, len);
+            for rule in combine_rules() {
+                let mut want = vec![0u16; len];
+                CpuCombiner.combine(&samples, frames, &rule, &mut want);
+                assert_eq!(want[5], 0, "an empty column stays empty");
+                let mut got = vec![7u16; len];
+                let mut auto = AutoCombiner::new(ComputeMode::Gpu, len);
+                auto.combine(&samples, frames, &rule, &mut got);
+                let info = auto.run_info();
+                assert!(info.used_gpu, "{info:?}");
+                assert!(got == want, "{frames} frames, {rule:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_combine_covers_a_full_block() {
+        let _guard = lock_gpu_test();
+        if !gpu_device_info().available {
+            return;
+        }
+        // As many samples as a 64 MB block of a single frame has: more than one dispatch row.
+        let samples: Vec<u16> = (0..32u32 << 20).map(|i| (i % 65_521) as u16).collect();
+        let mut got = vec![0u16; samples.len()];
+        let mut auto = AutoCombiner::new(ComputeMode::Gpu, samples.len());
+        auto.combine(&samples, 1, &combine_rules()[0], &mut got);
+        assert!(auto.run_info().used_gpu);
+        assert!(got == samples);
+    }
+
+    #[test]
+    fn gpu_combine_failure_falls_back_to_cpu() {
+        let samples = combine_input(40, 500);
+        let rule = combine_rules()[4];
+        let mut want = vec![0u16; 500];
+        CpuCombiner.combine(&samples, 40, &rule, &mut want);
+        let (got, info) = with_forced_gpu_failure_for_test(|| {
+            let mut got = vec![0u16; 500];
+            let mut auto = AutoCombiner::new(ComputeMode::Gpu, 500);
+            auto.combine(&samples, 40, &rule, &mut got);
+            (got, auto.run_info())
+        });
+        assert!(got == want);
+        assert!(!info.used_gpu);
+        assert!(info.fallback_warning.is_some());
+    }
+
+    #[test]
+    fn combine_uses_the_cpu_when_asked_or_too_many_frames() {
+        let _guard = lock_gpu_test();
+        let rule = combine_rules()[2];
+        for (mode, frames, warns) in [
+            (ComputeMode::Cpu, 40, false),
+            (ComputeMode::AutoFastest, 40, false),
+            (ComputeMode::Gpu, GPU_MAX_COMBINE_FRAMES + 1, true),
+        ] {
+            let samples = combine_input(frames, 9);
+            let mut want = vec![0u16; 9];
+            CpuCombiner.combine(&samples, frames, &rule, &mut want);
+            let mut got = vec![0u16; 9];
+            let mut auto = AutoCombiner::new(mode, 9);
+            auto.combine(&samples, frames, &rule, &mut got);
+            let info = auto.run_info();
+            assert!(got == want);
+            assert!(!info.used_gpu);
+            assert_eq!(info.fallback_warning.is_some(), warns, "{info:?}");
         }
     }
 }
