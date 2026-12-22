@@ -31,6 +31,9 @@ impl TlStackApp {
         // Keyframes are per sequence and not part of a preset: hand them to the run directly.
         cfg.keyframes = self.cfg.keyframes.clone();
         cfg.masks = self.cfg.masks.clone();
+        if let Some(single) = &mut cfg.single_image {
+            single.ref_index = self.reference_enabled_pos();
+        }
         if self.meteor_align_to_ref && self.meteor_use_current_ref {
             if let Some(ref mut mcfg) = cfg.meteor_export {
                 let active_ref = if self
@@ -69,6 +72,8 @@ impl TlStackApp {
         preset.kappa = self.kappa;
         preset.enable_hot_pixel = self.enable_hot_pixel;
         preset.hot_pixel_sigma = self.hot_pixel_sigma;
+        preset.output_mode = self.output_mode;
+        preset.single_image_filename = self.single_image_filename.clone();
         preset.enable_video = self.enable_video;
         preset.video_codec = self.video_codec;
         preset.video_fps = self.video_fps;
@@ -111,6 +116,8 @@ impl TlStackApp {
         self.kappa = p.kappa.clamp(1.5, 4.0);
         self.enable_hot_pixel = p.enable_hot_pixel;
         self.hot_pixel_sigma = p.hot_pixel_sigma.clamp(2.5, 12.0);
+        self.output_mode = p.output_mode;
+        self.single_image_filename = p.single_image_filename.clone();
         self.enable_video = p.enable_video;
         self.video_codec = p.video_codec;
         self.video_fps = p.video_fps.clamp(1, 120);
@@ -429,6 +436,16 @@ impl TlStackApp {
 
     pub(crate) fn enabled_frame_count(&self) -> usize {
         self.frame_enabled.iter().filter(|&&e| e).count()
+    }
+
+    /// Reference frame, as a position among the included frames: the open frame, or the
+    /// included frame nearest to it (the earlier one on a tie).
+    pub(crate) fn reference_enabled_pos(&self) -> Option<usize> {
+        (0..self.input_frames.len())
+            .filter(|&i| self.frame_enabled.get(i).copied().unwrap_or(true))
+            .enumerate()
+            .min_by_key(|&(_, i)| i.abs_diff(self.current_frame_idx))
+            .map(|(pos, _)| pos)
     }
 
     pub(crate) fn enabled_frames(&self) -> Vec<PathBuf> {

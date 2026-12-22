@@ -199,24 +199,11 @@ impl TlStackApp {
         if self.input_frames.is_empty() || self.is_previewing || self.is_batch_running {
             return;
         }
-        let enabled_pairs: Vec<(usize, PathBuf)> = self
-            .input_frames
-            .iter()
-            .zip(self.frame_enabled.iter())
-            .enumerate()
-            .filter_map(|(i, (p, &en))| if en { Some((i, p.clone())) } else { None })
-            .collect();
-        if enabled_pairs.is_empty() {
+        let Some(center_in_enabled) = self.reference_enabled_pos() else {
             self.notify(ToastKind::Info, "No frames enabled. Enable frames in the Frames list first.");
             return;
-        }
-        let center_in_enabled = enabled_pairs
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, (orig_i, _))| orig_i.abs_diff(self.current_frame_idx))
-            .map(|(pos, _)| pos)
-            .unwrap_or(0);
-        let frames: Vec<PathBuf> = enabled_pairs.into_iter().map(|(_, p)| p).collect();
+        };
+        let frames = self.enabled_frames();
 
         self.is_previewing = true;
         self.notify(ToastKind::Info, format!(

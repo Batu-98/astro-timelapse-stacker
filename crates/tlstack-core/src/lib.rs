@@ -87,7 +87,7 @@ pub use pipeline::{
     EdgeHandling, PassthroughConfig, PassthroughMode, PlateSolveConfig, PreviewResult,
     ProgressUpdate, RunReport, StackConfig, StageTimings, VideoExportConfig, WindowSolve,
 };
-pub use preset::{LoadedPresetFile, PresetStackMode, StackPreset};
+pub use preset::{LoadedPresetFile, OutputMode, PresetStackMode, StackPreset};
 pub use sidecar::{
     import_xmp_sequence, parse_xmp, read_xmp, sidecar_path_for_dir, xmp_sidecar_for, Sidecar,
     XmpImport, XmpSettings, SIDECAR_FILE_NAME,

@@ -11,6 +11,7 @@ use crate::io::{
 };
 use crate::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
 use crate::pipeline::{EdgeHandling, PassthroughConfig, StackConfig, VideoExportConfig};
+use crate::single_image::{SingleImageConfig, DEFAULT_SINGLE_IMAGE_STEM};
 use crate::stack::{GroundMode, StackMode, StackParams};
 use crate::stars::StarDetectConfig;
 use crate::transform::Orientation;
@@ -34,6 +35,16 @@ pub enum PresetStackMode {
     KappaSigma,
     Mean,
     Median,
+}
+
+/// What a run produces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutputMode {
+    /// One output per window: image sequence, video and meteor layers.
+    #[default]
+    Timelapse,
+    /// One image stacked from every frame.
+    SingleImage,
 }
 
 /// Flat, human-editable TOML preset storing all `StackConfig` & video export settings.
@@ -64,6 +75,8 @@ pub struct StackPreset {
     pub output_format: OutputFormat,
     pub output_gamma: OutputGamma,
     pub exposure_stops: f32,
+    pub output_mode: OutputMode,
+    pub single_image_filename: String,
     pub write_sequence: bool,
     pub output_prefix: String,
     pub enable_video: bool,
@@ -195,6 +208,15 @@ impl StackPreset {
             output_format: cfg.output_format,
             output_gamma: cfg.output_gamma,
             exposure_stops: cfg.exposure_stops,
+            output_mode: match cfg.single_image {
+                Some(_) => OutputMode::SingleImage,
+                None => OutputMode::Timelapse,
+            },
+            single_image_filename: cfg
+                .single_image
+                .as_ref()
+                .map_or(DEFAULT_SINGLE_IMAGE_STEM, |s| s.file_stem.as_str())
+                .to_string(),
             write_sequence: cfg.write_sequence,
             output_prefix: cfg.output_prefix.clone(),
             enable_video,
@@ -320,7 +342,12 @@ impl StackPreset {
             output_prefix: self.output_prefix.clone(),
             video_export,
             meteor_export,
-            single_image: None,
+            single_image: (self.output_mode == OutputMode::SingleImage).then(|| {
+                SingleImageConfig {
+                    ref_index: None,
+                    file_stem: self.single_image_filename.clone(),
+                }
+            }),
             orientation: self.orientation,
             watermark: self.watermark.clone(),
             compute: ComputeSettings::default(),
@@ -451,6 +478,35 @@ impl StackPreset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_preset_loads_as_timelapse() {
+        let old = StackPreset::from_toml_str("name = \"Old\"\nwindow_size = 5").unwrap();
+        assert_eq!(old.output_mode, OutputMode::Timelapse);
+        assert_eq!(old.single_image_filename, "stack_single");
+        assert!(old.to_stack_config(None).single_image.is_none());
+    }
+
+    #[test]
+    fn single_image_preset_round_trip() {
+        let preset = StackPreset {
+            output_mode: OutputMode::SingleImage,
+            single_image_filename: "milky way.tif".into(),
+            enable_video: true,
+            video_resolution: VideoResolution::Custom { width: 640, height: 480 },
+            ..Default::default()
+        };
+        let toml = preset.to_toml_string().unwrap();
+        assert_eq!(StackPreset::from_toml_str(&toml).unwrap(), preset);
+
+        let cfg = preset.to_stack_config(Some(Path::new("/tmp/out")));
+        let single = cfg.single_image.clone().expect("single image mode");
+        assert_eq!((single.ref_index, single.file_stem.as_str()), (None, "milky way.tif"));
+        assert!(cfg.video_export.is_some(), "timelapse outputs keep their settings");
+        let back = StackPreset::from_stack_config("x", &cfg);
+        assert_eq!(back.output_mode, OutputMode::SingleImage);
+        assert_eq!(back.single_image_filename, "milky way.tif");
+    }
 
     #[test]
     fn test_preset_toml_roundtrip_and_partial_defaults() {

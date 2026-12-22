@@ -601,6 +601,8 @@ fn new_settings_survive_the_preset_and_persisted_state_round_trip() {
     app.cfg.astro.color_calibration_enabled = true;
     app.cfg.astro.star_saturation = 2.2;
     app.optics_override.focal_length_mm = Some(14.0);
+    app.output_mode = OutputMode::SingleImage;
+    app.single_image_filename = "milky_way".into();
 
     let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
     let saved: PersistedGuiState = serde_json::from_str(&json).unwrap();
@@ -608,6 +610,8 @@ fn new_settings_survive_the_preset_and_persisted_state_round_trip() {
 
     let mut restored = TlStackApp::new_for_test();
     restored.apply_stack_preset(&saved.preset);
+    assert_eq!(restored.output_mode, OutputMode::SingleImage);
+    assert_eq!(restored.single_image_filename, "milky_way");
     assert_eq!(restored.cfg.flicker, app.cfg.flicker);
     assert_eq!(restored.cfg.passthrough, app.cfg.passthrough);
     assert_eq!(restored.cfg.astro, app.cfg.astro);
@@ -1113,4 +1117,33 @@ fn catalog_stale_check_result_is_ignored() {
         .unwrap();
     app.poll_messages(&egui::Context::default());
     assert!(matches!(app.catalog_status, CatalogStatus::Ready { .. }));
+}
+
+/// An app with `n` frames that exist only as names, in single image mode.
+fn single_image_app(n: usize) -> TlStackApp {
+    let mut app = TlStackApp::new_for_test();
+    app.input_frames = (0..n).map(|i| PathBuf::from(format!("f{i}.tif"))).collect();
+    app.frame_enabled = vec![true; n];
+    app.output_mode = OutputMode::SingleImage;
+    app
+}
+
+#[test]
+fn single_image_reference_follows_the_open_frame() {
+    let mut app = single_image_app(5);
+    let ref_index = |app: &TlStackApp| app.build_effective_config().single_image.unwrap().ref_index;
+    app.current_frame_idx = 3;
+    app.frame_enabled[1] = false;
+    assert_eq!(app.reference_enabled_pos(), Some(2));
+    assert_eq!(ref_index(&app), Some(2));
+
+    app.frame_enabled = vec![true, true, true, false, true];
+    assert_eq!(app.reference_enabled_pos(), Some(2), "frames 2 and 4 are equally near: the earlier wins");
+    app.frame_enabled = vec![true, false, false, false, true];
+    assert_eq!(app.reference_enabled_pos(), Some(1), "frame 4 is nearest");
+    app.frame_enabled = vec![false; 5];
+    assert_eq!(app.reference_enabled_pos(), None);
+
+    app.output_mode = OutputMode::Timelapse;
+    assert!(app.build_effective_config().single_image.is_none());
 }
