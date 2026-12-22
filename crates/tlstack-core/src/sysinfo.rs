@@ -29,6 +29,49 @@ extern "system" {
         ppsmem_counters: *mut ProcessMemoryCounters,
         cb: u32,
     ) -> i32;
+    fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+}
+
+/// `MEMORYSTATUSEX`.
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct MemoryStatusEx {
+    length: u32,
+    memory_load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_extended_virtual: u64,
+}
+
+/// Physical memory other programs are not using, in bytes (`None` when it cannot be read).
+pub fn available_memory_bytes() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let mut status = MemoryStatusEx {
+            length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        (ok != 0).then_some(status.avail_phys)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
+        let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        Some(kb * 1024)
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// Query the operating system for the current process RSS and peak RSS in MiB.
@@ -81,5 +124,19 @@ pub fn process_memory_mb() -> Option<ProcessMemoryMb> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn available_memory_is_plausible() {
+        let free = available_memory_bytes();
+        if cfg!(any(windows, target_os = "linux")) {
+            let free = free.expect("free memory is readable here");
+            assert!(free > 1 << 20 && free < 1 << 50, "{free}");
+        }
     }
 }

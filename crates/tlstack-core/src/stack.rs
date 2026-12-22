@@ -4,6 +4,7 @@ use crate::image_buf::{float_to_u16, LinearImage, SkyMask};
 use crate::warp::sample_warped_sky;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Pixel stacking / outlier-rejection strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +72,20 @@ pub fn stack_window(
     sky_mask: Option<&SkyMask>,
     params: &StackParams,
 ) -> LinearImage {
+    stack_window_cancellable(frames, transforms, ref_idx, sky_mask, params, None)
+        .expect("a stack without a cancel flag always finishes")
+}
+
+/// [`stack_window`] that stops early and returns `None` once `cancel` is set.
+pub(crate) fn stack_window_cancellable(
+    frames: &[&LinearImage],
+    transforms: &[StarTransform],
+    ref_idx: usize,
+    sky_mask: Option<&SkyMask>,
+    params: &StackParams,
+    cancel: Option<&AtomicBool>,
+) -> Option<LinearImage> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
     debug_assert!(!frames.is_empty());
     debug_assert_eq!(frames.len(), transforms.len());
 
@@ -115,11 +130,15 @@ pub fn stack_window(
         .par_chunks_mut(row_stride * (STRIP_H as usize))
         .enumerate()
         .for_each(|(strip_idx, strip_buf)| {
+            if cancelled() {
+                return;
+            }
             let y0 = (strip_idx as u32) * STRIP_H;
             let strip_rows = (strip_buf.len() / row_stride) as u32;
             let mut r_buf = vec![0.0f32; n];
             let mut g_buf = vec![0.0f32; n];
             let mut b_buf = vec![0.0f32; n];
+            let mut devs_buf: Vec<f32> = Vec::new();
 
             for dy in 0..strip_rows {
                 let y = y0 + dy;
@@ -153,16 +172,19 @@ pub fn stack_window(
                                     &mut r_buf[..count],
                                     params.mode,
                                     params.bright_outlier_guard_n2,
+                                    &mut devs_buf,
                                 ),
                                 combine_samples(
                                     &mut g_buf[..count],
                                     params.mode,
                                     params.bright_outlier_guard_n2,
+                                    &mut devs_buf,
                                 ),
                                 combine_samples(
                                     &mut b_buf[..count],
                                     params.mode,
                                     params.bright_outlier_guard_n2,
+                                    &mut devs_buf,
                                 ),
                             ]
                         }
@@ -188,16 +210,19 @@ pub fn stack_window(
                                         &mut r_buf[..n],
                                         params.mode,
                                         params.bright_outlier_guard_n2,
+                                        &mut devs_buf,
                                     ),
                                     combine_samples(
                                         &mut g_buf[..n],
                                         params.mode,
                                         params.bright_outlier_guard_n2,
+                                        &mut devs_buf,
                                     ),
                                     combine_samples(
                                         &mut b_buf[..n],
                                         params.mode,
                                         params.bright_outlier_guard_n2,
+                                        &mut devs_buf,
                                     ),
                                 ]
                             }
@@ -223,11 +248,17 @@ pub fn stack_window(
             }
         });
 
-    out
+    (!cancelled()).then_some(out)
 }
 
+/// `devs_buf` is scratch space for more than 32 samples, kept between calls.
 #[inline]
-fn combine_samples(vals: &mut [f32], mode: StackMode, bright_guard_n2: bool) -> f32 {
+fn combine_samples(
+    vals: &mut [f32],
+    mode: StackMode,
+    bright_guard_n2: bool,
+    devs_buf: &mut Vec<f32>,
+) -> f32 {
     let n = vals.len();
     if n == 0 {
         return 0.0;
@@ -273,8 +304,9 @@ fn combine_samples(vals: &mut [f32], mode: StackMode, bright_guard_n2: bool) -> 
                 // median(|x - med|) equals the gap between the two close pixels (very sensitive!).
                 (1.4826 * mad).max(0.002)
             } else {
-                let mut d: Vec<f32> = vals.iter().map(|&v| (v - med).abs()).collect();
-                (1.4826 * fast_median(&mut d)).max(0.002)
+                devs_buf.clear();
+                devs_buf.extend(vals.iter().map(|&v| (v - med).abs()));
+                (1.4826 * fast_median(devs_buf)).max(0.002)
             };
 
             let limit = kappa.max(1.0) * sigma;
@@ -322,4 +354,47 @@ pub(crate) fn estimate_sky_median_rgb(img: &LinearImage, mask: Option<&SkyMask>)
         fast_median(&mut gs),
         fast_median(&mut bs),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kappa_sigma_above_32_matches_reference() {
+        let mut vals: Vec<f32> = (0..40).map(|i| 0.2 + 0.001 * ((i % 3) as f32 - 1.0)).collect();
+        vals.push(0.9);
+        // Plain re-implementation: median, MAD, clip, mean.
+        let mut sorted = vals.clone();
+        sorted.sort_by(f32::total_cmp);
+        let med = sorted[20];
+        let mut devs: Vec<f32> = vals.iter().map(|v| (v - med).abs()).collect();
+        devs.sort_by(f32::total_cmp);
+        let limit = 2.5 * (1.4826 * devs[20]).max(0.002);
+        let kept: Vec<f32> = sorted.into_iter().filter(|v| (v - med).abs() <= limit).collect();
+        let want = kept.iter().sum::<f32>() / kept.len() as f32;
+
+        // Scratch left over from an earlier, longer call must not leak in.
+        let mut scratch = vec![5.0; 100];
+        let got = combine_samples(&mut vals, StackMode::KappaSigma { kappa: 2.5 }, true, &mut scratch);
+        assert_eq!(got, want);
+        assert!((got - 0.2).abs() < 0.001, "{got}");
+    }
+
+    #[test]
+    fn cancelled_stack_returns_none() {
+        let mut img = LinearImage::new_zeroed(40, 200);
+        for (i, v) in img.data.iter_mut().enumerate() {
+            *v = (i * 37 % 60_000) as u16;
+        }
+        let frames = vec![&img; 35];
+        let tfs = vec![StarTransform::identity(); 35];
+        let params = StackParams::default();
+        let flag = AtomicBool::new(false);
+        let run = |flag| stack_window_cancellable(&frames, &tfs, 17, None, &params, Some(flag));
+        let plain = stack_window(&frames, &tfs, 17, None, &params);
+        assert_eq!(run(&flag).expect("not cancelled").data, plain.data);
+        flag.store(true, Ordering::Relaxed);
+        assert!(run(&flag).is_none());
+    }
 }

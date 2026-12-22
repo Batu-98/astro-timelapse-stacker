@@ -26,6 +26,16 @@ pub enum TlError {
     #[error("Alignment failed: {0}")]
     Alignment(String),
 
+    #[error(
+        "Not enough memory: stacking {frames} frames needs about {required_mb} MB, \
+         {available_mb} MB is free. Include fewer frames."
+    )]
+    NotEnoughMemory {
+        frames: usize,
+        required_mb: u64,
+        available_mb: u64,
+    },
+
     #[error("Processing cancelled by user")]
     Cancelled,
 

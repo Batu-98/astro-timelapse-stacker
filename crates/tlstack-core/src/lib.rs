@@ -24,6 +24,7 @@ pub mod pipeline;
 pub mod platesolve;
 pub mod preset;
 pub mod sidecar;
+pub mod single_image;
 pub mod stack;
 pub mod star_patterns;
 pub mod star_shape;
@@ -91,9 +92,13 @@ pub use sidecar::{
     import_xmp_sequence, parse_xmp, read_xmp, sidecar_path_for_dir, xmp_sidecar_for, Sidecar,
     XmpImport, XmpSettings, SIDECAR_FILE_NAME,
 };
+pub use single_image::{
+    fits_in_memory, sanitize_stem, single_image_required_bytes, unique_output_path,
+    SingleImageConfig, DEFAULT_SINGLE_IMAGE_STEM,
+};
 pub use stack::{stack_window, GroundMode, StackMode, StackParams};
 pub use stars::{detect_stars, Star, StarDetectConfig};
-pub use sysinfo::{process_memory_mb, ProcessMemoryMb};
+pub use sysinfo::{available_memory_bytes, process_memory_mb, ProcessMemoryMb};
 pub use transform::Orientation;
 pub use watermark::{
     composite_watermark_u16_rgb, composite_watermark_u8_rgb, compute_placement,
