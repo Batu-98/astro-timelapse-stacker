@@ -16,7 +16,7 @@ use crate::error::{Result, TlError};
 use crate::flicker::{apply_gain_in_place, deflicker_gains, measure_frame_luma, FlickerConfig};
 use crate::gpu::{
     apply_develop_and_masks_with_compute, should_attempt_gpu, stack_window_with_compute,
-    ComputeRunInfo, GPU_MAX_STACK_FRAMES,
+    ComputeRunInfo,
 };
 use crate::image_buf::{DecodedFrame, LinearImage, SkyMask};
 use crate::io::{
@@ -30,13 +30,11 @@ use crate::platesolve::{
     detect_for_solve, focal_px, solve, FocalSweep, PlateSolution, SolveFailure, SolveInput,
     SolveOptions,
 };
-use crate::single_image::{
-    fits_in_memory, sanitize_stem, single_image_required_bytes, unique_output_path,
-    SingleImageConfig,
-};
-use crate::stack::{stack_window_cancellable, GroundMode, StackMode, StackParams};
+use crate::single_image::{sanitize_stem, unique_output_path, SingleImageConfig};
+use crate::single_stack::{SingleStack, SingleStep};
+use crate::stack::{GroundMode, StackMode, StackParams};
 use crate::stars::{detect_stars, Star, StarDetectConfig};
-use crate::sysinfo::{available_memory_bytes, process_memory_mb};
+use crate::sysinfo::process_memory_mb;
 use crate::transform::Orientation;
 use crate::watermark::{LoadedWatermark, WatermarkConfig};
 use nalgebra::Matrix3;
@@ -472,20 +470,6 @@ impl StackConfig {
     }
 }
 
-/// Refuse a single image stack whose frames, beyond the one already decoded, do not fit in
-/// the free memory.
-fn check_memory(frames: usize, width: u32, height: u32, available: Option<u64>) -> Result<()> {
-    let required = single_image_required_bytes(frames.saturating_sub(1), width, height);
-    match available {
-        Some(free) if !fits_in_memory(required, available) => Err(TlError::NotEnoughMemory {
-            frames,
-            required_mb: required >> 20,
-            available_mb: free >> 20,
-        }),
-        _ => Ok(()),
-    }
-}
-
 /// Per-stage wall-clock timing breakdown collected during sequence processing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StageTimings {
@@ -537,6 +521,8 @@ pub struct RunReport {
     pub output_paths: Vec<PathBuf>,
     /// Single image runs: frames that went into the image, the reference included (0 otherwise).
     pub frames_combined: usize,
+    /// Single image runs: RAM was short, so the image was stacked through a temporary file.
+    pub in_parts: bool,
     pub meteor_report: Option<MeteorReport>,
     /// Output frames emitted through the starless passthrough path.
     pub passthrough_frames: usize,
@@ -648,6 +634,19 @@ fn decode_and_calibrate_frame_timed(
             Ok((rgb, dc_secs, 0.0))
         }
     }
+}
+
+/// Decode and calibrate a frame and apply its brightness gain.
+fn load_frame(
+    path: &Path,
+    dark: Option<&MasterDark>,
+    flat: Option<&MasterFlat>,
+    cfg: &StackConfig,
+    gain: f32,
+) -> Result<(LinearImage, f64, f64)> {
+    let (mut img, dc_secs, dm_secs) = decode_and_calibrate_frame_timed(path, dark, flat, cfg)?;
+    apply_gain_in_place(&mut img, gain);
+    Ok((img, dc_secs, dm_secs))
 }
 
 fn decode_and_calibrate_frame(
@@ -774,6 +773,7 @@ pub fn process_sequence_with_masters(
     }
     let single = cfg.single_image.as_ref();
     let mut frames_combined = 0usize;
+    let mut in_parts = false;
 
     let is_meteor_only =
         !cfg.write_sequence && cfg.video_export.is_none() && cfg.meteor_export.is_some();
@@ -922,8 +922,13 @@ pub fn process_sequence_with_masters(
         }
         tf_cache.retain(|&(a, b), _| a >= win_start && b >= win_start);
 
-        // Load any missing frames in `[win_start, win_end)`
-        for (frame_idx, path) in input_frames.iter().enumerate().take(win_end).skip(win_start) {
+        // Load any missing frames in `[win_start, win_end)`. A single image keeps only its
+        // reference here and loads the others one by one while stacking.
+        let (load_start, load_end) = match single {
+            Some(_) => (win_start + ref_rel, win_start + ref_rel + 1),
+            None => (win_start, win_end),
+        };
+        for (frame_idx, path) in input_frames.iter().enumerate().take(load_end).skip(load_start) {
             if ring.iter().any(|c| c.index == frame_idx) {
                 continue;
             }
@@ -934,12 +939,7 @@ pub fn process_sequence_with_masters(
             }
 
             let (image, dc_secs, dm_secs) = install_or_run(worker_pool.as_ref(), || {
-                decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg).map(
-                    |(mut img, dc, dm)| {
-                        apply_gain_in_place(&mut img, gain_for(frame_idx));
-                        (img, dc, dm)
-                    },
-                )
+                load_frame(path, master_dark, master_flat, cfg, gain_for(frame_idx))
             })?;
             timings.decode_calibrate_secs += dc_secs;
             timings.demosaic_secs += dm_secs;
@@ -947,10 +947,6 @@ pub fn process_sequence_with_masters(
             match expected_dims {
                 None => {
                     expected_dims = Some((image.width, image.height));
-                    if single.is_some() {
-                        let free = available_memory_bytes();
-                        check_memory(input_frames.len(), image.width, image.height, free)?;
-                    }
                     if sky_mask.is_some() {
                         prepared_mask = prepare_mask(sky_mask, image.width, image.height, cfg);
                     }
@@ -1018,16 +1014,6 @@ pub fn process_sequence_with_masters(
                 image,
                 stars,
             });
-
-            if single.is_some() {
-                let (loaded, total) = (ring.len(), input_frames.len());
-                let stage = format!("Loading frame {loaded}/{total}");
-                on_progress(single_image_progress(stage, loaded, total, path, t0));
-                if loaded == total {
-                    let stage = format!("Stacking {total} frames");
-                    on_progress(single_image_progress(stage, loaded, total, path, t0));
-                }
-            }
         }
 
         // Gather references for the current window from the ring buffer
@@ -1035,7 +1021,7 @@ pub fn process_sequence_with_masters(
             .iter()
             .filter(|c| c.index >= win_start && c.index < win_end)
             .collect();
-        let ref_frame = win_frames[ref_rel];
+        let ref_frame = win_frames[if single.is_some() { 0 } else { ref_rel }];
         let (w, h) = (ref_frame.image.width, ref_frame.image.height);
 
         // Align every neighbor frame in the window to the center reference frame;
@@ -1054,6 +1040,58 @@ pub fn process_sequence_with_masters(
                 .applies(cfg.window_size, ref_frame.stars.len());
         if passthrough {
             passthrough_frames += 1;
+        }
+        let single_result = match single {
+            Some(single) => {
+                let total = input_frames.len();
+                let job = SingleStack {
+                    cfg,
+                    single,
+                    output_dir,
+                    total,
+                    ref_index: ref_frame.index,
+                    reference: &ref_frame.image,
+                    ref_stars: &ref_frame.stars,
+                    mask: prepared_mask.as_ref(),
+                    passthrough: passthrough.then_some(cfg.passthrough.mode),
+                    cancel: cancel.as_deref(),
+                    pool: worker_pool.as_ref(),
+                };
+                let mut load = |idx: usize, timings: &mut StageTimings| {
+                    let (image, dc_secs, dm_secs) = install_or_run(worker_pool.as_ref(), || {
+                        load_frame(&input_frames[idx], master_dark, master_flat, cfg, gain_for(idx))
+                    })?;
+                    timings.decode_calibrate_secs += dc_secs;
+                    timings.demosaic_secs += dm_secs;
+                    Ok(image)
+                };
+                let (mut loaded, mut last) = (0, ref_frame.index);
+                let result = job.run(&mut timings, &mut load, &mut |step| {
+                    let stage = match step {
+                        SingleStep::Loaded(count, index) => {
+                            (loaded, last) = (count, index);
+                            format!("Loading frame {count}/{total}")
+                        }
+                        SingleStep::Combining(_, 1) => format!("Stacking {total} frames"),
+                        SingleStep::Combining(part, parts) => {
+                            format!("Stacking {total} frames: part {part}/{parts}")
+                        }
+                    };
+                    let path = &input_frames[last];
+                    on_progress(single_image_progress(stage, loaded, total, path, t0));
+                })?;
+                win_neighbors = result.aligned;
+                win_inliers_sum = result.matches_sum;
+                win_rms_sum = result.rms_sum;
+                win_alignment_failures = result.failures;
+                total_alignment_failures += result.failures;
+                frames_combined = result.frames_combined;
+                in_parts = result.in_parts;
+                Some(result)
+            }
+            None => None,
+        };
+        if passthrough && single.is_none() {
             let imgs: Vec<&LinearImage> = win_frames.iter().map(|c| &c.image).collect();
             (aligned_imgs, aligned_transforms, aligned_ref_rel) =
                 passthrough_inputs(cfg.passthrough.mode, &imgs, ref_rel);
@@ -1061,7 +1099,7 @@ pub fn process_sequence_with_masters(
 
         let t_align = Instant::now();
         for (k, cf) in win_frames.iter().enumerate() {
-            if passthrough {
+            if passthrough || single.is_some() {
                 break;
             }
             if k == ref_rel {
@@ -1166,37 +1204,19 @@ pub fn process_sequence_with_masters(
             let t_stack = Instant::now();
             // A starless window has no sky motion to separate from the ground.
             let stack_mask = prepared_mask.as_ref().filter(|_| !passthrough);
-            // Large single image stacks take minutes on the CPU: let Cancel stop them midway.
-            let long_stack = single.is_some() && aligned_imgs.len() > GPU_MAX_STACK_FRAMES;
-            let (mut stacked, stack_info) = install_or_run(worker_pool.as_ref(), || {
-                if long_stack {
-                    let info = ComputeRunInfo {
-                        backend_label: "CPU".into(),
-                        ..Default::default()
-                    };
-                    return stack_window_cancellable(
+            let (mut stacked, stack_info) = match single_result {
+                Some(result) => (result.image, result.compute),
+                None => install_or_run(worker_pool.as_ref(), || {
+                    stack_window_with_compute(
                         &aligned_imgs,
                         &aligned_transforms,
                         aligned_ref_rel,
                         stack_mask,
                         &cfg.stack,
-                        cancel.as_deref(),
+                        cfg.compute.compute_mode,
                     )
-                    .map(|img| (img, info));
-                }
-                Some(stack_window_with_compute(
-                    &aligned_imgs,
-                    &aligned_transforms,
-                    aligned_ref_rel,
-                    stack_mask,
-                    &cfg.stack,
-                    cfg.compute.compute_mode,
-                ))
-            })
-            .ok_or(TlError::Cancelled)?;
-            if single.is_some() {
-                frames_combined = aligned_imgs.len();
-            }
+                }),
+            };
             record_compute(stack_info);
             timings.stack_secs += t_stack.elapsed().as_secs_f64();
 
@@ -1597,6 +1617,7 @@ pub fn process_sequence_with_masters(
         peak_rss_mb: final_mem.map(|m| m.peak_rss_mb),
         output_paths,
         frames_combined,
+        in_parts,
         meteor_report,
         passthrough_frames,
         exif_compensated_frames,
@@ -1984,26 +2005,5 @@ mod tests {
         assert!(exif_datetime_seconds("2026:13:01 00:00:00").is_none());
         assert!(exif_datetime_seconds("2026:12:19 24:00:00").is_none());
         assert!(exif_datetime_seconds("not a date").is_none());
-    }
-}
-
-#[cfg(test)]
-mod single_image_tests {
-    use super::*;
-
-    #[test]
-    fn memory_is_checked_for_the_frames_still_to_load() {
-        // 24 MP, 41 frames: the first is loaded, 40 + 4 working frames are still needed.
-        let need = 44 * 6 * 24_000_000u64;
-        let reserve = 1u64 << 30;
-        assert!(check_memory(41, 6000, 4000, Some(need + reserve)).is_ok());
-        assert!(check_memory(41, 6000, 4000, None).is_ok());
-        match check_memory(41, 6000, 4000, Some(need + reserve - 1)) {
-            Err(TlError::NotEnoughMemory { frames, required_mb, available_mb }) => {
-                assert_eq!((frames, required_mb), (41, need >> 20));
-                assert_eq!(available_mb, (need + reserve - 1) >> 20);
-            }
-            other => panic!("{other:?}"),
-        }
     }
 }

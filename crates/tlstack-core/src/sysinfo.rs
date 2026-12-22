@@ -54,8 +54,30 @@ struct MemoryStatusEx {
     avail_extended_virtual: u64,
 }
 
+thread_local! {
+    static FREE_MEMORY_FOR_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test helper: [`available_memory_bytes`] returns `bytes` on this thread while `f` runs.
+#[doc(hidden)]
+pub fn with_free_memory_for_test<R>(bytes: u64, f: impl FnOnce() -> R) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FREE_MEMORY_FOR_TEST.set(None);
+        }
+    }
+    FREE_MEMORY_FOR_TEST.set(Some(bytes));
+    let _reset = Reset;
+    f()
+}
+
 /// Physical memory other programs are not using, in bytes (`None` when it cannot be read).
 pub fn available_memory_bytes() -> Option<u64> {
+    if let Some(bytes) = FREE_MEMORY_FOR_TEST.get() {
+        return Some(bytes);
+    }
+
     #[cfg(windows)]
     {
         let mut status = MemoryStatusEx {

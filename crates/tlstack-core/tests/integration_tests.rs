@@ -3554,6 +3554,7 @@ fn single_image_run(
     cfg.single_image = Some(tlstack_core::SingleImageConfig {
         ref_index,
         file_stem: "stack_single".into(),
+        allow_parts: false,
     });
     let mut frames = single_image_scene().frames;
     edit(&mut frames, &mut cfg);
@@ -3619,7 +3620,12 @@ fn single_image_reference_at_both_ends() {
         assert_eq!(report.frames_combined, 5);
         cfg.window_size = 5;
         let want = tlstack_core::preview_single_window(&paths, r, None, &[], &[], &cfg).unwrap();
-        assert_eq!(tiff_rgb(&report.output_paths[0]).data, want.stacked_image.data, "ref {r}");
+        let got = tiff_rgb(&report.output_paths[0]).data;
+        // The preview stacks with floats, the single image with whole numbers.
+        let close = got.iter().zip(&want.stacked_image.data).filter(|(a, b)| a.abs_diff(**b) <= 2);
+        let share = close.count() as f64 / got.len() as f64;
+        println!("ref {r}: {share:.4} of the samples within 2");
+        assert!(share >= 0.99, "ref {r}: {share}");
     }
 }
 
@@ -3740,4 +3746,144 @@ fn single_image_progress_and_cancel() {
         assert!(matches!(res, Err(tlstack_core::TlError::Cancelled)), "{tag}: {res:?}");
         assert!(files_in(&out).is_empty(), "{tag} wrote a file");
     }
+}
+
+/// Run the frames of `single_image_run` twice more: in RAM, then forced into parts.
+fn ram_and_parts(
+    tag: &str,
+    mask: Option<&SkyMask>,
+    edit: impl FnOnce(&mut Vec<LinearImage>, &mut StackConfig),
+) -> [tlstack_core::RunReport; 2] {
+    let (_, out, paths, mut cfg) = single_image_run(tag, Some(2), edit, None, |_| {});
+    cfg.single_image.as_mut().unwrap().allow_parts = true;
+    [("ram", 1u64 << 50), ("parts", 0)].map(|(place, free)| {
+        let out = out.join(place);
+        let report = tlstack_core::sysinfo::with_free_memory_for_test(free, || {
+            process_sequence(&paths, &out, mask, &[], &[], &cfg, None, |_| {})
+        })
+        .unwrap();
+        assert_eq!(files_in(&out), ["stack_single.tif"], "{tag} {place}");
+        report
+    })
+}
+
+#[test]
+fn single_image_in_parts_is_identical() {
+    let mut mask = SkyMask::full_sky(240, 160);
+    for (i, a) in mask.alpha.iter_mut().enumerate() {
+        *a = ((130.0 - (i / 240) as f32) / 20.0).clamp(0.0, 1.0);
+    }
+    let blank = |frames: &mut Vec<LinearImage>, i: usize| {
+        frames[i] = LinearImage::new_zeroed(240, 160);
+    };
+    let mode = tlstack_core::PassthroughMode::UnalignedBlend;
+    let cases = [
+        ("p_plain", ram_and_parts("p_plain", None, |_, _| {}), 5),
+        ("p_mask", ram_and_parts("p_mask", Some(&mask), |_, _| {}), 5),
+        ("p_skip", ram_and_parts("p_skip", None, |f, _| blank(f, 4)), 4),
+        ("p_starless", ram_and_parts("p_starless", None, |f, _| blank(f, 2)), 1),
+        (
+            "p_blend",
+            ram_and_parts("p_blend", Some(&mask), |f, cfg| {
+                blank(f, 2);
+                cfg.passthrough.mode = mode;
+            }),
+            5,
+        ),
+    ];
+    for (tag, [ram, parts], combined) in cases {
+        assert_eq!((ram.in_parts, parts.in_parts), (false, true), "{tag}");
+        assert_eq!((ram.frames_combined, parts.frames_combined), (combined, combined), "{tag}");
+        let bytes = |r: &tlstack_core::RunReport| std::fs::read(&r.output_paths[0]).unwrap();
+        assert!(bytes(&ram) == bytes(&parts), "{tag}: files differ");
+    }
+}
+
+#[test]
+fn single_image_starless_blend_matches_preview() {
+    let (res, _, paths, mut cfg) = single_image_run(
+        "blend",
+        Some(2),
+        |f, cfg| {
+            f[2] = LinearImage::new_zeroed(240, 160);
+            cfg.passthrough.mode = tlstack_core::PassthroughMode::UnalignedBlend;
+        },
+        None,
+        |_| {},
+    );
+    let report = res.unwrap();
+    assert_eq!((report.passthrough_frames, report.frames_combined), (1, 5));
+    cfg.window_size = 5;
+    let want = tlstack_core::preview_single_window(&paths, 2, None, &[], &[], &cfg).unwrap();
+    let got = tiff_rgb(&report.output_paths[0]).data;
+    let close = got.iter().zip(&want.stacked_image.data).filter(|(a, b)| a.abs_diff(**b) <= 2);
+    assert!(close.count() as f64 / got.len() as f64 >= 0.99);
+}
+
+#[test]
+fn single_image_without_consent_is_refused() {
+    let res = tlstack_core::sysinfo::with_free_memory_for_test(0, || {
+        single_image_run("no_consent", None, |_, _| {}, None, |_| {})
+    });
+    assert!(
+        matches!(res.0, Err(tlstack_core::TlError::NotEnoughMemory { frames: 5, .. })),
+        "{:?}",
+        res.0
+    );
+    assert!(!res.1.exists());
+}
+
+#[test]
+fn single_image_parts_cancel_leaves_nothing() {
+    for (tag, stage) in [
+        ("p_cancel_load", "Loading frame 3/5"),
+        ("p_cancel_stack", "Stacking 5 frames"),
+    ] {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = flag.clone();
+        let mut folder_during_run = false;
+        let out = std::env::temp_dir().join(format!("tlstack_test_single_{tag}")).join("out");
+        let (res, ..) = tlstack_core::sysinfo::with_free_memory_for_test(0, || {
+            let allow = |_: &mut Vec<LinearImage>, cfg: &mut StackConfig| {
+                cfg.single_image.as_mut().unwrap().allow_parts = true;
+            };
+            single_image_run(tag, None, allow, Some(flag), |p| {
+                if p.stage == stage {
+                    folder_during_run = out.is_dir();
+                    set.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+        });
+        assert!(matches!(res, Err(tlstack_core::TlError::Cancelled)), "{tag}: {res:?}");
+        assert!(folder_during_run, "{tag}: the temporary file was there");
+        assert!(!out.exists(), "{tag} left something behind");
+    }
+}
+
+#[test]
+fn single_image_rejects_wrong_alignment() {
+    let (w, h) = (1200usize, 800usize);
+    let mut frames = generate_synthetic_sequence(&SyntheticSceneConfig {
+        width: w as u32,
+        height: h as u32,
+        num_frames: 5,
+        num_stars: 200,
+        ..Default::default()
+    })
+    .frames;
+    // Shuffle frame 4 in small tiles: as many stars as before, in other places.
+    const TILE: usize = 40;
+    let (cols, tiles) = (w / TILE, (w / TILE) * (h / TILE));
+    let source = frames[4].clone();
+    for t in 0..tiles {
+        let from = (t * 367 + 101) % tiles;
+        for y in 0..TILE {
+            let at = |t: usize| (((t / cols) * TILE + y) * w + (t % cols) * TILE) * 3;
+            let row = &source.data[at(from)..][..TILE * 3];
+            frames[4].data[at(t)..][..TILE * 3].copy_from_slice(row);
+        }
+    }
+    let swap = |f: &mut Vec<LinearImage>, _: &mut StackConfig| *f = frames;
+    let report = single_image_run("wrong", Some(2), swap, None, |_| {}).0.unwrap();
+    assert_eq!((report.frames_combined, report.alignment_failures), (4, 1));
 }

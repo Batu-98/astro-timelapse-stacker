@@ -346,6 +346,7 @@ impl StackPreset {
                 SingleImageConfig {
                     ref_index: None,
                     file_stem: self.single_image_filename.clone(),
+                    allow_parts: false,
                 }
             }),
             orientation: self.orientation,

@@ -11,8 +11,6 @@ pub mod error;
 pub mod develop;
 pub mod exif;
 pub mod flicker;
-// Used from the pipeline in the next change.
-#[allow(dead_code)]
 mod frame_store;
 pub mod gpu;
 pub mod image_buf;
@@ -28,6 +26,7 @@ pub mod platesolve;
 pub mod preset;
 pub mod sidecar;
 pub mod single_image;
+mod single_stack;
 pub mod stack;
 pub mod star_patterns;
 pub mod star_shape;
@@ -96,12 +95,14 @@ pub use sidecar::{
     XmpImport, XmpSettings, SIDECAR_FILE_NAME,
 };
 pub use single_image::{
-    fits_in_memory, sanitize_stem, single_image_required_bytes, unique_output_path,
-    SingleImageConfig, DEFAULT_SINGLE_IMAGE_STEM,
+    fits_in_memory, fits_on_disk, sanitize_stem, single_image_disk_bytes,
+    single_image_required_bytes, unique_output_path, SingleImageConfig, DEFAULT_SINGLE_IMAGE_STEM,
 };
 pub use stack::{stack_window, GroundMode, StackMode, StackParams};
 pub use stars::{detect_stars, Star, StarDetectConfig};
-pub use sysinfo::{available_memory_bytes, process_memory_mb, ProcessMemoryMb};
+pub use sysinfo::{
+    available_memory_bytes, free_disk_bytes, process_memory_mb, ProcessMemoryMb,
+};
 pub use transform::Orientation;
 pub use watermark::{
     composite_watermark_u16_rgb, composite_watermark_u8_rgb, compute_placement,

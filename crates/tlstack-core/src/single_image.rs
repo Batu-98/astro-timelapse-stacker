@@ -20,6 +20,24 @@ pub struct SingleImageConfig {
     pub ref_index: Option<usize>,
     /// File name without extension, inside the output folder.
     pub file_stem: String,
+    /// When RAM is short, stack in parts through a temporary file in the output folder instead
+    /// of refusing the run.
+    #[serde(default)]
+    pub allow_parts: bool,
+}
+
+/// Temporary disk space for stacking `frames` frames in parts. Pixels in the soft edge of a sky
+/// mask need a little more.
+pub fn single_image_disk_bytes(frames: usize, width: u32, height: u32) -> u64 {
+    (frames as u64)
+        .saturating_mul(BYTES_PER_PIXEL)
+        .saturating_mul(width as u64 * height as u64)
+}
+
+/// Whether `required` bytes fit on a drive with `available` free bytes, with a reserve to
+/// spare. Unknown free space (`None`) counts as enough.
+pub fn fits_on_disk(required: u64, available: Option<u64>) -> bool {
+    fits_in_memory(required, available)
 }
 
 /// Memory needed to stack `frames` frames of `width` x `height` pixels at once.
@@ -74,6 +92,7 @@ mod tests {
     #[test]
     fn memory_estimate_and_limit() {
         assert_eq!(single_image_required_bytes(20, 6000, 4000), 24 * 6 * 24_000_000);
+        assert_eq!(single_image_disk_bytes(20, 6000, 4000), 20 * 6 * 24_000_000);
         const GIB: u64 = 1 << 30;
         assert!(fits_in_memory(3 * GIB, Some(4 * GIB)));
         assert!(!fits_in_memory(3 * GIB + 1, Some(4 * GIB)));

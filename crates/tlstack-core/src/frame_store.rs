@@ -5,6 +5,7 @@
 //! as 1. The combination uses whole numbers only: RAM, file, CPU and GPU give the same result.
 
 use crate::align::StarTransform;
+use crate::compute::install_or_run;
 use crate::error::{Result, TlError};
 use crate::image_buf::{float_to_u16, LinearImage, SkyMask};
 use crate::stack::{estimate_sky_median_rgb, GroundMode, StackMode, StackParams};
@@ -122,7 +123,7 @@ pub(crate) fn combine_u16(vals: &mut [u16], rule: &CombineRule) -> u16 {
 
 /// Combines blocks of samples. `samples` holds frame after frame, `out.len()` samples each;
 /// a sample no frame has becomes 0.
-pub(crate) trait BandCombiner {
+pub(crate) trait BandCombiner: Send {
     fn combine(&mut self, samples: &[u16], frames: usize, rule: &CombineRule, out: &mut [u16]);
 }
 
@@ -325,6 +326,10 @@ impl<'a> FrameStore<'a> {
         })
     }
 
+    pub(crate) fn layout(&self) -> &StoreLayout<'a> {
+        &self.layout
+    }
+
     pub(crate) fn frames(&self) -> usize {
         self.frames
     }
@@ -364,8 +369,9 @@ impl<'a> FrameStore<'a> {
         }
     }
 
-    /// Combine all frames. A file is read in parts of about `read_bytes`; `on_band` gets the
-    /// number of finished parts and their total.
+    /// Combine all frames, on the threads of `pool`. A file is read in parts of about
+    /// `read_bytes`; `on_band` gets the number of each part and their total before it starts.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn combine(
         &self,
         reference: &LinearImage,
@@ -373,6 +379,7 @@ impl<'a> FrameStore<'a> {
         read_bytes: usize,
         combiner: &mut dyn BandCombiner,
         cancel: Option<&AtomicBool>,
+        pool: Option<&rayon::ThreadPool>,
         on_band: &mut dyn FnMut(usize, usize),
     ) -> Result<LinearImage> {
         let check = || match cancel {
@@ -390,6 +397,7 @@ impl<'a> FrameStore<'a> {
         let mut block: Vec<u16> = Vec::new();
 
         for (part, out) in combined.chunks_mut(band_len).enumerate() {
+            on_band(part + 1, parts);
             let start = part * band_len;
             let this_len = out.len();
             if let Storage::File { spill, .. } = &self.storage {
@@ -404,22 +412,23 @@ impl<'a> FrameStore<'a> {
                 check()?;
                 let at = b * block_len;
                 block.resize(n * out.len(), 0);
-                block
-                    .par_chunks_exact_mut(out.len())
-                    .enumerate()
-                    .for_each(|(k, dst)| {
-                        let frame = match &self.storage {
-                            Storage::Ram(frames) => &frames[k][start..],
-                            Storage::File { .. } => &band[k * this_len..],
-                        };
-                        dst.copy_from_slice(&frame[at..][..dst.len()]);
-                    });
-                combiner.combine(&block, n, &rule, out);
+                install_or_run(pool, || {
+                    block
+                        .par_chunks_exact_mut(out.len())
+                        .enumerate()
+                        .for_each(|(k, dst)| {
+                            let frame = match &self.storage {
+                                Storage::Ram(frames) => &frames[k][start..],
+                                Storage::File { .. } => &band[k * this_len..],
+                            };
+                            dst.copy_from_slice(&frame[at..][..dst.len()]);
+                        });
+                    combiner.combine(&block, n, &rule, out);
+                });
             }
-            on_band(part + 1, parts);
         }
         drop((band, block));
-        Ok(self.layout.finish(combined, reference))
+        Ok(install_or_run(pool, || self.layout.finish(combined, reference)))
     }
 }
 
@@ -659,7 +668,7 @@ mod tests {
         read_bytes: usize,
     ) -> LinearImage {
         store
-            .combine(reference, params, read_bytes, &mut CpuCombiner, None, &mut |_, _| {})
+            .combine(reference, params, read_bytes, &mut CpuCombiner, None, None, &mut |_, _| {})
             .unwrap()
     }
 
@@ -724,7 +733,7 @@ mod tests {
                 continue;
             }
             let got = file
-                .combine(reference, &params, read_bytes, &mut CpuCombiner, None, &mut |k, m| {
+                .combine(reference, &params, read_bytes, &mut CpuCombiner, None, None, &mut |k, m| {
                     calls.push((k, m))
                 })
                 .unwrap();
@@ -798,6 +807,7 @@ mod tests {
                 1 << 20,
                 &mut CpuCombiner,
                 Some(&flag),
+                None,
                 &mut |_, _| {},
             );
             assert!(matches!(result, Err(TlError::Cancelled)));

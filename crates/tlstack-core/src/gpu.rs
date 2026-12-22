@@ -304,8 +304,6 @@ pub(crate) struct AutoCombiner {
     warning: Option<String>,
 }
 
-// Used from the pipeline in the next change.
-#[allow(dead_code)]
 impl AutoCombiner {
     pub(crate) fn new(mode: ComputeMode, pixels: usize) -> Self {
         let wanted = should_attempt_gpu(mode, pixels);

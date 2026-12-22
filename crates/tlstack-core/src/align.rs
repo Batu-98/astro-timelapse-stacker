@@ -364,7 +364,6 @@ fn refine_transform(
 /// Matching the reference directly becomes unreliable when the sky has moved far, and may then
 /// return a wrong transform with a handful of matches. Here the last aligned frame predicts the
 /// transform, which is refined against the reference itself, so errors do not add up.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct GuidedAligner<'a> {
     ref_stars: &'a [Star],
     width: u32,
@@ -374,7 +373,6 @@ pub(crate) struct GuidedAligner<'a> {
     last: Option<(Vec<Star>, Matrix3<f64>)>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<'a> GuidedAligner<'a> {
     pub(crate) fn new(ref_stars: &'a [Star], width: u32, height: u32, cfg: AlignConfig) -> Self {
         Self {
@@ -393,8 +391,9 @@ impl<'a> GuidedAligner<'a> {
 
     /// Transform from the reference to the frame with these stars.
     pub(crate) fn align(&mut self, stars: Vec<Star>) -> Result<StarTransform> {
-        // Unrelated star fields still match a few stars by chance.
-        let min_matches = (self.ref_stars.len().min(stars.len()) / 20).max(4);
+        // Unrelated star fields still match a few stars by chance: any four pairs fit exactly.
+        let stars_in_both = self.ref_stars.len().min(stars.len());
+        let min_matches = (stars_in_both / 20).max((stars_in_both / 2).clamp(4, 10));
         let transform = match self
             .predict(&stars)
             .map(|h| self.refine(h, &stars))
@@ -944,6 +943,33 @@ mod guided_tests {
         }
         let tf = aligner.align(visible(&field, 2)).unwrap();
         assert_follows(&tf, &field, 2);
+    }
+
+    #[test]
+    fn guided_aligner_rejects_wrong_matches_of_few_stars() {
+        // Four pairs always fit a homography exactly, so four matches prove nothing.
+        for count in [12, 20, 60, 90] {
+            let few = |seed: u64, k: usize| {
+                let mut stars = visible(&star_field(seed), k);
+                stars.sort_by(|a, b| a.x.total_cmp(&b.x));
+                let step = stars.len() / count;
+                let picked = stars.into_iter().step_by(step.max(1)).take(count);
+                picked.collect::<Vec<_>>()
+            };
+            let reference = few(30, 0);
+            let mut aligner =
+                GuidedAligner::new(&reference, W as u32, H as u32, AlignConfig::default());
+            for seed in 31..61 {
+                let result = aligner.align(few(seed, 0));
+                assert!(result.is_err(), "{count} stars, seed {seed}: {result:?}");
+            }
+            // The same stars again, slightly shifted, still align.
+            let mut shifted = reference.clone();
+            shifted.iter_mut().for_each(|s| s.x += 6.0);
+            let tf = aligner.align(shifted).unwrap();
+            let (x, y) = tf.map_point(1500.0, 1000.0);
+            assert!((x - 1506.0).hypot(y - 1000.0) < 1.0, "{count} stars: {x} {y}");
+        }
     }
 
     #[test]

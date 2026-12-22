@@ -4,7 +4,6 @@ use crate::image_buf::{float_to_u16, LinearImage, SkyMask};
 use crate::warp::sample_warped_sky;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Pixel stacking / outlier-rejection strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -72,20 +71,6 @@ pub fn stack_window(
     sky_mask: Option<&SkyMask>,
     params: &StackParams,
 ) -> LinearImage {
-    stack_window_cancellable(frames, transforms, ref_idx, sky_mask, params, None)
-        .expect("a stack without a cancel flag always finishes")
-}
-
-/// [`stack_window`] that stops early and returns `None` once `cancel` is set.
-pub(crate) fn stack_window_cancellable(
-    frames: &[&LinearImage],
-    transforms: &[StarTransform],
-    ref_idx: usize,
-    sky_mask: Option<&SkyMask>,
-    params: &StackParams,
-    cancel: Option<&AtomicBool>,
-) -> Option<LinearImage> {
-    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
     debug_assert!(!frames.is_empty());
     debug_assert_eq!(frames.len(), transforms.len());
 
@@ -138,10 +123,6 @@ pub(crate) fn stack_window_cancellable(
             let mut devs_buf: Vec<f32> = Vec::new();
 
             for dy in 0..strip_rows {
-                // Checked per row: with 150 frames a whole strip takes many seconds.
-                if cancelled() {
-                    return;
-                }
                 let y = y0 + dy;
                 let out_row_off = (dy as usize) * row_stride;
 
@@ -249,7 +230,7 @@ pub(crate) fn stack_window_cancellable(
             }
         });
 
-    (!cancelled()).then_some(out)
+    out
 }
 
 /// `devs_buf` is scratch space for more than 32 samples, kept between calls.
@@ -380,22 +361,5 @@ mod tests {
         let got = combine_samples(&mut vals, StackMode::KappaSigma { kappa: 2.5 }, true, &mut scratch);
         assert_eq!(got, want);
         assert!((got - 0.2).abs() < 0.001, "{got}");
-    }
-
-    #[test]
-    fn cancelled_stack_returns_none() {
-        let mut img = LinearImage::new_zeroed(40, 200);
-        for (i, v) in img.data.iter_mut().enumerate() {
-            *v = (i * 37 % 60_000) as u16;
-        }
-        let frames = vec![&img; 35];
-        let tfs = vec![StarTransform::identity(); 35];
-        let params = StackParams::default();
-        let flag = AtomicBool::new(false);
-        let run = |flag| stack_window_cancellable(&frames, &tfs, 17, None, &params, Some(flag));
-        let plain = stack_window(&frames, &tfs, 17, None, &params);
-        assert_eq!(run(&flag).expect("not cancelled").data, plain.data);
-        flag.store(true, Ordering::Relaxed);
-        assert!(run(&flag).is_none());
     }
 }
