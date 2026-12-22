@@ -364,9 +364,11 @@ impl TlStackApp {
                     } else {
                         String::new()
                     };
-                    let not_run: String = sum.skipped.iter().map(|s| format!("\nNot run: {s}")).collect();
+                    let notes: String = (sum.skipped.iter().map(|s| format!("\nNot run: {s}")))
+                        .chain(sum.unaligned.iter().map(|s| format!("\nCheck {s}")))
+                        .collect();
                     let summary = format!(
-                        "Queue done! {} job(s), {} frames in {:.2}s ({:.2} fps{}){}{}{not_run}",
+                        "Queue done! {} job(s), {} frames in {:.2}s ({:.2} fps{}){}{}{notes}",
                         sum.jobs_completed,
                         sum.total_output_frames,
                         sum.elapsed_secs,
@@ -375,7 +377,7 @@ impl TlStackApp {
                         skip_part,
                         meteor_part
                     );
-                    let kind = if sum.alignment_failures > 0 || !sum.skipped.is_empty() {
+                    let kind = if sum.alignment_failures > 0 || !notes.is_empty() {
                         ToastKind::Warning
                     } else {
                         ToastKind::Success

@@ -1277,9 +1277,32 @@ fn queue_reports_skipped_jobs() {
         alignment_failures: 0,
         peak_rss_mb: None,
         skipped: vec!["Orion: Not enough memory".into()],
+        unaligned: Vec::new(),
     };
     app.tx.send(WorkerMsg::QueueDone(Ok(summary))).unwrap();
     app.poll_messages(&egui::Context::default());
     let (kind, text) = last_toast(&app);
     assert!(kind == ToastKind::Warning && text.contains("Orion: Not enough memory"), "{text}");
+}
+
+#[test]
+fn queued_single_image_with_starless_reference_warns() {
+    let dir = temp_frames_dir("single_starless", &[]);
+    for i in 0..3 {
+        let img = LinearImage::new_zeroed(64, 48);
+        save_image(&img, &dir.join(format!("f{i}.tif")), OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+    }
+    let mut app = single_image_app(0);
+    app.add_folders_to_queue(vec![dir]);
+    assert_eq!(app.batch_queue.len(), 1);
+    app.start_batch_queue();
+    let start = Instant::now();
+    while app.is_batch_running {
+        assert!(start.elapsed() < Duration::from_secs(60), "the queue did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+        app.poll_messages(&egui::Context::default());
+    }
+    let (kind, text) = last_toast(&app);
+    assert!(kind == ToastKind::Warning, "{text}");
+    assert!(text.contains("1 of 3 frames") && text.contains("too few stars"), "{text}");
 }

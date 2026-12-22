@@ -561,6 +561,7 @@ impl TlStackApp {
                 let mut total_failures = 0usize;
                 let mut peak_rss: Option<f64> = None;
                 let mut skipped: Vec<String> = Vec::new();
+                let mut unaligned: Vec<String> = Vec::new();
 
                 for (job_idx, job) in jobs.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
@@ -645,6 +646,12 @@ impl TlStackApp {
                         }
                         Err(e) => return Err(format!("Job '{}' ({}): {e}", job.label, job.input_dir.display())),
                     };
+                    if report.frames_combined > 0 && report.passthrough_frames > 0 {
+                        unaligned.push(format!(
+                            "{}: {} of {} frames combined, the reference frame has too few stars",
+                            job.label, report.frames_combined, report.input_frames
+                        ));
+                    }
 
                     total_outputs += report.output_frames;
                     if let Some(mr) = &report.meteor_report {
@@ -664,6 +671,7 @@ impl TlStackApp {
                     alignment_failures: total_failures,
                     peak_rss_mb: peak_rss.or_else(|| process_memory_mb().map(|m| m.peak_rss_mb)),
                     skipped,
+                    unaligned,
                 })
             })) {
                 Ok(r) => r,
