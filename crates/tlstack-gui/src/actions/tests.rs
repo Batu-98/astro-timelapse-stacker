@@ -945,6 +945,7 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
                 stage_timings: tlstack_core::StageTimings::default(),
                 peak_rss_mb: None,
                 output_paths: Vec::new(),
+                frames_combined: 0,
                 meteor_report: None,
                 passthrough_frames: 0,
                 exif_compensated_frames: 0,

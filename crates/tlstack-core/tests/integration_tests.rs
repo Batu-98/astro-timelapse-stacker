@@ -3529,3 +3529,215 @@ fn plate_solve_report_serialises() {
     let json = serde_json::to_string(&report.plate_solutions).unwrap();
     assert!(json.contains("\"center_ra_deg\""));
 }
+
+/// Stack 5 synthetic frames into one image. `edit` may change the frames and the settings.
+/// Returns the report and the (never pre-created) output folder.
+fn single_image_run(
+    tag: &str,
+    ref_index: Option<usize>,
+    edit: impl FnOnce(&mut Vec<LinearImage>, &mut StackConfig),
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    on_progress: impl FnMut(tlstack_core::ProgressUpdate),
+) -> (
+    tlstack_core::Result<tlstack_core::RunReport>,
+    std::path::PathBuf,
+    Vec<std::path::PathBuf>,
+    StackConfig,
+) {
+    let tmp = std::env::temp_dir().join(format!("tlstack_test_single_{tag}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("in");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    let mut cfg = StackConfig::default();
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Linear;
+    cfg.single_image = Some(tlstack_core::SingleImageConfig {
+        ref_index,
+        file_stem: "stack_single".into(),
+    });
+    let mut frames = single_image_scene().frames;
+    edit(&mut frames, &mut cfg);
+    let paths: Vec<_> = frames
+        .iter()
+        .enumerate()
+        .map(|(i, img)| {
+            let p = in_dir.join(format!("img_{i:03}.tif"));
+            save_image(img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+            p
+        })
+        .collect();
+    let out = tmp.join("out");
+    let res = process_sequence(&paths, &out, None, &[], &[], &cfg, cancel, on_progress);
+    (res, out, paths, cfg)
+}
+
+fn single_image_scene() -> tlstack_core::synthetic::SyntheticSequence {
+    generate_synthetic_sequence(&SyntheticSceneConfig {
+        width: 240,
+        height: 160,
+        num_frames: 5,
+        num_stars: 90,
+        ..Default::default()
+    })
+}
+
+fn files_in(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| rd.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[test]
+fn single_image_combines_all_frames() {
+    let (res, out, paths, mut cfg) = single_image_run("all", Some(2), |_, _| {}, None, |_| {});
+    let report = res.unwrap();
+    assert_eq!((report.output_frames, report.frames_combined), (1, 5));
+    assert_eq!(files_in(&out), ["stack_single.tif"]);
+    assert_eq!(report.output_paths, [out.join("stack_single.tif")]);
+
+    // More frames, less noise: compare with the 3-frame window around the same reference.
+    cfg.single_image = None;
+    cfg.window_size = 3;
+    let seq = process_sequence(&paths, &out.join("seq"), None, &[], &[], &cfg, None, |_| {}).unwrap();
+    assert_eq!(seq.frames_combined, 0, "only single image runs report it");
+    let scene = single_image_scene();
+    let err = |p: &std::path::Path| {
+        rmse_masked(&tiff_rgb(p), &scene.clean_reference, &scene.ground_truth_mask, true)
+    };
+    let (single, window) = (err(&report.output_paths[0]), err(&seq.output_paths[1]));
+    assert!(single < window, "single {single:.5} vs window {window:.5}");
+}
+
+#[test]
+fn single_image_reference_at_both_ends() {
+    for r in [0usize, 4] {
+        let (res, _, paths, mut cfg) =
+            single_image_run(&format!("end{r}"), Some(r), |_, _| {}, None, |_| {});
+        let report = res.unwrap();
+        assert_eq!(report.frames_combined, 5);
+        cfg.window_size = 5;
+        let want = tlstack_core::preview_single_window(&paths, r, None, &[], &[], &cfg).unwrap();
+        assert_eq!(tiff_rgb(&report.output_paths[0]).data, want.stacked_image.data, "ref {r}");
+    }
+}
+
+#[test]
+fn single_image_defaults_to_middle() {
+    let run = |tag, r| {
+        let res = single_image_run(tag, r, |_, _| {}, None, |_| {}).0.unwrap();
+        tiff_rgb(&res.output_paths[0]).data
+    };
+    let middle = run("mid_none", None);
+    assert_eq!(middle, run("mid_2", Some(2)));
+    assert_ne!(middle, run("mid_1", Some(1)));
+}
+
+#[test]
+fn single_image_ignores_timelapse_outputs() {
+    let (res, out, _, cfg) = single_image_run(
+        "only",
+        None,
+        |_, cfg| {
+            let dir = std::env::temp_dir().join("tlstack_test_single_only").join("out");
+            cfg.write_sequence = true;
+            cfg.video_export = Some(tlstack_core::VideoExportConfig {
+                output_path: dir.join("v.mp4"),
+                fps: 24,
+                codec: tlstack_core::VideoCodec::H264Mp4,
+                resolution: Default::default(),
+                aspect: Default::default(),
+                fit_mode: Default::default(),
+                quality: Default::default(),
+            });
+            cfg.meteor_export = Some(tlstack_core::MeteorExportConfig {
+                output_path: dir.join("m.tif"),
+                sensitivity: tlstack_core::MeteorSensitivity::Medium,
+                coord_mode: tlstack_core::MeteorCoordMode::Original,
+            });
+        },
+        None,
+        |_| {},
+    );
+    let report = res.unwrap();
+    assert!(report.meteor_report.is_none());
+    assert_eq!(files_in(&out), ["stack_single.tif"]);
+    assert!(cfg.video_export.is_some(), "the caller's settings are not changed");
+
+    let mut none = StackConfig::default();
+    none.write_sequence = false;
+    assert!(!none.has_output());
+    none.single_image = cfg.single_image;
+    assert!(none.has_output());
+}
+
+#[test]
+fn single_image_does_not_overwrite() {
+    let (res, out, paths, cfg) = single_image_run("twice", Some(0), |_, _| {}, None, |_| {});
+    let first = res.unwrap().output_paths[0].clone();
+    let before = std::fs::read(&first).unwrap();
+    let again = process_sequence(&paths, &out, None, &[], &[], &cfg, None, |_| {}).unwrap();
+    assert_eq!(again.output_paths, [out.join("stack_single_2.tif")]);
+    assert_eq!(files_in(&out), ["stack_single.tif", "stack_single_2.tif"]);
+    assert_eq!(std::fs::read(&first).unwrap(), before);
+}
+
+#[test]
+fn single_image_counts_skipped_frames() {
+    let blank_others = |frames: &mut Vec<LinearImage>, _: &mut StackConfig| {
+        for i in [0, 1, 3, 4] {
+            frames[i] = LinearImage::new_zeroed(240, 160);
+        }
+    };
+    let (res, out, ..) = single_image_run("skipped", Some(2), blank_others, None, |_| {});
+    let report = res.unwrap();
+    assert_eq!((report.frames_combined, report.alignment_failures), (1, 4));
+    assert_eq!(files_in(&out), ["stack_single.tif"]);
+}
+
+#[test]
+fn single_image_starless_reference() {
+    let blank_ref = |frames: &mut Vec<LinearImage>, _: &mut StackConfig| {
+        frames[2] = LinearImage::new_zeroed(240, 160);
+    };
+    let report = single_image_run("starless", Some(2), blank_ref, None, |_| {}).0.unwrap();
+    assert_eq!((report.passthrough_frames, report.frames_combined), (1, 1));
+}
+
+#[test]
+fn single_image_rejects_bad_input() {
+    let one_frame = |frames: &mut Vec<LinearImage>, _: &mut StackConfig| frames.truncate(1);
+    let few = single_image_run("one", None, one_frame, None, |_| {}).0;
+    assert!(matches!(few, Err(tlstack_core::TlError::InvalidConfig(_))), "{few:?}");
+    let range = single_image_run("range", Some(5), |_, _| {}, None, |_| {}).0;
+    assert!(matches!(range, Err(tlstack_core::TlError::InvalidConfig(_))), "{range:?}");
+}
+
+#[test]
+fn single_image_progress_and_cancel() {
+    let mut seen = Vec::new();
+    single_image_run("progress", None, |_, _| {}, None, |p| {
+        seen.push((p.stage, p.completed_outputs, p.total_outputs));
+    })
+    .0
+    .unwrap();
+    for k in 1..=5 {
+        assert!(seen.contains(&(format!("Loading frame {k}/5"), k, 6)), "{seen:?}");
+    }
+    assert!(seen.contains(&("Stacking 5 frames".into(), 5, 6)), "{seen:?}");
+    assert_eq!(seen.last().map(|s| (s.1, s.2)), Some((6, 6)));
+
+    // Cancel while loading, and while the final stages run.
+    for (tag, stage) in [("cancel_load", "Loading frame 2/5"), ("cancel_stack", "Stacking 5 frames")] {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let set = flag.clone();
+        let (res, out, ..) = single_image_run(tag, None, |_, _| {}, Some(flag), move |p| {
+            if p.stage == stage {
+                set.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(res, Err(tlstack_core::TlError::Cancelled)), "{tag}: {res:?}");
+        assert!(files_in(&out).is_empty(), "{tag} wrote a file");
+    }
+}

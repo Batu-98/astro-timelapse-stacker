@@ -16,7 +16,7 @@ use crate::error::{Result, TlError};
 use crate::flicker::{apply_gain_in_place, deflicker_gains, measure_frame_luma, FlickerConfig};
 use crate::gpu::{
     apply_develop_and_masks_with_compute, should_attempt_gpu, stack_window_with_compute,
-    ComputeRunInfo,
+    ComputeRunInfo, GPU_MAX_STACK_FRAMES,
 };
 use crate::image_buf::{DecodedFrame, LinearImage, SkyMask};
 use crate::io::{
@@ -30,14 +30,19 @@ use crate::platesolve::{
     detect_for_solve, focal_px, solve, FocalSweep, PlateSolution, SolveFailure, SolveInput,
     SolveOptions,
 };
-use crate::stack::{GroundMode, StackMode, StackParams};
+use crate::single_image::{
+    fits_in_memory, sanitize_stem, single_image_required_bytes, unique_output_path,
+    SingleImageConfig,
+};
+use crate::stack::{stack_window_cancellable, GroundMode, StackMode, StackParams};
 use crate::stars::{detect_stars, Star, StarDetectConfig};
-use crate::sysinfo::process_memory_mb;
+use crate::sysinfo::{available_memory_bytes, process_memory_mb};
 use crate::transform::Orientation;
 use crate::watermark::{LoadedWatermark, WatermarkConfig};
 use nalgebra::Matrix3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -352,6 +357,10 @@ pub struct StackConfig {
     /// Optional bonus Photoshop-compatible Layered TIFF containing only frames with detected meteor/sky trails.
     #[serde(default)]
     pub meteor_export: Option<MeteorExportConfig>,
+    /// Stack every input frame into one image instead of a timelapse. While set, the window
+    /// settings, sequence, video and meteor outputs and anti-flicker are ignored.
+    #[serde(default)]
+    pub single_image: Option<SingleImageConfig>,
     /// Non-destructive output orientation (applied on preview & export; never mutates source files).
     #[serde(default)]
     pub orientation: Orientation,
@@ -404,6 +413,7 @@ impl Default for StackConfig {
             output_prefix: "stacked_".to_string(),
             video_export: None,
             meteor_export: None,
+            single_image: None,
             orientation: Orientation::IDENTITY,
             watermark: WatermarkConfig::default(),
             compute: ComputeSettings::default(),
@@ -415,6 +425,64 @@ impl Default for StackConfig {
             masks: MaskStack::default(),
             plate_solve: None,
         }
+    }
+}
+
+impl StackConfig {
+    /// Whether a run with these settings writes anything.
+    pub fn has_output(&self) -> bool {
+        self.single_image.is_some()
+            || self.write_sequence
+            || self.video_export.is_some()
+            || self.meteor_export.is_some()
+    }
+
+    /// The settings a run over `frames` input frames really uses. A single image stack is one
+    /// window over all frames with every timelapse output off; anti-flicker evens out
+    /// brightness between output frames, so it has nothing to do there.
+    fn effective(&self, frames: usize) -> Result<Cow<'_, StackConfig>> {
+        let Some(single) = &self.single_image else {
+            return Ok(Cow::Borrowed(self));
+        };
+        if frames < 2 {
+            return Err(TlError::InvalidConfig(format!(
+                "A single image needs at least 2 frames, found {frames}"
+            )));
+        }
+        if let Some(r) = single.ref_index.filter(|r| *r >= frames) {
+            return Err(TlError::InvalidConfig(format!(
+                "Reference frame {r} is outside the {frames} input frames"
+            )));
+        }
+        Ok(Cow::Owned(StackConfig {
+            window_size: frames,
+            write_sequence: false,
+            video_export: None,
+            meteor_export: None,
+            flicker: FlickerConfig::default(),
+            ..self.clone()
+        }))
+    }
+
+    fn windows(&self, frames: usize) -> Result<Vec<(usize, usize, usize)>> {
+        match &self.single_image {
+            Some(single) => Ok(vec![(0, frames, single.ref_index.unwrap_or(frames / 2))]),
+            None => plan_windows(frames, self.window_size, self.stride, self.edge_handling),
+        }
+    }
+}
+
+/// Refuse a single image stack whose frames, beyond the one already decoded, do not fit in
+/// the free memory.
+fn check_memory(frames: usize, width: u32, height: u32, available: Option<u64>) -> Result<()> {
+    let required = single_image_required_bytes(frames.saturating_sub(1), width, height);
+    match available {
+        Some(free) if !fits_in_memory(required, available) => Err(TlError::NotEnoughMemory {
+            frames,
+            required_mb: required >> 20,
+            available_mb: free >> 20,
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -467,6 +535,8 @@ pub struct RunReport {
     pub stage_timings: StageTimings,
     pub peak_rss_mb: Option<f64>,
     pub output_paths: Vec<PathBuf>,
+    /// Single image runs: frames that went into the image, the reference included (0 otherwise).
+    pub frames_combined: usize,
     pub meteor_report: Option<MeteorReport>,
     /// Output frames emitted through the starless passthrough path.
     pub passthrough_frames: usize,
@@ -641,18 +711,11 @@ pub fn process_sequence(
     mut on_progress: impl FnMut(ProgressUpdate),
 ) -> Result<RunReport> {
     let t0 = Instant::now();
-    let windows = plan_windows(
-        input_frames.len(),
-        cfg.window_size,
-        cfg.stride,
-        cfg.edge_handling,
-    )?;
-
-    if !cfg.write_sequence && cfg.video_export.is_none() && cfg.meteor_export.is_none() {
-        return Err(TlError::InvalidConfig(
-            "No output enabled: enable image sequence, video export, or meteor layer export."
-                .into(),
-        ));
+    let effective = cfg.effective(input_frames.len())?;
+    let cfg = effective.as_ref();
+    let windows = cfg.windows(input_frames.len())?;
+    if !cfg.has_output() {
+        return Err(no_output_error());
     }
 
     let init_mem = process_memory_mb();
@@ -704,12 +767,13 @@ pub fn process_sequence_with_masters(
     mut on_progress: impl FnMut(ProgressUpdate),
 ) -> Result<RunReport> {
     let t0 = Instant::now();
-    if !cfg.write_sequence && cfg.video_export.is_none() && cfg.meteor_export.is_none() {
-        return Err(TlError::InvalidConfig(
-            "No output enabled: enable image sequence, video export, or meteor layer export."
-                .into(),
-        ));
+    let effective = cfg.effective(input_frames.len())?;
+    let cfg = effective.as_ref();
+    if !cfg.has_output() {
+        return Err(no_output_error());
     }
+    let single = cfg.single_image.as_ref();
+    let mut frames_combined = 0usize;
 
     let is_meteor_only =
         !cfg.write_sequence && cfg.video_export.is_none() && cfg.meteor_export.is_some();
@@ -727,12 +791,7 @@ pub fn process_sequence_with_masters(
             EdgeHandling::KeepFrameCount,
         )?
     } else {
-        plan_windows(
-            input_frames.len(),
-            cfg.window_size,
-            cfg.stride,
-            cfg.edge_handling,
-        )?
+        cfg.windows(input_frames.len())?
     };
 
     if cfg.write_sequence {
@@ -888,6 +947,10 @@ pub fn process_sequence_with_masters(
             match expected_dims {
                 None => {
                     expected_dims = Some((image.width, image.height));
+                    if single.is_some() {
+                        let free = available_memory_bytes();
+                        check_memory(input_frames.len(), image.width, image.height, free)?;
+                    }
                     if sky_mask.is_some() {
                         prepared_mask = prepare_mask(sky_mask, image.width, image.height, cfg);
                     }
@@ -955,6 +1018,16 @@ pub fn process_sequence_with_masters(
                 image,
                 stars,
             });
+
+            if single.is_some() {
+                let (loaded, total) = (ring.len(), input_frames.len());
+                let stage = format!("Loading frame {loaded}/{total}");
+                on_progress(single_image_progress(stage, loaded, total, path, t0));
+                if loaded == total {
+                    let stage = format!("Stacking {total} frames");
+                    on_progress(single_image_progress(stage, loaded, total, path, t0));
+                }
+            }
         }
 
         // Gather references for the current window from the ring buffer
@@ -1091,17 +1164,39 @@ pub fn process_sequence_with_masters(
             }
         } else {
             let t_stack = Instant::now();
+            // A starless window has no sky motion to separate from the ground.
+            let stack_mask = prepared_mask.as_ref().filter(|_| !passthrough);
+            // Large single image stacks take minutes on the CPU: let Cancel stop them midway.
+            let long_stack = single.is_some() && aligned_imgs.len() > GPU_MAX_STACK_FRAMES;
             let (mut stacked, stack_info) = install_or_run(worker_pool.as_ref(), || {
-                stack_window_with_compute(
+                if long_stack {
+                    let info = ComputeRunInfo {
+                        backend_label: "CPU".into(),
+                        ..Default::default()
+                    };
+                    return stack_window_cancellable(
+                        &aligned_imgs,
+                        &aligned_transforms,
+                        aligned_ref_rel,
+                        stack_mask,
+                        &cfg.stack,
+                        cancel.as_deref(),
+                    )
+                    .map(|img| (img, info));
+                }
+                Some(stack_window_with_compute(
                     &aligned_imgs,
                     &aligned_transforms,
                     aligned_ref_rel,
-                    // A starless window has no sky motion to separate from the ground.
-                    prepared_mask.as_ref().filter(|_| !passthrough),
+                    stack_mask,
                     &cfg.stack,
                     cfg.compute.compute_mode,
-                )
-            });
+                ))
+            })
+            .ok_or(TlError::Cancelled)?;
+            if single.is_some() {
+                frames_combined = aligned_imgs.len();
+            }
             record_compute(stack_info);
             timings.stack_secs += t_stack.elapsed().as_secs_f64();
 
@@ -1270,6 +1365,29 @@ pub fn process_sequence_with_masters(
                 }))
             };
             let export_img = oriented_owned.as_ref().unwrap_or(&stacked);
+            if let Some(single) = single {
+                if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(TlError::Cancelled);
+                }
+                std::fs::create_dir_all(output_dir)?;
+                // The free name is picked only now, so queued jobs never choose the same one.
+                let out_path = unique_output_path(
+                    output_dir,
+                    &sanitize_stem(&single.file_stem),
+                    cfg.output_format.extension(),
+                );
+                install_or_run(worker_pool.as_ref(), || {
+                    save_image_with_watermark(
+                        export_img,
+                        &out_path,
+                        cfg.output_format,
+                        cfg.output_gamma,
+                        cfg.exposure_stops,
+                        wm_pair,
+                    )
+                })?;
+                output_paths.push(out_path);
+            }
             if cfg.write_sequence {
                 let fname = format!(
                     "{}{:05}.{}",
@@ -1317,10 +1435,15 @@ pub fn process_sequence_with_masters(
         } else {
             format!("Stacking window {}/{}", completed, windows.len())
         };
+        // Single image runs count loaded frames, plus one step for the image itself.
+        let (stage, completed, total) = match single {
+            Some(_) => ("Image saved".into(), input_frames.len() + 1, input_frames.len() + 1),
+            None => (stage, completed, windows.len()),
+        };
         on_progress(ProgressUpdate {
             stage,
             completed_outputs: completed,
-            total_outputs: windows.len(),
+            total_outputs: total,
             current_frame_name: cur_name,
             matched_stars: avg_inliers,
             rms_error_px: avg_rms,
@@ -1473,6 +1596,7 @@ pub fn process_sequence_with_masters(
         stage_timings: timings,
         peak_rss_mb: final_mem.map(|m| m.peak_rss_mb),
         output_paths,
+        frames_combined,
         meteor_report,
         passthrough_frames,
         exif_compensated_frames,
@@ -1481,6 +1605,44 @@ pub fn process_sequence_with_masters(
         gpu_fallback_warning,
         plate_solutions,
     })
+}
+
+fn no_output_error() -> TlError {
+    TlError::InvalidConfig(
+        "No output enabled: enable image sequence, video export, or meteor layer export.".into(),
+    )
+}
+
+/// Progress while a single image stack loads its `total` frames. The image itself counts as
+/// one more step.
+fn single_image_progress(
+    stage: String,
+    loaded: usize,
+    total: usize,
+    path: &Path,
+    t0: Instant,
+) -> ProgressUpdate {
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+    let frames_per_sec = loaded as f64 / elapsed_secs.max(1e-6);
+    let mem = process_memory_mb();
+    ProgressUpdate {
+        stage,
+        completed_outputs: loaded,
+        total_outputs: total + 1,
+        current_frame_name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        matched_stars: 0,
+        rms_error_px: 0.0,
+        alignment_failures: 0,
+        elapsed_secs,
+        frames_per_sec,
+        // The stacking time is not known yet, so no estimate is better than a wrong one.
+        eta_secs: None,
+        rss_mb: mem.map(|m| m.rss_mb),
+        peak_rss_mb: mem.map(|m| m.peak_rss_mb),
+    }
 }
 
 /// Anti-flicker first pass: one brightness value per input frame, then one gain per frame.
@@ -1822,5 +1984,26 @@ mod tests {
         assert!(exif_datetime_seconds("2026:13:01 00:00:00").is_none());
         assert!(exif_datetime_seconds("2026:12:19 24:00:00").is_none());
         assert!(exif_datetime_seconds("not a date").is_none());
+    }
+}
+
+#[cfg(test)]
+mod single_image_tests {
+    use super::*;
+
+    #[test]
+    fn memory_is_checked_for_the_frames_still_to_load() {
+        // 24 MP, 41 frames: the first is loaded, 40 + 4 working frames are still needed.
+        let need = 44 * 6 * 24_000_000u64;
+        let reserve = 1u64 << 30;
+        assert!(check_memory(41, 6000, 4000, Some(need + reserve)).is_ok());
+        assert!(check_memory(41, 6000, 4000, None).is_ok());
+        match check_memory(41, 6000, 4000, Some(need + reserve - 1)) {
+            Err(TlError::NotEnoughMemory { frames, required_mb, available_mb }) => {
+                assert_eq!((frames, required_mb), (41, need >> 20));
+                assert_eq!(available_mb, (need + reserve - 1) >> 20);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

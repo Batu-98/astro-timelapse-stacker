@@ -202,6 +202,9 @@ fn run_develop_and_masks_cpu(
     }
 }
 
+/// Most frames the GPU stacker takes (the size of its shader's sample arrays).
+pub(crate) const GPU_MAX_STACK_FRAMES: usize = 32;
+
 /// Run `stack_window` using the requested `ComputeMode` (strip-based GPU shader when enabled
 /// and beneficial; automatic CPU fallback on error or `N > 32`).
 pub fn stack_window_with_compute(
@@ -213,7 +216,7 @@ pub fn stack_window_with_compute(
     mode: ComputeMode,
 ) -> (LinearImage, ComputeRunInfo) {
     let pixels = frames.get(ref_idx).map_or(0, |f| f.pixel_count());
-    let gpu_eligible = frames.len() <= 32 && frames.len() > 1 && should_attempt_gpu(mode, pixels);
+    let gpu_eligible = frames.len() <= GPU_MAX_STACK_FRAMES && frames.len() > 1 && should_attempt_gpu(mode, pixels);
 
     if gpu_eligible {
         #[cfg(feature = "gpu")]
@@ -1325,7 +1328,7 @@ mod imp {
         let ref_img = frames[ref_idx];
         let (w, h) = (ref_img.width, ref_img.height);
         let n = frames.len();
-        if w == 0 || h == 0 || n == 0 || n > 32 {
+        if w == 0 || h == 0 || n == 0 || n > GPU_MAX_STACK_FRAMES {
             return Err("Unsupported frame dimensions or window size for GPU stack".into());
         }
 

@@ -320,6 +320,7 @@ impl StackPreset {
             output_prefix: self.output_prefix.clone(),
             video_export,
             meteor_export,
+            single_image: None,
             orientation: self.orientation,
             watermark: self.watermark.clone(),
             compute: ComputeSettings::default(),
