@@ -6,7 +6,7 @@ use crate::error::{Result, TlError};
 use crate::frame_store::{FrameStore, StoreLayout, StorePlace};
 use crate::gpu::{AutoCombiner, ComputeRunInfo};
 use crate::image_buf::{LinearImage, SkyMask};
-use crate::lens::CalibrationFrame;
+use crate::lens::{sky_motion, CalibrationFrame, MIN_MOTION};
 use crate::pipeline::{PassthroughMode, StackConfig, StageTimings};
 use crate::single_image::{
     fits_in_memory, fits_on_disk, single_image_required_bytes, SingleImageConfig,
@@ -232,11 +232,13 @@ impl SingleStack<'_> {
         let half = LENS_FRAMES / 2;
         let left = half.max(LENS_FRAMES.saturating_sub(after)).min(before);
         let right = (LENS_FRAMES - left).min(after);
+        let step = |span: usize, count: usize| (span / count.max(1)).clamp(1, LENS_MAX_STEP);
+        let farthest = (step(before, left) * left).max(step(after, right) * right);
         let mut frames = Vec::with_capacity(LENS_FRAMES);
         for (backward, span, count) in [(true, before, left), (false, after, right)] {
             aligner.restart();
             let goal = frames.len() + count;
-            let mut step = (span / count.max(1)).clamp(1, LENS_MAX_STEP);
+            let mut step = step(span, count);
             let mut offset = 0;
             for _ in 0..2 * count {
                 if frames.len() == goal || offset + step > span {
@@ -249,6 +251,13 @@ impl SingleStack<'_> {
                 let t_align = Instant::now();
                 match aligner.align(stars.clone()) {
                     Ok(rough) => {
+                        let motion = sky_motion(&rough, image.width, image.height);
+                        if frames.is_empty() && motion * (farthest as f64) < MIN_MOTION * at as f64 {
+                            log::info!("The sky turns too little to measure the lens");
+                            on_step(SingleStep::MeasuringLens(1, left + right, index));
+                            aligner.restart();
+                            return Ok(());
+                        }
                         frames.push(CalibrationFrame { stars, rough });
                         offset = at;
                     }

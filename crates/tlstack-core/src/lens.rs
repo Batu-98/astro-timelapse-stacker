@@ -18,9 +18,8 @@ const MIN_PAIRS: usize = 150;
 /// Matches a frame needs to take part, and how many such frames are needed.
 const MIN_FRAME_PAIRS: usize = 12;
 const MIN_FRAMES: usize = 3;
-/// How far a corner or the centre has to move in some frame, in image diagonals. The focal length
-/// cannot be told from less.
-const MIN_MOTION: f64 = 0.01;
+/// `sky_motion` some frame needs: the focal length cannot be told from less.
+pub(crate) const MIN_MOTION: f64 = 0.01;
 /// How far the principal point usually is from the centre, in half image diagonals.
 const CENTER_SPREAD: f64 = 0.02;
 /// Usual size of the radial terms.
@@ -157,6 +156,18 @@ pub(crate) struct CalibrationFrame {
     pub(crate) rough: StarTransform,
 }
 
+/// How far the corners and the centre move at most, in image diagonals.
+pub(crate) fn sky_motion(rough: &StarTransform, width: u32, height: u32) -> f64 {
+    let (w, h) = (width as f32, height as f32);
+    [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), (0.5 * w, 0.5 * h)]
+        .map(|(x, y)| {
+            let (mx, my) = rough.map_point(x, y);
+            ((mx - x).hypot(my - y) / w.hypot(h)) as f64
+        })
+        .into_iter()
+        .fold(0.0, f64::max)
+}
+
 type Pair = ((f64, f64), (f64, f64));
 
 /// Find the lens from frames of one sequence. `None` if the stars do not settle it.
@@ -169,21 +180,19 @@ pub(crate) fn fit_lens(
     let (w, h) = (width as f64, height as f64);
     let half_diag = 0.5 * w.hypot(h);
     let middle = (0.5 * (w - 1.0), 0.5 * (h - 1.0));
-    let rough = |f: &CalibrationFrame, x: f64, y: f64| {
-        let (mx, my) = f.rough.map_point(x as f32, y as f32);
-        (mx as f64, my as f64)
-    };
     let (mut used, mut pairs): (Vec<&CalibrationFrame>, Vec<Vec<Pair>>) = frames
         .iter()
-        .map(|f| (f, match_stars(ref_stars, &f.stars, 2.0, |x, y| Some(rough(f, x, y)))))
+        .map(|f| {
+            let matched = match_stars(ref_stars, &f.stars, 2.0, |x, y| {
+                let (mx, my) = f.rough.map_point(x as f32, y as f32);
+                Some((mx as f64, my as f64))
+            });
+            (f, matched)
+        })
         .filter(|(_, p)| p.len() >= MIN_FRAME_PAIRS)
         .unzip();
-    let spots = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), middle];
-    let motion = used
-        .iter()
-        .flat_map(|f| spots.map(|(x, y)| (rough(f, x, y).0 - x).hypot(rough(f, x, y).1 - y)))
-        .fold(0.0, f64::max);
-    if used.len() < MIN_FRAMES || motion < MIN_MOTION * 2.0 * half_diag {
+    let motion = used.iter().map(|f| sky_motion(&f.rough, width, height)).fold(0.0, f64::max);
+    if used.len() < MIN_FRAMES || motion < MIN_MOTION {
         return None;
     }
 

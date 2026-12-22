@@ -4034,6 +4034,17 @@ fn single_image_lens_progress_and_cancel() {
         assert_eq!(seen.iter().filter(|s| s.0 == format!("Loading frame {k}/12")).count(), 1);
     }
 
+    // The sky hardly moves: one frame is enough to tell that the lens cannot be measured.
+    let (still_sky, _) = distorted_sequence(12, 0.02);
+    let swap = |f: &mut Vec<LinearImage>, _: &mut StackConfig| *f = still_sky;
+    let mut measured = 0;
+    single_image_run("lens_still", None, swap, None, |p| {
+        measured += p.stage.starts_with("Measuring the lens") as usize;
+    })
+    .0
+    .unwrap();
+    assert_eq!(measured, 1);
+
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let set = flag.clone();
     let swap = |f: &mut Vec<LinearImage>, _: &mut StackConfig| *f = frames;
