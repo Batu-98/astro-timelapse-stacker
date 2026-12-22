@@ -174,13 +174,17 @@ TL02, 24 MP, hand-painted mask, kappa-sigma. The output files of all runs with t
 | 150 | RAM | CPU | 102 s | 119 s | 22,117 MB |
 | 150 | RAM | GPU | 98 s | 107 s | 22,361 MB |
 | 150 | parts | GPU | 102 s | 118 s | 1,965 MB |
+| 330 | parts | GPU | 257 s | 329 s | 3,005 MB |
 | 648 | parts | GPU | 661 s | 756 s | 1,984 MB |
 
-- No frame was skipped; at 648 frames the average was 240 matched stars and 0.83 px RMS.
+- The 330-frame run went into parts by itself with 42.7 GB of RAM free. The other parts runs simulated 4 GB of free RAM;
+  with more RAM free the file is read in larger pieces (up to 2 GiB), hence the higher peak.
+- No frame was skipped; at 648 frames the average was 240 matched stars and 0.83 px RMS
+  (matched stars only, so this says nothing about stars that do not fit).
 - Peak RAM was up to 405 MB above the estimate with `+ 4`, so the estimate now adds 7 frames.
 - Cancel took 0.2 s while loading and 0.5 s while combining in parts. After killing the process, its 6 GB temporary
   file was gone.
-- With 648 frames, faint stars in the extreme upper corners smear along the sky motion; the centre and the edges stay
+- With 648 frames, stars in the extreme upper corners smear along the sky motion, and bright ones break up; the centre and the edges stay
   sharp. With 150 frames the corners look like those of the phase 1 still. The likely cause is lens distortion that the
   alignment model does not fully describe after so much sky rotation; this was not investigated further.
 
