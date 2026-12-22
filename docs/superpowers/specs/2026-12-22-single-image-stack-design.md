@@ -129,6 +129,38 @@ stacking took 0.3 s. A mask that calls trees "sky" leaves a noisy, smeared edge 
      Measure first; use the CPU above the count where the GPU stops being faster.
    - The temporary file is deleted on success, error and cancel, and leftovers from a crash at the next start.
 
+## Phase 2 design (settled after measuring)
+
+**Measured** on an RTX 4070 and a 20-thread CPU, 24 MP, random data with 2 % missing samples:
+
+| Frames | CPU combine | GPU, binary search | GPU, insertion sort | Longest GPU dispatch |
+| ---: | ---: | ---: | ---: | ---: |
+| 40 | 2.8 s | 1.3 s | 2.2 s | 6 ms |
+| 150 | 10-17 s | 6.5-8 s | 21-23 s | 39 ms |
+| 648 | 90 s | 54 s | not run | 87 ms |
+
+Warping one frame on the CPU takes 0.11-0.16 s, writing to the NVMe disk ran at 0.96 GB/s.
+
+- **One path for every single image.** Each frame is decoded, aligned, warped onto the reference grid and dropped.
+  Only the warped frames are kept, in RAM or in a temporary file, then combined row band by row band.
+  The phase 1 path (all frames in the ring, then `stack_window`) is removed. Timelapse code does not change.
+- **Alignment far from the reference.** Measured on TL02 (648 frames, reference 324): the aligner matches the
+  reference directly up to about 230 frames away (174+ stars, up to 1.2 px). Beyond that it sometimes returns a wrong
+  transform with 5-7 matched stars and no error. Single images therefore load outward from the reference: the last
+  aligned neighbour predicts the transform, which is then refined directly against the reference, so errors do not add
+  up. In a prototype this matched 166 or more stars at 1.0-1.2 px over the whole sequence. A result with fewer
+  matches than 5 % of the stars (at least 4) counts as failed and the frame is skipped.
+- **Whole numbers.** Warped samples are 16-bit; 0 means "no sample", so a truly black sample is stored as 1. Combining
+  uses integers, so RAM and disk give identical files, and the combine step gives identical results on CPU and GPU
+  (later GPU steps such as develop still differ by up to 2 steps, as before). Against phase 1 the difference is
+  rounding only (at most 1 step of 65,535, except where a sample sits exactly on the rejection limit).
+- **GPU.** The shader finds the median by binary search over the value bits instead of sorting. It works up to
+  2,048 frames (WGSL guarantees 8 KB of private memory); above that the CPU is used. It stayed far from the Windows GPU timeout. Warping stays on the CPU: it is not the slow part.
+- **Disk.** 6 bytes per pixel and frame, plus the same again only for pixels in the soft edge of the mask.
+  The file lives in the output folder and is opened so that the system deletes it when it is closed, also after a
+  crash. Free space (less 1 GiB) is checked before writing; if it cannot be read, the check is skipped.
+- **Consent.** The core uses the disk only when the job allows it. The GUI asks first. Queued jobs always allow it.
+
 ## Constraints
 
 - Timelapse output stays bit-identical. Old presets and saved GUI state load as Timelapse.
