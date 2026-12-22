@@ -10,6 +10,13 @@ type CachedMasters = (
 );
 type BuiltMasters = (Option<Arc<MasterDark>>, Option<Arc<MasterFlat>>);
 
+/// Nobody may be there to ask when a queued job runs, so it may always process in parts.
+fn allow_parts_in_queue(cfg: &mut StackConfig) {
+    if let Some(single) = &mut cfg.single_image {
+        single.allow_parts = true;
+    }
+}
+
 impl TlStackApp {
     pub(crate) fn load_input_dir(&mut self, dir: PathBuf) {
         // Every entry point (dialog, drag-and-drop, recent list, rescan) goes through here.
@@ -277,12 +284,37 @@ impl TlStackApp {
             frames,
             required_mb: required >> 20,
             available_mb: free >> 20,
+            disk_mb: single_image_disk_bytes(frames, img.width, img.height) >> 20,
+            free_disk_mb: None,
+            then: AfterMemoryDialog::Run,
         })
+    }
+
+    /// Ask how to go on when a single image stack does not fit in RAM.
+    pub(crate) fn ask_about_memory(&mut self, short: MemoryShortfall) {
+        let out_dir = self
+            .output_dir
+            .clone()
+            .or_else(|| self.input_dir.as_ref().map(|d| d.join("stacked_out")));
+        let free_disk_mb = out_dir.and_then(|d| free_disk_bytes(&d)).map(|b| b >> 20);
+        self.memory_dialog = Some(MemoryShortfall { free_disk_mb, ..short });
+    }
+
+    /// The user agreed to process the single image in parts: go on with what they started.
+    pub(crate) fn process_in_parts(&mut self) {
+        let Some(short) = self.memory_dialog.filter(MemoryShortfall::can_process_in_parts) else {
+            return;
+        };
+        self.memory_dialog = None;
+        match short.then {
+            AfterMemoryDialog::Run => self.start_batch(true),
+            AfterMemoryDialog::Queue => self.queue_current(true),
+        }
     }
 
     /// Checks a single image stack before it starts or is queued, and tells the user what is
     /// wrong. Always true in timelapse mode.
-    fn single_image_ready(&mut self) -> bool {
+    fn single_image_ready(&mut self, then: AfterMemoryDialog, in_parts_ok: bool) -> bool {
         if self.output_mode != OutputMode::SingleImage {
             return true;
         }
@@ -290,11 +322,23 @@ impl TlStackApp {
             self.notify(ToastKind::Info, "A single image needs at least 2 frames. Include more in the Frames list.");
             return false;
         }
-        self.memory_dialog = self.single_image_shortfall(available_memory_bytes());
-        self.memory_dialog.is_none()
+        if in_parts_ok {
+            return true;
+        }
+        match self.single_image_shortfall(available_memory_bytes()) {
+            Some(short) => {
+                self.ask_about_memory(MemoryShortfall { then, ..short });
+                false
+            }
+            None => true,
+        }
     }
 
     pub(crate) fn start_batch_stack(&mut self) {
+        self.start_batch(false);
+    }
+
+    fn start_batch(&mut self, in_parts_ok: bool) {
         if self.input_frames.is_empty() || self.is_batch_running {
             return;
         }
@@ -315,14 +359,17 @@ impl TlStackApp {
             }
             None => PathBuf::new(),
         };
-        if !self.single_image_ready() {
+        if !self.single_image_ready(AfterMemoryDialog::Run, in_parts_ok) {
             return;
         }
-        let cfg = self.build_effective_config_for_output(if out_dir.as_os_str().is_empty() {
+        let mut cfg = self.build_effective_config_for_output(if out_dir.as_os_str().is_empty() {
             None
         } else {
             Some(out_dir.as_path())
         });
+        if let Some(single) = &mut cfg.single_image {
+            single.allow_parts = in_parts_ok;
+        }
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
@@ -342,6 +389,8 @@ impl TlStackApp {
 
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
+            // RAM that ran short since the check is a question, not an error.
+            let mut short = None;
             let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (master_dark, master_flat) = cfg
                     .compute
@@ -368,7 +417,12 @@ impl TlStackApp {
                         let _ = tx_prog.send(WorkerMsg::BatchProgress(p));
                     },
                 )
-                .map_err(|e| e.to_string())
+                .map_err(|e| {
+                    if let TlError::NotEnoughMemory { frames, required_mb, available_mb } = e {
+                        short = Some(WorkerMsg::MemoryShort { frames, required_mb, available_mb });
+                    }
+                    e.to_string()
+                })
             })) {
                 Ok(r) => r,
                 Err(p) => Err(format!(
@@ -376,14 +430,18 @@ impl TlStackApp {
                     panic_payload_to_string(p)
                 )),
             };
-            let _ = tx.send(WorkerMsg::BatchDone {
+            let _ = tx.send(short.unwrap_or_else(|| WorkerMsg::BatchDone {
                 output_dir: out_dir_done,
                 result: Box::new(res),
-            });
+            }));
         });
     }
 
     pub(crate) fn add_current_to_queue(&mut self) {
+        self.queue_current(false);
+    }
+
+    fn queue_current(&mut self, in_parts_ok: bool) {
         let active_frames = self.enabled_frames();
         if active_frames.is_empty() {
             self.notify(ToastKind::Info, "Load and enable at least one frame before queueing.");
@@ -397,13 +455,14 @@ impl TlStackApp {
             .output_dir
             .clone()
             .unwrap_or_else(|| input_dir.join("stacked_out"));
-        let cfg = self.build_effective_config_for_output(Some(&output_dir));
+        let mut cfg = self.build_effective_config_for_output(Some(&output_dir));
+        allow_parts_in_queue(&mut cfg);
         if !cfg.has_output() {
             self.notify(ToastKind::Info, "Enable image sequence, video export, or meteor TIFF export before queueing."
                     );
             return;
         }
-        if !self.single_image_ready() {
+        if !self.single_image_ready(AfterMemoryDialog::Queue, in_parts_ok) {
             return;
         }
         let label = input_dir
@@ -443,6 +502,7 @@ impl TlStackApp {
                     let output_dir = dir.join("stacked_out");
                     let mut cfg = preset.to_stack_config(Some(&output_dir));
                     cfg.compute = self.compute;
+                    allow_parts_in_queue(&mut cfg);
                     // A folder with its own sidecar is developed with it; any other folder
                     // gets the adjustments shown now, without this sequence's keyframes.
                     match Sidecar::load_for_dir(&dir) {
@@ -640,7 +700,11 @@ impl TlStackApp {
                     let report = match report {
                         Ok(report) => report,
                         // The other jobs may well fit: go on with them.
-                        Err(e @ TlError::NotEnoughMemory { .. }) => {
+                        Err(
+                            e @ (TlError::NotEnoughMemory { .. }
+                            | TlError::NotEnoughDisk { .. }
+                            | TlError::TempFile(_)),
+                        ) => {
                             skipped.push(format!("{}: {e}", job.label));
                             continue;
                         }

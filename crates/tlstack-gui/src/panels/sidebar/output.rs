@@ -27,12 +27,15 @@ impl TlStackApp {
             let required = single_image_required_bytes(self.enabled_frame_count(), img.width, img.height);
             let available = self.free_ram(ui.input(|i| i.time));
             let free = available.map(|b| format!(" ({:.1} GB free)", gb(b))).unwrap_or_default();
-            let text = egui::RichText::new(format!("~{:.1} GB RAM{free}", gb(required))).small();
+            let need = format!("~{:.1} GB RAM{free}", gb(required));
             if self.single_image_shortfall(available).is_some() {
-                ui.label(text.color(palette(ui.visuals()).warn))
-                    .on_hover_text("Not enough free memory: include fewer frames or close other programs");
+                let text = egui::RichText::new(format!("{need}, will run in parts")).small();
+                ui.label(text.color(palette(ui.visuals()).warn)).on_hover_text(
+                    "Not enough free memory for all frames at once. Processing in parts uses a \
+                     temporary file in the output folder and gives the same result.",
+                );
             } else {
-                ui.label(text.weak());
+                ui.label(egui::RichText::new(need).small().weak());
             }
         }
         if self.mask_untouched && self.cfg.stack.ground_mode != GroundMode::AllSky {

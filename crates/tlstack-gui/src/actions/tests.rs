@@ -1229,7 +1229,7 @@ fn single_frame_folder_is_not_queued() {
 
 #[test]
 fn single_image_result_message() {
-    let message = |combined: usize, passthrough_frames: usize| {
+    let message_of = |combined: usize, passthrough_frames: usize, in_parts: bool| {
         let mut app = single_image_app(24);
         app.is_batch_running = true;
         let report = RunReport {
@@ -1243,7 +1243,7 @@ fn single_image_result_message() {
             peak_rss_mb: None,
             output_paths: vec![PathBuf::from("out/stack_single_2.tif")],
             frames_combined: combined,
-            in_parts: false,
+            in_parts,
             meteor_report: None,
             passthrough_frames,
             exif_compensated_frames: 0,
@@ -1258,7 +1258,11 @@ fn single_image_result_message() {
         assert!(!app.is_batch_running);
         last_toast(&app)
     };
+    let message = |combined, passthrough| message_of(combined, passthrough, false);
+    let (_, text) = message_of(24, 0, true);
+    assert!(text.contains("processed in parts"), "{text}");
     let (kind, text) = message(24, 0);
+    assert!(!text.contains("in parts"), "{text}");
     assert!(kind == ToastKind::Success && text.contains("24 frames combined"), "{text}");
     assert!(text.contains("stack_single_2.tif"), "{text}");
     let (kind, text) = message(20, 0);
@@ -1307,4 +1311,107 @@ fn queued_single_image_with_starless_reference_warns() {
     let (kind, text) = last_toast(&app);
     assert!(kind == ToastKind::Warning, "{text}");
     assert!(text.contains("1 of 3 frames") && text.contains("too few stars"), "{text}");
+}
+
+/// Three small starless frames on disk, loaded as the current sequence.
+fn small_sequence_app(tag: &str) -> TlStackApp {
+    let dir = temp_frames_dir(tag, &[]);
+    let img = LinearImage::new_zeroed(64, 48);
+    for i in 0..3 {
+        save_image(&img, &dir.join(format!("f{i}.tif")), OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+    }
+    let mut app = single_image_app(0);
+    app.input_frames = (0..3).map(|i| dir.join(format!("f{i}.tif"))).collect();
+    app.frame_enabled = vec![true; 3];
+    app.output_dir = Some(dir.join("out"));
+    app.input_dir = Some(dir);
+    app.current_image = Some(img);
+    app
+}
+
+/// Run `f` as if no RAM were free.
+fn short_of_ram(f: impl FnOnce()) {
+    tlstack_core::sysinfo::with_free_memory_for_test(0, f);
+}
+
+fn wait_for_batch(app: &mut TlStackApp) {
+    let start = Instant::now();
+    while app.is_batch_running {
+        assert!(start.elapsed() < Duration::from_secs(60), "the run did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+        app.poll_messages(&egui::Context::default());
+    }
+}
+
+fn allows_parts(job: &BatchJob) -> bool {
+    job.cfg.single_image.as_ref().unwrap().allow_parts
+}
+
+#[test]
+fn parts_choice_starts_or_queues() {
+    let mut app = small_sequence_app("parts_choice");
+    short_of_ram(|| app.add_current_to_queue());
+    let asked = app.memory_dialog.expect("the dialog opens");
+    assert_eq!((asked.frames, asked.then), (3, AfterMemoryDialog::Queue));
+    assert!(app.batch_queue.is_empty(), "nothing is queued before the answer");
+    short_of_ram(|| app.process_in_parts());
+    assert!(app.memory_dialog.is_none());
+    assert_eq!(app.batch_queue.len(), 1);
+    assert!(allows_parts(&app.batch_queue[0]));
+
+    short_of_ram(|| app.start_batch_stack());
+    assert_eq!(app.memory_dialog.map(|d| d.then), Some(AfterMemoryDialog::Run));
+    assert!(!app.is_batch_running);
+    short_of_ram(|| app.process_in_parts());
+    assert!(app.memory_dialog.is_none() && app.is_batch_running);
+    wait_for_batch(&mut app);
+    let out = app.output_dir.clone().unwrap();
+    assert!(out.join("stack_single.tif").is_file(), "{:?}", last_toast(&app));
+    assert_eq!(app.batch_queue.len(), 1, "a run does not touch the queue");
+}
+
+#[test]
+fn parts_need_disk_space() {
+    let short = MemoryShortfall {
+        frames: 10,
+        required_mb: 9000,
+        available_mb: 100,
+        disk_mb: 5000,
+        free_disk_mb: Some(5000 + 1024),
+        then: AfterMemoryDialog::Run,
+    };
+    assert!(short.can_process_in_parts());
+    assert!(MemoryShortfall { free_disk_mb: None, ..short }.can_process_in_parts());
+    let full = MemoryShortfall { free_disk_mb: Some(5000 + 1023), ..short };
+    assert!(!full.can_process_in_parts());
+    let mut app = small_sequence_app("parts_disk");
+    app.memory_dialog = Some(full);
+    app.process_in_parts();
+    assert!(!app.is_batch_running && app.memory_dialog == Some(full));
+}
+
+#[test]
+fn queued_single_images_allow_parts() {
+    let mut app = small_sequence_app("parts_queue");
+    app.add_current_to_queue();
+    assert!(app.memory_dialog.is_none(), "it fits right now");
+    let dir = temp_frames_dir("parts_folder", &["a1.png", "a2.png"]);
+    app.add_folders_to_queue(vec![dir]);
+    assert_eq!(app.batch_queue.len(), 2);
+    assert!(app.batch_queue.iter().all(allows_parts));
+}
+
+#[test]
+fn memory_error_reopens_the_dialog() {
+    let mut app = small_sequence_app("parts_shrunk");
+    app.is_batch_running = true;
+    app.toasts.clear_run_results();
+    let before = app.toasts.visible().len();
+    app.tx.send(WorkerMsg::MemoryShort { frames: 3, required_mb: 70, available_mb: 5 }).unwrap();
+    app.poll_messages(&egui::Context::default());
+    assert!(!app.is_batch_running);
+    let asked = app.memory_dialog.expect("the dialog opens");
+    assert_eq!((asked.frames, asked.required_mb, asked.available_mb), (3, 70, 5));
+    assert_eq!(asked.then, AfterMemoryDialog::Run);
+    assert_eq!(app.toasts.visible().len(), before, "no error message on top");
 }

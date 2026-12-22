@@ -151,6 +151,23 @@ pub(crate) struct MemoryShortfall {
     pub(crate) frames: usize,
     pub(crate) required_mb: u64,
     pub(crate) available_mb: u64,
+    /// Temporary disk space for processing in parts, and what the output drive has.
+    pub(crate) disk_mb: u64,
+    pub(crate) free_disk_mb: Option<u64>,
+    /// What the user was about to do.
+    pub(crate) then: AfterMemoryDialog,
+}
+
+impl MemoryShortfall {
+    pub(crate) fn can_process_in_parts(&self) -> bool {
+        fits_on_disk(self.disk_mb << 20, self.free_disk_mb.map(|mb| mb << 20))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AfterMemoryDialog {
+    Run,
+    Queue,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

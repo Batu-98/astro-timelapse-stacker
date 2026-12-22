@@ -17,6 +17,12 @@ pub(crate) enum WorkerMsg {
         result: Result<PreviewResult, String>,
     },
     BatchProgress(ProgressUpdate),
+    /// A single image run needs more RAM than was free when it started.
+    MemoryShort {
+        frames: usize,
+        required_mb: u64,
+        available_mb: u64,
+    },
     BatchDone {
         output_dir: PathBuf,
         result: Box<Result<RunReport, String>>,
@@ -216,6 +222,24 @@ impl TlStackApp {
                     );
                     self.queue_progress_frac = None;
                     self.progress = Some(p);
+                }
+                WorkerMsg::MemoryShort { frames, required_mb, available_mb } => {
+                    self.is_batch_running = false;
+                    self.cancel_flag = None;
+                    self.progress = None;
+                    self.queue_progress_frac = None;
+                    self.status_line.clear();
+                    let disk_mb = self.current_image.as_ref().map_or(required_mb, |img| {
+                        single_image_disk_bytes(frames, img.width, img.height) >> 20
+                    });
+                    self.ask_about_memory(MemoryShortfall {
+                        frames,
+                        required_mb,
+                        available_mb,
+                        disk_mb,
+                        free_disk_mb: None,
+                        then: AfterMemoryDialog::Run,
+                    });
                 }
                 WorkerMsg::BatchDone { output_dir, result } => match *result {
                     Ok(report) => {
@@ -449,5 +473,6 @@ fn single_image_summary(report: &RunReport, peak_part: &str) -> String {
     } else {
         format!(" | avg RMS={:.2}px", report.avg_rms_error_px)
     };
-    format!("Done! {count} frames combined{file} in {:.1}s{peak_part}{note}", report.elapsed_secs)
+    let parts = if report.in_parts { " | processed in parts" } else { "" };
+    format!("Done! {count} frames combined{file} in {:.1}s{peak_part}{parts}{note}", report.elapsed_secs)
 }
