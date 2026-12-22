@@ -40,7 +40,8 @@ Median position error 160-330 frames from the reference:
   frame, then the mesh absorbs the small rest (refraction near the horizon), from matches within 3 px.
 - **Fallback to the alignment of today.** For the run: fewer than 9 frames, the mesh is switched off, the sky moves less
   than 1 % of the image diagonal between the calibration frames, too few matches, a lens that folds the image, or no more
-  stars within 1 px than today. For a frame: less than 90 % of the stars within 1 px that today's alignment has.
+  stars within 1 px than today. For a frame: less than 90 % of the stars within 1 px that today's alignment has, or
+  fewer than 6. Measuring stops after the first frame if it shows that the sky turns too little.
 - **Warping** uses the camera model for every pixel. Pixels behind the camera or beyond the fitted field have no sample.
 
 ## Measured
@@ -60,7 +61,16 @@ TL02 (Z6 II, 24 mm), old and new code on the same frames, median of the same sta
   1,044 s while tests of a code review ran at the same time, so that number does not compare with the 756 s of phase 2.
 - TL01 (D5300, 24 mm, 20 frames) turns too little, so the old alignment is used. With the limit lowered for a trial, the lens
   came out at 6,278 px, close to the 6,130 px expected from 24 mm and the pixel size, and the still was as good as before.
-- Not tested: a long sequence with another focal length.
+- Corner stars of 648 frames are as sharp as those of 3 frames around the same reference (width 3.8 against 4.9 px top
+  left, 4.5 against 5.2 px top right). The wings of bright corner stars are in the 3-frame still too, so they do not come
+  from the alignment.
+- Not tested: a long sequence with another lens. TL01 and TL02 are both 24 mm f/1.4 and may be the same lens.
+
+## Known limit
+
+The motion check sees only the calibration frames: at most 128 frames on each side of the reference, 256 if all are on
+one side. A long run with intervals of 1-2 s can stay below the limit there although the sky turns a lot over the whole
+run. It then gets the old alignment, and its corners can smear as before.
 
 ## Tests
 
