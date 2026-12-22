@@ -6,6 +6,7 @@ use crate::error::{Result, TlError};
 use crate::frame_store::{FrameStore, StoreLayout, StorePlace};
 use crate::gpu::{AutoCombiner, ComputeRunInfo};
 use crate::image_buf::{LinearImage, SkyMask};
+use crate::lens::CalibrationFrame;
 use crate::pipeline::{PassthroughMode, StackConfig, StageTimings};
 use crate::single_image::{
     fits_in_memory, fits_on_disk, single_image_required_bytes, SingleImageConfig,
@@ -15,6 +16,14 @@ use crate::sysinfo::{available_memory_bytes, free_disk_bytes};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+/// Below this many frames the sky turns too little for the lens to matter.
+const LENS_MIN_FRAMES: usize = 9;
+/// Frames to measure the lens from. Nearby ones are enough, and they align safely.
+const LENS_FRAMES: usize = 8;
+const LENS_MAX_STEP: usize = 32;
+
+type Load<'a> = &'a mut dyn FnMut(usize, &mut StageTimings) -> Result<LinearImage>;
 
 /// Everything a single image stack needs besides the frames themselves.
 pub(crate) struct SingleStack<'a> {
@@ -48,6 +57,8 @@ pub(crate) struct SingleStackResult {
 
 /// What a single image stack is doing, for the progress display.
 pub(crate) enum SingleStep {
+    /// The lens is measured from `.1` frames; `.0` are done, the last one read has index `.2`.
+    MeasuringLens(usize, usize, usize),
     /// This many frames are loaded; the last one has this index.
     Loaded(usize, usize),
     /// Combining part `.0` of `.1`.
@@ -89,7 +100,7 @@ impl SingleStack<'_> {
     pub(crate) fn run(
         &self,
         timings: &mut StageTimings,
-        load: &mut dyn FnMut(usize, &mut StageTimings) -> Result<LinearImage>,
+        load: Load,
         on_step: &mut dyn FnMut(SingleStep),
     ) -> Result<SingleStackResult> {
         let (width, height) = (self.reference.width, self.reference.height);
@@ -117,6 +128,11 @@ impl SingleStack<'_> {
         } else {
             StorePlace::Ram
         };
+        let mut aligner = GuidedAligner::new(self.ref_stars, width, height, self.cfg.align);
+        let lens_matters = self.total >= LENS_MIN_FRAMES && self.cfg.align.enable_local_mesh;
+        if lens_matters && self.passthrough.is_none() {
+            self.measure_lens(&mut aligner, timings, load, on_step)?;
+        }
         let mut store = FrameStore::new(layout, frames, place)?;
         let mut result = SingleStackResult {
             image: LinearImage::new_zeroed(0, 0),
@@ -140,24 +156,14 @@ impl SingleStack<'_> {
         on_step(SingleStep::Loaded(loaded, self.ref_index));
 
         // Walk away from the reference on each side: neighbours help to align far frames.
-        let mut aligner = GuidedAligner::new(self.ref_stars, width, height, self.cfg.align);
         let before = (0..self.ref_index).rev();
         let after = self.ref_index + 1..self.total;
         let others = before.chain(after).take(if ref_only { 0 } else { usize::MAX });
         for index in others {
-            self.check_cancel()?;
             if index == self.ref_index + 1 {
                 aligner.restart();
             }
-            let image = load(index, timings)?;
-            if (image.width, image.height) != (width, height) {
-                return Err(TlError::DimensionMismatch {
-                    expected_w: width,
-                    expected_h: height,
-                    got_w: image.width,
-                    got_h: image.height,
-                });
-            }
+            let image = self.load(index, timings, load)?;
             let transform = if self.passthrough.is_some() {
                 Some(identity.clone())
             } else {
@@ -198,6 +204,81 @@ impl SingleStack<'_> {
         Ok(result)
     }
 
+    fn load(&self, index: usize, timings: &mut StageTimings, load: Load) -> Result<LinearImage> {
+        self.check_cancel()?;
+        let image = load(index, timings)?;
+        let (width, height) = (self.reference.width, self.reference.height);
+        if (image.width, image.height) != (width, height) {
+            return Err(TlError::DimensionMismatch {
+                expected_w: width,
+                expected_h: height,
+                got_w: image.width,
+                got_h: image.height,
+            });
+        }
+        Ok(image)
+    }
+
+    /// Read some frames around the reference and let the aligner find the lens from their stars.
+    fn measure_lens(
+        &self,
+        aligner: &mut GuidedAligner,
+        timings: &mut StageTimings,
+        load: Load,
+        on_step: &mut dyn FnMut(SingleStep),
+    ) -> Result<()> {
+        let (before, after) = (self.ref_index, self.total - 1 - self.ref_index);
+        // Half from each side; a side that is too short leaves the rest to the other one.
+        let half = LENS_FRAMES / 2;
+        let left = half.max(LENS_FRAMES.saturating_sub(after)).min(before);
+        let right = (LENS_FRAMES - left).min(after);
+        let mut frames = Vec::with_capacity(LENS_FRAMES);
+        for (backward, span, count) in [(true, before, left), (false, after, right)] {
+            aligner.restart();
+            let goal = frames.len() + count;
+            let mut step = (span / count.max(1)).clamp(1, LENS_MAX_STEP);
+            let mut offset = 0;
+            for _ in 0..2 * count {
+                if frames.len() == goal || offset + step > span {
+                    break;
+                }
+                let at = offset + step;
+                let index = if backward { self.ref_index - at } else { self.ref_index + at };
+                let image = self.load(index, timings, load)?;
+                let stars = self.detect(&image, timings);
+                let t_align = Instant::now();
+                match aligner.align(stars.clone()) {
+                    Ok(rough) => {
+                        frames.push(CalibrationFrame { stars, rough });
+                        offset = at;
+                    }
+                    // Too far from the last one, or clouds: try a nearer frame, then go past it.
+                    Err(_) if step > 1 => step /= 2,
+                    Err(_) => offset = at,
+                }
+                timings.align_secs += t_align.elapsed().as_secs_f64();
+                on_step(SingleStep::MeasuringLens(frames.len(), left + right, index));
+            }
+        }
+        self.check_cancel()?;
+        let t_align = Instant::now();
+        if !aligner.calibrate(&frames) {
+            log::info!("No lens found from {} frames: aligning without it", frames.len());
+        }
+        aligner.restart();
+        timings.align_secs += t_align.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    fn detect(&self, image: &LinearImage, timings: &mut StageTimings) -> Vec<Star> {
+        let t_stars = Instant::now();
+        let stars = install_or_run(self.pool, || {
+            detect_stars(image, self.mask, &self.cfg.star_detect)
+        });
+        timings.star_detect_secs += t_stars.elapsed().as_secs_f64();
+        stars
+    }
+
     fn align(
         &self,
         aligner: &mut GuidedAligner,
@@ -206,11 +287,7 @@ impl SingleStack<'_> {
         timings: &mut StageTimings,
         result: &mut SingleStackResult,
     ) -> Option<StarTransform> {
-        let t_stars = Instant::now();
-        let stars = install_or_run(self.pool, || {
-            detect_stars(image, self.mask, &self.cfg.star_detect)
-        });
-        timings.star_detect_secs += t_stars.elapsed().as_secs_f64();
+        let stars = self.detect(image, timings);
         let t_align = Instant::now();
         let aligned = aligner.align(stars);
         timings.align_secs += t_align.elapsed().as_secs_f64();

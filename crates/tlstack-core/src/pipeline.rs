@@ -1068,6 +1068,10 @@ pub fn process_sequence_with_masters(
                 let (mut loaded, mut last) = (0, ref_frame.index);
                 let result = job.run(&mut timings, &mut load, &mut |step| {
                     let stage = match step {
+                        SingleStep::MeasuringLens(done, of, index) => {
+                            last = index;
+                            format!("Measuring the lens: frame {done}/{of}")
+                        }
                         SingleStep::Loaded(count, index) => {
                             (loaded, last) = (count, index);
                             format!("Loading frame {count}/{total}")
@@ -1126,6 +1130,7 @@ pub fn process_sequence_with_masters(
                                         local_mesh: None,
                                         inlier_count: tf.inlier_count,
                                         rms_error_px: tf.rms_error_px,
+                                        lens: None,
                                     },
                                 );
                             }

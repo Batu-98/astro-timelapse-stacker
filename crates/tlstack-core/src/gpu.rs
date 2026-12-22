@@ -2207,6 +2207,7 @@ mod tests {
             local_mesh: Some(mesh_with(dy)),
             inlier_count: 40,
             rms_error_px: 0.4,
+            lens: None,
         };
         let tfs = [tf(30.0), StarTransform::identity(), tf(-30.0)];
         let params = StackParams {
@@ -2278,6 +2279,7 @@ mod tests {
             local_mesh: with_mesh.then(|| mesh.clone()),
             inlier_count: 40,
             rms_error_px: 0.4,
+            lens: None,
         };
         let tfs = [
             make_tf(-2.3, 1.1, true),

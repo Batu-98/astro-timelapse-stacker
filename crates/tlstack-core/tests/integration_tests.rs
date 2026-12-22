@@ -3887,3 +3887,164 @@ fn single_image_rejects_wrong_alignment() {
     let report = single_image_run("wrong", Some(2), swap, None, |_| {}).0.unwrap();
     assert_eq!((report.frames_combined, report.alignment_failures), (4, 1));
 }
+
+/// Frames of a camera with a strongly distorting lens while the sky turns by `step_deg` per
+/// frame, and the brightest stars of the middle frame.
+fn distorted_sequence(count: usize, step_deg: f64) -> (Vec<LinearImage>, Vec<(f64, f64)>) {
+    const W: usize = 1200;
+    const H: usize = 800;
+    let (focal, k1, k2) = (840.0, 0.60, -0.25);
+    let half_diag = (W as f64).hypot(H as f64) / 2.0;
+    let project = |v: [f64; 3]| -> Option<(f64, f64)> {
+        if v[2] < 0.2 {
+            return None;
+        }
+        // Same radial form as a lens profile: undistorted radius from the distorted one.
+        let (u, w) = (v[0] / v[2] * focal, v[1] / v[2] * focal);
+        let ru = u.hypot(w);
+        let undistort = |rd: f64| {
+            let q = (rd / half_diag).powi(2);
+            rd * (1.0 + k1 * q + k2 * q * q)
+        };
+        let (mut lo, mut hi) = (0.0, half_diag * 1.1);
+        if ru >= undistort(hi) {
+            return None;
+        }
+        for _ in 0..50 {
+            let mid = (lo + hi) / 2.0;
+            if undistort(mid) < ru { lo = mid } else { hi = mid }
+        }
+        let g = if ru > 0.0 { lo / ru } else { 1.0 };
+        Some((W as f64 / 2.0 + 9.0 + u * g, H as f64 / 2.0 - 6.0 + w * g))
+    };
+    let mut state = 0x1234_5678_9ABC_DEF1u64;
+    let mut unit = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let sky: Vec<([f64; 3], f64)> = (0..4000)
+        .map(|_| {
+            let (z, a) = (unit() * 2.0 - 1.0, unit() * std::f64::consts::TAU);
+            let r = (1.0 - z * z).sqrt();
+            ([r * a.cos(), r * a.sin(), z], 0.12 + 0.5 * unit().powi(3))
+        })
+        .collect();
+    // The sky turns about a pole 50 degrees above the view.
+    let pole = [0.0f64, -(50f64.to_radians().sin()), 50f64.to_radians().cos()];
+    let turned = |v: [f64; 3], angle: f64| -> [f64; 3] {
+        let (s, c) = angle.sin_cos();
+        let dot = pole[0] * v[0] + pole[1] * v[1] + pole[2] * v[2];
+        let cross = [
+            pole[1] * v[2] - pole[2] * v[1],
+            pole[2] * v[0] - pole[0] * v[2],
+            pole[0] * v[1] - pole[1] * v[0],
+        ];
+        std::array::from_fn(|i| v[i] * c + cross[i] * s + pole[i] * dot * (1.0 - c))
+    };
+    let mut middle_stars = Vec::new();
+    let frames = (0..count)
+        .map(|k| {
+            let angle = (k as f64 - (count / 2) as f64) * step_deg.to_radians();
+            let mut light = vec![0.02f64; W * H];
+            light.iter_mut().for_each(|v| *v += (unit() - 0.5) * 0.004);
+            for &(v, peak) in &sky {
+                let Some((x, y)) = project(turned(v, angle)) else { continue };
+                if x < 6.0 || y < 6.0 || x > W as f64 - 7.0 || y > H as f64 - 7.0 {
+                    continue;
+                }
+                if k == count / 2 && peak > 0.14 {
+                    middle_stars.push((x, y));
+                }
+                for py in y as usize - 5..=y as usize + 5 {
+                    for px in x as usize - 5..=x as usize + 5 {
+                        let d2 = (px as f64 - x).powi(2) + (py as f64 - y).powi(2);
+                        light[py * W + px] += peak * (-d2 / (2.0 * 1.2 * 1.2)).exp();
+                    }
+                }
+            }
+            let mut img = LinearImage::new_zeroed(W as u32, H as u32);
+            for (px, v) in img.data.chunks_mut(3).zip(light) {
+                px.fill(float_to_u16(v as f32));
+            }
+            img
+        })
+        .collect();
+    (frames, middle_stars)
+}
+
+/// How much of their peak the stars within `radius` of the image corners keep, as a median.
+fn corner_star_peaks(still: &LinearImage, frame: &LinearImage, stars: &[(f64, f64)]) -> f32 {
+    let (w, h) = (still.width as f64, still.height as f64);
+    let peak = |img: &LinearImage, x: f64, y: f64| {
+        let (x, y) = (x.round() as u32, y.round() as u32);
+        (y - 1..=y + 1)
+            .flat_map(|y| (x - 1..=x + 1).map(move |x| (x, y)))
+            .map(|(x, y)| img.get_rgb_f32(x, y)[1])
+            .fold(0.0f32, f32::max)
+            - 0.02
+    };
+    let mut kept: Vec<f32> = stars
+        .iter()
+        .filter(|(x, y)| x.min(w - x).hypot(y.min(h - y)) < 230.0)
+        .map(|&(x, y)| peak(still, x, y) / peak(frame, x, y))
+        .collect();
+    assert!(kept.len() >= 8, "only {} corner stars", kept.len());
+    kept.sort_by(f32::total_cmp);
+    kept[kept.len() / 2]
+}
+
+#[test]
+fn single_image_corners_stay_sharp_after_much_rotation() {
+    let (frames, stars) = distorted_sequence(41, 0.6);
+    let middle = frames[20].clone();
+    let swap = |f: &mut Vec<LinearImage>, _: &mut StackConfig| *f = frames;
+    let report = single_image_run("lens", Some(20), swap, None, |_| {}).0.unwrap();
+    assert_eq!((report.frames_combined, report.alignment_failures), (41, 0));
+    let still = tiff_rgb(&report.output_paths[0]);
+    let kept = corner_star_peaks(&still, &middle, &stars);
+    assert!(kept > 0.8, "corner stars keep {kept:.2} of their peak");
+}
+
+#[test]
+fn single_image_measures_the_lens_before_loading() {
+    let (frames, _) = distorted_sequence(12, 1.5);
+    let swap = |f: &mut Vec<LinearImage>, _: &mut StackConfig| *f = frames;
+    // The reference near one end: most frames to measure the lens from are on the other side.
+    let [ram, parts] = ram_and_parts("lens_parts", None, swap);
+    assert_eq!((ram.frames_combined, ram.alignment_failures), (12, 0));
+    let (a, b) = (tiff_rgb(&ram.output_paths[0]), tiff_rgb(&parts.output_paths[0]));
+    assert!(a.data == b.data, "the same image in RAM and in parts");
+}
+
+#[test]
+fn single_image_lens_progress_and_cancel() {
+    let (frames, _) = distorted_sequence(12, 1.5);
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    let all = frames.clone();
+    let swap = |f: &mut Vec<LinearImage>, _: &mut StackConfig| *f = all;
+    single_image_run("lens_progress", None, swap, None, |p| seen.push((p.stage, p.completed_outputs)))
+        .0
+        .unwrap();
+    let measured: Vec<_> = seen.iter().filter(|s| s.0.starts_with("Measuring the lens")).collect();
+    assert_eq!(measured.len(), 8, "{seen:?}");
+    assert_eq!(*measured[7], ("Measuring the lens: frame 8/8".to_string(), 0));
+    for k in 1..=12 {
+        assert_eq!(seen.iter().filter(|s| s.0 == format!("Loading frame {k}/12")).count(), 1);
+    }
+
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let set = flag.clone();
+    let swap = |f: &mut Vec<LinearImage>, _: &mut StackConfig| *f = frames;
+    let mut last = String::new();
+    let (res, out, ..) = single_image_run("lens_cancel", None, swap, Some(flag), |p| {
+        if p.stage == "Measuring the lens: frame 2/8" {
+            set.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        last = p.stage;
+    });
+    assert!(matches!(res, Err(tlstack_core::TlError::Cancelled)), "{res:?}");
+    assert_eq!(last, "Measuring the lens: frame 2/8");
+    assert!(files_in(&out).is_empty());
+}

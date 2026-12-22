@@ -18,6 +18,7 @@ pub mod kdtree;
 pub mod keyframes;
 pub mod io;
 pub mod layered_tiff;
+mod lens;
 pub mod masks;
 pub mod meteor;
 pub mod npy;

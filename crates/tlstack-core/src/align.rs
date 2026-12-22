@@ -1,8 +1,10 @@
 use crate::calibration::fast_median;
 use crate::error::{Result, TlError};
+use crate::lens::{fit_lens, CalibrationFrame, Lens, LensWarp};
 use crate::stars::Star;
 use nalgebra::{Matrix3, SMatrix};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Configuration for star alignment & wide-angle distortion compensation.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -77,6 +79,9 @@ pub struct StarTransform {
     pub inlier_count: usize,
     /// Post-fit RMS alignment residual error in pixels.
     pub rms_error_px: f32,
+    /// Takes the place of the homography when the lens is known. Single images only: the GPU
+    /// shaders do not know it.
+    pub(crate) lens: Option<LensWarp>,
 }
 
 impl StarTransform {
@@ -86,12 +91,18 @@ impl StarTransform {
             local_mesh: None,
             inlier_count: 0,
             rms_error_px: 0.0,
+            lens: None,
         }
     }
 
     #[inline]
     pub fn map_point(&self, x: f32, y: f32) -> (f32, f32) {
-        let (hx, hy) = apply_homography(&self.homography, x as f64, y as f64);
+        /// Far outside of any image.
+        const NOWHERE: (f64, f64) = (-1.0e9, -1.0e9);
+        let (hx, hy) = match &self.lens {
+            None => apply_homography(&self.homography, x as f64, y as f64),
+            Some(lens) => lens.map(x as f64, y as f64).unwrap_or(NOWHERE),
+        };
         if let Some(mesh) = &self.local_mesh {
             let (dx, dy) = mesh.sample(x, y);
             (hx as f32 + dx, hy as f32 + dy)
@@ -108,6 +119,11 @@ fn apply_homography(h: &Matrix3<f64>, x: f64, y: f64) -> (f64, f64) {
     let vz = h[(2, 0)] * x + h[(2, 1)] * y + h[(2, 2)];
     let w = if vz.abs() > 1e-12 { vz } else { 1e-12 };
     (vx / w, vy / w)
+}
+
+fn map_f64(tf: &StarTransform, x: f64, y: f64) -> (f64, f64) {
+    let (x, y) = tf.map_point(x as f32, y as f32);
+    (x as f64, y as f64)
 }
 
 /// Estimate the backward transform from `ref_stars` to `src_stars`.
@@ -294,14 +310,13 @@ fn refine_transform(
 
     let local_mesh = if cfg.enable_local_mesh && mesh_pairs.len() >= 12 {
         fit_local_mesh(
-            &best_h,
+            |x, y| apply_homography(&best_h, x, y),
             ref_stars,
             src_stars,
             &mesh_pairs,
             width,
             height,
-            cfg.mesh_cols.max(4),
-            cfg.mesh_rows.max(4),
+            cfg,
         )
     } else {
         None
@@ -312,8 +327,18 @@ fn refine_transform(
         local_mesh,
         inlier_count: 0,
         rms_error_px: 0.0,
+        lens: None,
     };
+    measured(transform, ref_stars, src_stars, cfg)
+}
 
+/// The transform with its match count and RMS error filled in.
+fn measured(
+    transform: StarTransform,
+    ref_stars: &[Star],
+    src_stars: &[Star],
+    cfg: &AlignConfig,
+) -> StarTransform {
     // Measure 1-to-1 post-fit RMS error across matched inliers using the full transform
     let eval_thresh_sq = (cfg.ransac_inlier_px.max(2.5) as f64).powi(2);
     let mut candidates: Vec<(f64, usize)> = Vec::with_capacity(ref_stars.len());
@@ -371,6 +396,7 @@ pub(crate) struct GuidedAligner<'a> {
     cfg: AlignConfig,
     /// Stars of the last aligned frame and its homography from the reference.
     last: Option<(Vec<Star>, Matrix3<f64>)>,
+    lens: Option<Arc<Lens>>,
 }
 
 impl<'a> GuidedAligner<'a> {
@@ -381,7 +407,69 @@ impl<'a> GuidedAligner<'a> {
             height,
             cfg,
             last: None,
+            lens: None,
         }
+    }
+
+    /// Find the lens from some frames of the sequence. It is used from now on if it places more
+    /// stars well than the alignment without it. Returns whether it is.
+    pub(crate) fn calibrate(&mut self, frames: &[CalibrationFrame]) -> bool {
+        let Some(lens) = fit_lens(self.ref_stars, frames, self.width, self.height) else {
+            return false;
+        };
+        let lens = Arc::new(lens);
+        let (mut with, mut without) = (0, 0);
+        for f in frames {
+            without += self.stars_in_place(&f.rough, &f.stars);
+            with += self
+                .align_through(&lens, &f.rough, &f.stars)
+                .map_or(0, |tf| self.stars_in_place(&tf, &f.stars));
+        }
+        log::info!("Stars within 1 px: {with} with the lens, {without} without");
+        if with > without {
+            self.lens = Some(lens);
+        }
+        self.lens.is_some()
+    }
+
+    fn stars_in_place(&self, tf: &StarTransform, stars: &[Star]) -> usize {
+        pair_stars(self.ref_stars, stars, 1.0, |x, y| Some(map_f64(tf, x, y))).len()
+    }
+
+    /// With a known lens only the rotation of the camera is open. The mesh takes up the small
+    /// rest, such as the refraction of the air near the horizon.
+    fn align_through(
+        &self,
+        lens: &Arc<Lens>,
+        rough: &StarTransform,
+        stars: &[Star],
+    ) -> Option<StarTransform> {
+        let fit = |pairs: &[(usize, usize)]| -> Option<LensWarp> {
+            if pairs.len() < 6 {
+                return None;
+            }
+            let pairs: Vec<_> =
+                pairs.iter().map(|&(r, s)| (&self.ref_stars[r], &stars[s])).collect();
+            LensWarp::fit(lens, &pairs)
+        };
+        let mut warp = fit(&pair_stars(self.ref_stars, stars, 4.0, |x, y| {
+            Some(map_f64(rough, x, y))
+        }))?;
+        for radius in [8.0f64, 4.0, 3.0, 3.0] {
+            warp = fit(&pair_stars(self.ref_stars, stars, radius * radius, |x, y| warp.map(x, y)))?;
+        }
+        let mut tf = StarTransform {
+            local_mesh: None,
+            lens: Some(warp),
+            ..rough.clone()
+        };
+        // The lens is right to a fraction of a pixel: a wider radius would only add wrong pairs.
+        let base = |x, y| map_f64(&tf, x, y);
+        let pairs = pair_stars(self.ref_stars, stars, 9.0, |x, y| Some(base(x, y)));
+        let mesh =
+            fit_local_mesh(base, self.ref_stars, stars, &pairs, self.width, self.height, &self.cfg);
+        tf.local_mesh = mesh;
+        Some(measured(tf, self.ref_stars, stars, &self.cfg))
     }
 
     /// Continue from the reference again, for frames on its other side.
@@ -412,8 +500,21 @@ impl<'a> GuidedAligner<'a> {
                 transform.inlier_count
             )));
         }
+        let through_lens = self
+            .lens
+            .as_ref()
+            .and_then(|lens| self.align_through(lens, &transform, &stars))
+            .filter(|tf| {
+                // Most stars are far from the corners, so a few more or less say nothing.
+                let (with, without) =
+                    (self.stars_in_place(tf, &stars), self.stars_in_place(&transform, &stars));
+                10 * with >= 9 * without
+            });
+        if self.lens.is_some() && through_lens.is_none() {
+            log::info!("The lens does not fit a frame: aligned without it");
+        }
         self.last = Some((stars, transform.homography));
-        Ok(transform)
+        Ok(through_lens.unwrap_or(transform))
     }
 
     fn predict(&self, stars: &[Star]) -> Option<Matrix3<f64>> {
@@ -445,25 +546,24 @@ impl<'a> GuidedAligner<'a> {
 }
 
 /// Fit a regularized, smooth 2D displacement grid using iterative Gaussian RBF boosting
-/// on the post-homography star residuals, with spatial-neighbor vector consistency filtering
+/// on the star residuals after the `base` mapping, with spatial-neighbor vector consistency filtering
 /// so false star matches can never distort the wide-angle lens mesh.
-#[allow(clippy::too_many_arguments)]
 fn fit_local_mesh(
-    h: &Matrix3<f64>,
+    base: impl Fn(f64, f64) -> (f64, f64),
     ref_stars: &[Star],
     src_stars: &[Star],
     pairs: &[(usize, usize)],
     width: u32,
     height: u32,
-    cols: usize,
-    rows: usize,
+    cfg: &AlignConfig,
 ) -> Option<LocalMesh> {
-    // Compute raw residual vectors (src - H(ref))
+    let (cols, rows) = (cfg.mesh_cols.max(4), cfg.mesh_rows.max(4));
+    // Compute raw residual vectors (src - base(ref))
     let mut raw_pts: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(pairs.len());
     for &(ri, si) in pairs {
         let rx = ref_stars[ri].x;
         let ry = ref_stars[ri].y;
-        let (hx, hy) = apply_homography(h, rx as f64, ry as f64);
+        let (hx, hy) = base(rx as f64, ry as f64);
         let dx = src_stars[si].x - hx as f32;
         let dy = src_stars[si].y - hy as f32;
         raw_pts.push((rx, ry, dx, dy));
@@ -691,11 +791,23 @@ fn collect_all_inliers(
     src_stars: &[Star],
     thresh_sq: f64,
 ) -> Vec<(usize, usize)> {
+    pair_stars(ref_stars, src_stars, thresh_sq, |x, y| Some(apply_homography(h, x, y)))
+}
+
+/// Pair each reference star with the nearest free source star around its mapped position.
+pub(crate) fn pair_stars(
+    ref_stars: &[Star],
+    src_stars: &[Star],
+    thresh_sq: f64,
+    map: impl Fn(f64, f64) -> Option<(f64, f64)>,
+) -> Vec<(usize, usize)> {
     let mut inliers = Vec::new();
     let mut used_src = vec![false; src_stars.len()];
 
     for (ri, rs) in ref_stars.iter().enumerate() {
-        let (px, py) = apply_homography(h, rs.x as f64, rs.y as f64);
+        let Some((px, py)) = map(rs.x as f64, rs.y as f64) else {
+            continue;
+        };
         let mut best_si = None;
         let mut best_d2 = thresh_sq;
         for (si, ss) in src_stars.iter().enumerate() {

@@ -1360,6 +1360,7 @@ fn build_anchor_transforms(
                     local_mesh: None,
                     inlier_count: 0,
                     rms_error_px: acc_rms,
+                    lens: None,
                 },
             );
         } else {
