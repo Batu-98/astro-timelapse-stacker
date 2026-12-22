@@ -391,9 +391,13 @@ impl<'a> GuidedAligner<'a> {
 
     /// Transform from the reference to the frame with these stars.
     pub(crate) fn align(&mut self, stars: Vec<Star>) -> Result<StarTransform> {
-        // Unrelated star fields still match a few stars by chance: any four pairs fit exactly.
-        let stars_in_both = self.ref_stars.len().min(stars.len());
-        let min_matches = (stars_in_both / 20).max((stars_in_both / 2).clamp(4, 10));
+        // Unrelated stars still match by chance, the more so the more stars one side has: any
+        // four pairs fit exactly.
+        let (few, many) = match (self.ref_stars.len(), stars.len()) {
+            (r, s) if r < s => (r, s),
+            (r, s) => (s, r),
+        };
+        let min_matches = (few / 20).max((many / 2).clamp(5, 10));
         let transform = match self
             .predict(&stars)
             .map(|h| self.refine(h, &stars))
@@ -948,7 +952,7 @@ mod guided_tests {
     #[test]
     fn guided_aligner_rejects_wrong_matches_of_few_stars() {
         // Four pairs always fit a homography exactly, so four matches prove nothing.
-        for count in [12, 20, 60, 90] {
+        for count in [6, 8, 10, 12, 20, 60, 90] {
             let few = |seed: u64, k: usize| {
                 let mut stars = visible(&star_field(seed), k);
                 stars.sort_by(|a, b| a.x.total_cmp(&b.x));
@@ -970,6 +974,27 @@ mod guided_tests {
             let (x, y) = tf.map_point(1500.0, 1000.0);
             assert!((x - 1506.0).hypot(y - 1000.0) < 1.0, "{count} stars: {x} {y}");
         }
+    }
+
+    #[test]
+    fn guided_aligner_rejects_a_few_false_stars() {
+        // Clouds: only noise is left to detect, next to a reference full of stars.
+        let field = star_field(4);
+        let reference = visible(&field, 0);
+        let mut accepted = Vec::new();
+        for count in 4..=9 {
+            for seed in 100..130 {
+                let mut aligner =
+                    GuidedAligner::new(&reference, W as u32, H as u32, AlignConfig::default());
+                aligner.align(visible(&field, 1)).unwrap();
+                let mut noise = visible(&star_field(seed), 0);
+                noise.truncate(count);
+                if let Ok(tf) = aligner.align(noise) {
+                    accepted.push((count, seed, tf.inlier_count));
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "{} accepted: {accepted:?}", accepted.len());
     }
 
     #[test]

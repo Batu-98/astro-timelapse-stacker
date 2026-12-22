@@ -113,7 +113,7 @@ pub(crate) fn combine_u16(vals: &mut [u16], rule: &CombineRule) -> u16 {
         }
     }
     let limit = rule.limit(middle[0] + middle[1]);
-    let from = vals.partition_point(|&v| 2 * (v as u32) + limit < med2);
+    let from = vals.partition_point(|&v| (2 * v as u32).saturating_add(limit) < med2);
     let to = vals.partition_point(|&v| 2 * v as u32 <= med2.saturating_add(limit));
     if from >= to {
         return med2.div_ceil(2) as u16;

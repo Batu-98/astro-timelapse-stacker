@@ -149,8 +149,9 @@ Warping one frame on the CPU takes 0.11-0.16 s, writing to the NVMe disk ran at 
   transform with 5-7 matched stars and no error. Single images therefore load outward from the reference: the last
   aligned neighbour predicts the transform, which is then refined directly against the reference, so errors do not add
   up. In a prototype this matched 166 or more stars at 1.0-1.2 px over the whole sequence. A result with fewer
-  matches than 5 % of the stars counts as failed and the frame is skipped. With few stars the minimum is half of them,
-  between 4 and 10, because any four pairs fit exactly.
+  matches than 5 % of the stars counts as failed and the frame is skipped. The minimum is also at least
+  half the stars of the richer of the two frames, between 5 and 10, because any four pairs fit exactly: noise in a
+  cloudy frame would otherwise pass as a match.
 - **Whole numbers.** Warped samples are 16-bit; 0 means "no sample", so a truly black sample is stored as 1. Combining
   uses integers, so RAM and disk give identical files, and the combine step gives identical results on CPU and GPU
   (later GPU steps such as develop still differ by up to 2 steps, as before). Against phase 1 the difference is

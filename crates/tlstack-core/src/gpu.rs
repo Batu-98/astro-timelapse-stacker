@@ -296,9 +296,13 @@ pub fn stack_window_with_compute(
 /// Most frames the GPU combines: WGSL guarantees 8 KB for the sample array of a pixel.
 pub(crate) const GPU_MAX_COMBINE_FRAMES: usize = 2048;
 
+/// Fills `out` and returns the name of the GPU, see [`BandCombiner::combine`].
+type GpuCombine = fn(&[u16], usize, &CombineRule, &mut [u16]) -> Result<String, String>;
+
 /// Combines on the GPU where the compute mode asks for it. After a GPU error the rest, including
 /// the failed block, runs on the CPU with the same result.
 pub(crate) struct AutoCombiner {
+    gpu: GpuCombine,
     try_gpu: bool,
     gpu_label: Option<String>,
     warning: Option<String>,
@@ -311,6 +315,7 @@ impl AutoCombiner {
         let warning = (!built_in && mode == ComputeMode::Gpu)
             .then(|| "GPU unavailable — running on CPU (built without GPU support)".to_string());
         Self {
+            gpu: combine_on_gpu,
             try_gpu: wanted && built_in,
             gpu_label: None,
             warning,
@@ -339,7 +344,11 @@ impl BandCombiner for AutoCombiner {
             } else if FORCE_GPU_FAILURE.load(Ordering::SeqCst) {
                 Err("simulated GPU error".to_string())
             } else {
-                combine_on_gpu(samples, frames, rule, out)
+                // wgpu panics when it waits for a lost device.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    (self.gpu)(samples, frames, rule, out)
+                }))
+                .unwrap_or_else(|_| Err("the GPU stopped responding".to_string()))
             };
             match result {
                 Ok(label) => {
@@ -1393,6 +1402,7 @@ mod imp {
             include_str!("shaders/combine_u16.wgsl")
         );
         ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let module = ctx
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1409,8 +1419,10 @@ mod imp {
                 compilation_options: Default::default(),
                 cache: None,
             });
-        if let Some(e) = pollster::block_on(ctx.device.pop_error_scope()) {
-            return Err(format!("GPU validation error: {e}"));
+        let oom_err = pollster::block_on(ctx.device.pop_error_scope());
+        let val_err = pollster::block_on(ctx.device.pop_error_scope());
+        if let Some(e) = oom_err.or(val_err) {
+            return Err(format!("GPU pipeline error: {e}"));
         }
         pipelines.insert(size, pipeline.clone());
         Ok(pipeline)
@@ -2341,6 +2353,7 @@ mod tests {
             StackMode::Median,
             StackMode::KappaSigma { kappa: 2.5 },
             StackMode::KappaSigma { kappa: 40.0 },
+            StackMode::KappaSigma { kappa: 1.0e12 },
         ] {
             for bright_outlier_guard_n2 in [false, true] {
                 rules.push(CombineRule::new(&StackParams {
@@ -2407,6 +2420,49 @@ mod tests {
         assert!(got == want);
         assert!(!info.used_gpu);
         assert!(info.fallback_warning.is_some());
+    }
+
+    #[test]
+    fn combine_finishes_on_the_cpu_when_the_gpu_is_lost_halfway() {
+        let _guard = lock_gpu_test();
+        fn works(
+            samples: &[u16],
+            frames: usize,
+            rule: &CombineRule,
+            out: &mut [u16],
+        ) -> Result<String, String> {
+            CpuCombiner.combine(samples, frames, rule, out);
+            Ok("GPU (test)".to_string())
+        }
+        fn fails(_: &[u16], _: usize, _: &CombineRule, out: &mut [u16]) -> Result<String, String> {
+            out.fill(7);
+            Err("device lost".to_string())
+        }
+        // wgpu panics when it waits for a lost device.
+        fn panics(_: &[u16], _: usize, _: &CombineRule, out: &mut [u16]) -> Result<String, String> {
+            out.fill(7);
+            panic!("Error in Device::poll")
+        }
+        let rule = combine_rules()[4];
+        let samples = combine_input(40, 9);
+        let mut want = vec![0u16; 9];
+        CpuCombiner.combine(&samples, 40, &rule, &mut want);
+        for broken in [fails as GpuCombine, panics] {
+            let mut auto = AutoCombiner {
+                gpu: works,
+                try_gpu: true,
+                gpu_label: None,
+                warning: None,
+            };
+            for gpu in [works as GpuCombine, broken, works] {
+                auto.gpu = gpu;
+                let mut got = vec![0u16; 9];
+                auto.combine(&samples, 40, &rule, &mut got);
+                assert!(got == want);
+            }
+            let info = auto.run_info();
+            assert!(!info.used_gpu && info.fallback_warning.is_some(), "{info:?}");
+        }
     }
 
     #[test]
