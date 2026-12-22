@@ -130,9 +130,6 @@ pub(crate) fn stack_window_cancellable(
         .par_chunks_mut(row_stride * (STRIP_H as usize))
         .enumerate()
         .for_each(|(strip_idx, strip_buf)| {
-            if cancelled() {
-                return;
-            }
             let y0 = (strip_idx as u32) * STRIP_H;
             let strip_rows = (strip_buf.len() / row_stride) as u32;
             let mut r_buf = vec![0.0f32; n];
@@ -141,6 +138,10 @@ pub(crate) fn stack_window_cancellable(
             let mut devs_buf: Vec<f32> = Vec::new();
 
             for dy in 0..strip_rows {
+                // Checked per row: with 150 frames a whole strip takes many seconds.
+                if cancelled() {
+                    return;
+                }
                 let y = y0 + dy;
                 let out_row_off = (dy as usize) * row_stride;
 
