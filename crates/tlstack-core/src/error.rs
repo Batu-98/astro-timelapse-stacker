@@ -36,6 +36,15 @@ pub enum TlError {
         available_mb: u64,
     },
 
+    #[error(
+        "Not enough disk space: processing in parts needs about {required_mb} MB in the output \
+         folder, {available_mb} MB is free."
+    )]
+    NotEnoughDisk { required_mb: u64, available_mb: u64 },
+
+    #[error("Temporary file: {0}. Check the free space of the output drive.")]
+    TempFile(#[source] std::io::Error),
+
     #[error("Processing cancelled by user")]
     Cancelled,
 

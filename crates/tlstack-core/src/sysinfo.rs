@@ -30,6 +30,12 @@ extern "system" {
         cb: u32,
     ) -> i32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    fn GetDiskFreeSpaceExW(
+        directory: *const u16,
+        free_for_user: *mut u64,
+        total: *mut u64,
+        free: *mut u64,
+    ) -> i32;
 }
 
 /// `MEMORYSTATUSEX`.
@@ -127,6 +133,28 @@ pub fn process_memory_mb() -> Option<ProcessMemoryMb> {
     }
 }
 
+/// Free space for this user on the drive of `dir`, in bytes (`None` when it cannot be read).
+/// `dir` does not have to exist yet.
+pub fn free_disk_bytes(dir: &std::path::Path) -> Option<u64> {
+    let dir = std::path::absolute(dir).ok()?;
+    let existing = dir.ancestors().find(|p| p.is_dir())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = existing.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0u64;
+        let none = std::ptr::null_mut();
+        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, none, none) };
+        (ok != 0).then_some(free)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = existing;
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +165,17 @@ mod tests {
         if cfg!(any(windows, target_os = "linux")) {
             let free = free.expect("free memory is readable here");
             assert!(free > 1 << 20 && free < 1 << 50, "{free}");
+        }
+    }
+
+    #[test]
+    fn free_disk_space_is_plausible() {
+        let there = free_disk_bytes(&std::env::temp_dir());
+        let not_yet = free_disk_bytes(&std::env::temp_dir().join("tlstack_none").join("deep"));
+        assert_eq!(there.is_some(), cfg!(windows));
+        assert_eq!(not_yet.is_some(), cfg!(windows));
+        if let Some(free) = there {
+            assert!(free > 1 << 20 && free < 1 << 60, "{free}");
         }
     }
 }

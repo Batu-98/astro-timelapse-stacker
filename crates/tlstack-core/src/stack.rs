@@ -254,7 +254,7 @@ pub(crate) fn stack_window_cancellable(
 
 /// `devs_buf` is scratch space for more than 32 samples, kept between calls.
 #[inline]
-fn combine_samples(
+pub(crate) fn combine_samples(
     vals: &mut [f32],
     mode: StackMode,
     bright_guard_n2: bool,

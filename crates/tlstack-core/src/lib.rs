@@ -11,6 +11,9 @@ pub mod error;
 pub mod develop;
 pub mod exif;
 pub mod flicker;
+// Used from the pipeline in the next change.
+#[allow(dead_code)]
+mod frame_store;
 pub mod gpu;
 pub mod image_buf;
 pub mod kdtree;
