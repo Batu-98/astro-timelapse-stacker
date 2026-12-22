@@ -62,3 +62,12 @@ Reusable verification checklist for the end of each development phase and before
 - [ ] Test **Direct FFmpeg Video Export** options: resolution (`original`, `4k`, `1440p`, `1080p`, custom), aspect ratio (`original`, `16:9`, `9:16`, `4:5`), fit mode (`crop` / `fit`), quality (`balanced` / `high` / `archival`), and codecs (`H.264`, `HEVC 10-bit`, `ProRes 422 HQ`)
 - [ ] Enable **Watermark** (`.png`/`.jpg`/`.webp`), test anchor/scale/opacity, save and reload a watermark preset
 - [ ] Run **Meteor Layered TIFF** (`Lr16` / Tag 37724) and open the output `.tif` in Photoshop / Affinity Photo / GIMP / Krita (when available) to confirm layers, transparency, and labels load properly
+
+## 9. Single Image
+
+- [ ] Paint a sky mask, choose **Output ▸ Single image**, open a middle frame and run: one file `stack_single.tif` appears, round stars, sharp foreground, and the message shows how many frames were combined
+- [ ] Run again: the result is `stack_single_2.tif` and the first file is unchanged
+- [ ] Cancel once while frames load and once while they are stacked (more than 32 frames): it stops within a few seconds and writes no file
+- [ ] Include more frames than fit in RAM: the RAM line turns amber and the run button opens the "Not enough memory" window; *Choose fewer frames* opens the Frames panel
+- [ ] Queue the same folder twice plus a folder with one frame: two files are written and the one-frame folder is not added
+- [ ] Switch back to **Timelapse**: the earlier sequence, video and meteor settings are still there

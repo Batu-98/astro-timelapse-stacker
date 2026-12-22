@@ -110,6 +110,11 @@ Existing `tlstack stack` (v0.5.3 plus plate solving) with one window over consec
 - Stacking alone took 84 s of the 151-frame run. Cancel therefore has to work inside that step.
 - With no mask, trees and the ridge were clearly smeared at 151 frames.
 
+**Measured after phase 1** (the finished single image mode, same camera and folder, hand-drawn sky mask, CPU):
+40 frames, 0 skipped, 0.39 px, 6,056 MB peak against an estimate of 6,139 MB; 150 frames, 0 skipped, 0.50 px,
+21.4 GB peak against 21.5 GB, 173 s. All 648 frames were refused after the first one was decoded. Cancel during
+stacking took 0.3 s. A mask that calls trees "sky" leaves a noisy, smeared edge there, so it should follow the horizon.
+
 ## Phases
 
 1. **Single image, Output panel, RAM check** (plan: `docs/superpowers/plans/2026-12-22-single-image-stack.md`).

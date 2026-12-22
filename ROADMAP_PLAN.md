@@ -30,7 +30,7 @@ What sets **Astro Timelapse Stacker** apart:
 
 | Area | Decision | Rationale |
 | :--- | :--- | :--- |
-| **UI Layout** | `Program Settings` is a **Settings modal opened from the top menu bar**, not a left-sidebar workflow card; `Watermark` lives inside `Output & Video`. The `GPU` option stays hidden until the GPU backend is ready (shipped in Phase 5). | Keeps the left sidebar focused strictly on the frame-processing workflow and avoids clutter or inactive options. |
+| **UI Layout** | `Program Settings` is a **Settings modal opened from the top menu bar**, not a left-sidebar workflow card; `Watermark` lives inside `Output`. The `GPU` option stays hidden until the GPU backend is ready (shipped in Phase 5). | Keeps the left sidebar focused strictly on the frame-processing workflow and avoids clutter or inactive options. |
 | **Single Run Button** | Keep the existing `Start Batch Stack` / `Start Meteor Scan` buttons; new features add settings to these flows rather than introducing separate run buttons. | Users run everything from one place; the workflow stays simple and predictable. |
 | **Cache vs. RAM** | `StageCache` is used **only for Proxy previews (`<= 1600 px`, ~6–10 MB/frame)**. Batch export runs strictly in **streaming mode** with no full-resolution intermediate copies kept in memory. | A single 24 MP 16-bit RGB frame is ~144 MB; full-resolution stage caching would violate the bounded-RAM guarantee. |
 | **Proxy ≡ Export Consistency** | All spatial radii (`Feather`, `Clarity`, `Texture`, `Star Reduction`, `Denoise`) are defined **proportional to image dimensions** (`r_norm` / scaled to reference width) instead of fixed pixels. | Ensures the 1600 px proxy preview and the 6000 px final export match visually. |
@@ -54,7 +54,7 @@ What sets **Astro Timelapse Stacker** apart:
   4. **`Astro Settings`** *(new — independent ON/OFF toggle per tool)*
   5. `Freeze Ground & Sky Mask` *(existing)*
   6. **`Photo Adjustments & Masks`** *(new — Phase 3 & Phase 4)*
-  7. `Output & Video` *(existing + Meteor Layered TIFF + **Watermark** block)*
+  7. `Output` *(`Timelapse` / `Single image` switch; image sequence, video, Meteor Layered TIFF; shared gamma and EV; **Watermark** block)*. Open work: single image stacks that do not fit in RAM (processing in parts) and GPU stacking above 32 frames, see `docs/superpowers/specs/2026-12-22-single-image-stack-design.md`.
   8. `Batch Queue` *(existing)*
 - **Single Primary Run Action:** Keep the existing `Start Batch Stack` / `Start Meteor Scan` controls; no extra "Start Process" button is added.
 

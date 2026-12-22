@@ -42,6 +42,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - **Star Alignment + Wide-Angle Local Distortion Compensation**: Masked sub-pixel star detection, triangle-hash + proximity RANSAC projective Homography (`3×3`), and a regularized `16×12` 2D local displacement mesh for 14–24 mm wide-angle lenses.
 - **Freeze Ground + Anti-Ghosting Horizon Warp**: Warps the Sky Mask alongside each neighbor frame so foreground mountain/tree pixels are never pulled into the sky stack (`WindowStack`, `ReferenceOnly`, or `AllSky` modes + proportional Gaussian feathering).
 - **Plate Solving (optional star catalog)**: Blind and hinted plate solving of every stacked window against a Gaia/Hipparcos star catalog (`tlstack solve`, `tlstack stack --plate-solve`): centre RA/Dec, roll, field of view, refined focal length, radial distortion `k1` and principal point, with a focal-length sweep for lenses that report none. The catalog (about 13 MB) is downloaded separately under its own CC BY-NC 3.0 IGO data licence; nothing is downloaded unless you ask.
+- **Single Image Stack (GUI)**: Switch the `Output` card to *Single image* to combine every included frame into one low-noise still, with the same calibration, sky mask, astro, develop and watermark settings. The frame open in the preview is the reference. Free RAM is checked first (about 6 bytes per pixel and frame: 150 frames of 24 MP need 21 GB), and an existing file is never overwritten.
 - **Airplane / Satellite Trail Removal**: Robust MAD-based **Kappa-Sigma Clipping** (plus optional $N=2$ bright-streak guard & per-window sky brightness normalization for twilight/moonrise transitions).
 
 ### Astro Processing, Develop, Holy Grail & Masks
@@ -60,7 +61,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 ### Lightweight Native Desktop GUI (`egui`)
 - **Dark / Light / System themes** (top-right switch, remembered between runs) with Phosphor icons throughout; the preview canvas stays dark in both themes.
 - **Menu bar** (`File` / `View` / `Settings` / `Help`) with a preset picker that flags unsaved changes as *modified*, plus a **Program Settings** modal (`Compute Backend`, `Eco`/`Balanced`/`Max` CPU profiles, thread cap, and Proxy `StageCache` budget).
-- **8-card icon accordion** sidebar (`Sequence & Calibration`, `Sliding Window`, `Star Alignment & Stacking`, `Astro Settings`, `Freeze Ground & Sky Mask`, `Photo Adjustments & Masks`, `Output & Video`, `Batch Queue`) with one-line summaries and status dots.
+- **8-card icon accordion** sidebar (`Sequence & Calibration`, `Sliding Window`, `Star Alignment & Stacking`, `Astro Settings`, `Freeze Ground & Sky Mask`, `Photo Adjustments & Masks`, `Output`, `Batch Queue`) with one-line summaries and status dots.
 - **Viewport toolbar** (`Original / Split / Stacked`, `Auto` debounced proxy toggle / full-res `Refresh`, View EV, `90° CCW / 90° CW / Flip H / Flip V`) and a **contextual mask toolbar** floating over the preview when editing the Sky Mask (`B` / `E` / `H` open it from anywhere).
 - **Bottom frame scrubber** showing the active stacking window, keyframe markers, and excluded frames, with progress and Cancel while a batch runs.
 - **Toast notifications**, **recent folders** on the start screen and in *File ▸ Open Recent*, **Frames panel** with include/exclude & filter, drag-and-drop folders, and a **Keyboard shortcuts window** (`?`).

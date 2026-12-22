@@ -9,6 +9,12 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - CLI: `tlstack catalog status|verify|download`, `tlstack solve` (text or `--json`), and `tlstack stack --plate-solve [--catalog] [--focal-length] [--pixel-pitch]`, which prints one line per window and writes `plate_solve.json`.
 - GUI: **Settings ▸ Star catalog** shows whether the catalog is installed (checked in the background), lets you pick its folder, and downloads it after a one-time data-licence dialog, with progress and Cancel.
 - In-app catalog download over HTTPS with pinned SHA-256 hashes; an interrupted or failed download leaves the previous install untouched. Nothing is downloaded unless you start it.
+- GUI: **Single image** mode in the Output card stacks all included frames into one still (TIFF 16, PNG 16 or JPEG). The open frame is the reference; frames that cannot be aligned are left out and counted. On Nikon Z6 II frames (24 MP) 40 frames peaked at 6.1 GB of RAM and 150 frames at 21.4 GB in 173 s, with 0 frames skipped. Above 32 frames the CPU does the stacking.
+- Single image runs check free RAM before starting and refuse a stack that would not fit, showing both numbers; in the Batch Queue such a job is skipped and reported while the others run. Presets remember the output mode and the file name.
+
+### Changed
+- The **Output & Video** card is now **Output**: a Timelapse / Single image switch, then image sequence, video and meteor layers, each showing its settings only when it is on. Watermark is collapsible, meteor layers left the "Advanced" group, and input gamma moved to *Sequence & Calibration*.
+- The frame name no longer covers the bottom bar buttons in a narrow window, and the frame count under the Frames list is no longer cut off.
 
 ### Notes
 - The star catalog is a separate data component under CC BY-NC 3.0 IGO (credit: ESA, Gaia DPAC), not under the MIT licence of the code. See `THIRD_PARTY_NOTICES.md`.
