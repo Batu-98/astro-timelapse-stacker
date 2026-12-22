@@ -15,7 +15,7 @@
 - Timelapse output stays bit-identical to `main` before this branch. No new dependency. UI text is English.
 - Old presets and saved GUI state keep loading.
 - RAM and disk runs give identical files. The combine step gives identical samples on CPU and GPU; no such claim for develop and masks.
-- RAM need = `(frames + 4) × 6 × width × height`, plus `6 × frames × soft-edge pixels` in the core; fits when need <= free RAM - 1 GiB; unknown free RAM skips the check.
+- RAM need = `(frames + 7) × 6 × width × height`, plus `6 × frames × soft-edge pixels` in the core; fits when need <= free RAM - 1 GiB; unknown free RAM skips the check.
 - Disk need = `6 × frames × (width × height + soft-edge pixels)`; fits when need <= free space - 1 GiB; unknown free space skips the check.
 - The temporary file is gone after success, error, cancel and a killed process.
 - Work on branch `feat/stack-in-parts`. Leave the untracked `.unsloth-packages/`, `qa_tmp/` and the FITS plan alone.

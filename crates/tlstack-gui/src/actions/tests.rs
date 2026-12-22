@@ -1160,7 +1160,7 @@ fn memory_shortfall_only_in_single_mode() {
     app.frame_enabled[0] = false;
     assert!(app.single_image_shortfall(Some(0)).is_none(), "no image loaded yet: size unknown");
     app.current_image = Some(LinearImage::new_zeroed(1000, 1000));
-    let need = 23 * 6 * 1_000_000u64; // 19 included frames + 4 working frames
+    let need = 26 * 6 * 1_000_000u64; // 19 included frames + 7 working frames
     let reserve = 1u64 << 30;
     assert!(app.single_image_shortfall(Some(need + reserve)).is_none());
     assert!(app.single_image_shortfall(None).is_none());

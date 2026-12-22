@@ -8,8 +8,9 @@ pub const DEFAULT_SINGLE_IMAGE_STEM: &str = "stack_single";
 
 /// Bytes of one decoded pixel (16-bit RGB).
 const BYTES_PER_PIXEL: u64 = 6;
-/// Frames' worth of extra memory for decoding, the result and the final stages.
-const WORKING_FRAMES: u64 = 4;
+/// Frames' worth of extra memory for decoding, the result, the final stages and GPU transfers.
+/// Measured with 40 and 150 frames of 24 MP.
+const WORKING_FRAMES: u64 = 7;
 /// Memory left free for the system and other programs.
 const RESERVE_BYTES: u64 = 1 << 30;
 
@@ -91,7 +92,7 @@ mod tests {
 
     #[test]
     fn memory_estimate_and_limit() {
-        assert_eq!(single_image_required_bytes(20, 6000, 4000), 24 * 6 * 24_000_000);
+        assert_eq!(single_image_required_bytes(20, 6000, 4000), 27 * 6 * 24_000_000);
         assert_eq!(single_image_disk_bytes(20, 6000, 4000), 20 * 6 * 24_000_000);
         const GIB: u64 = 1 << 30;
         assert!(fits_in_memory(3 * GIB, Some(4 * GIB)));

@@ -68,8 +68,8 @@ Output
 
 ### RAM
 
-- A decoded frame takes 6 bytes per pixel (24 MP: 144 MB). Need = `(frames + 4) × 6 × width × height`; the 4 extra
-  cover decoding, the result and the final stages. It fits when need ≤ free RAM − 1 GiB.
+- A decoded frame takes 6 bytes per pixel (24 MP: 144 MB). Need = `(frames + 7) × 6 × width × height` (phase 1: `+ 4`, see "Measured with phase 2"); the extra
+  frames cover decoding, the result and the final stages. It fits when need ≤ free RAM − 1 GiB.
 - Checked in the GUI before starting, and in the core after the first frame is decoded (queued folders have
   unknown dimensions). If free RAM cannot be read, the check is skipped.
 - Phase 1: a job that does not fit is refused with the numbers. In a queue it is skipped, reported, and the rest run.
@@ -149,7 +149,8 @@ Warping one frame on the CPU takes 0.11-0.16 s, writing to the NVMe disk ran at 
   transform with 5-7 matched stars and no error. Single images therefore load outward from the reference: the last
   aligned neighbour predicts the transform, which is then refined directly against the reference, so errors do not add
   up. In a prototype this matched 166 or more stars at 1.0-1.2 px over the whole sequence. A result with fewer
-  matches than 5 % of the stars (at least 4) counts as failed and the frame is skipped.
+  matches than 5 % of the stars counts as failed and the frame is skipped. With few stars the minimum is half of them,
+  between 4 and 10, because any four pairs fit exactly.
 - **Whole numbers.** Warped samples are 16-bit; 0 means "no sample", so a truly black sample is stored as 1. Combining
   uses integers, so RAM and disk give identical files, and the combine step gives identical results on CPU and GPU
   (later GPU steps such as develop still differ by up to 2 steps, as before). Against phase 1 the difference is
@@ -160,6 +161,27 @@ Warping one frame on the CPU takes 0.11-0.16 s, writing to the NVMe disk ran at 
   The file lives in the output folder and is opened so that the system deletes it when it is closed, also after a
   crash. Free space (less 1 GiB) is checked before writing; if it cannot be read, the check is skipped.
 - **Consent.** The core uses the disk only when the job allows it. The GUI asks first. Queued jobs always allow it.
+
+### Measured with phase 2
+
+TL02, 24 MP, hand-painted mask, kappa-sigma. The output files of all runs with the same frame count are identical.
+
+| Frames | Where | Combine on | Loading | Total | Peak RAM |
+| ---: | :--- | :--- | ---: | ---: | ---: |
+| 40 | RAM | CPU / GPU | 45 s | 50 / 51 s (two at once) | 6,317 / 6,571 MB |
+| 40 | parts | CPU / GPU | 45 s | 52 / 52 s (two at once) | 1,726 / 1,958 MB |
+| 150 | RAM | CPU | 102 s | 119 s | 22,117 MB |
+| 150 | RAM | GPU | 98 s | 107 s | 22,361 MB |
+| 150 | parts | GPU | 102 s | 118 s | 1,965 MB |
+| 648 | parts | GPU | 661 s | 756 s | 1,984 MB |
+
+- No frame was skipped; at 648 frames the average was 240 matched stars and 0.83 px RMS.
+- Peak RAM was up to 405 MB above the estimate with `+ 4`, so the estimate now adds 7 frames.
+- Cancel took 0.2 s while loading and 0.5 s while combining in parts. After killing the process, its 6 GB temporary
+  file was gone.
+- With 648 frames, faint stars in the extreme upper corners smear along the sky motion; the centre and the edges stay
+  sharp. With 150 frames the corners look like those of the phase 1 still. The likely cause is lens distortion that the
+  alignment model does not fully describe after so much sky rotation; this was not investigated further.
 
 ## Constraints
 

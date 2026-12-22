@@ -54,7 +54,7 @@ What sets **Astro Timelapse Stacker** apart:
   4. **`Astro Settings`** *(new — independent ON/OFF toggle per tool)*
   5. `Freeze Ground & Sky Mask` *(existing)*
   6. **`Photo Adjustments & Masks`** *(new — Phase 3 & Phase 4)*
-  7. `Output` *(`Timelapse` / `Single image` switch; image sequence, video, Meteor Layered TIFF; shared gamma and EV; **Watermark** block)*. Open work: single image stacks that do not fit in RAM (processing in parts) and GPU stacking above 32 frames, see `docs/superpowers/specs/2026-12-22-single-image-stack-design.md`.
+  7. `Output` *(`Timelapse` / `Single image` switch; image sequence, video, Meteor Layered TIFF; shared gamma and EV; **Watermark** block)*. Single images that do not fit in RAM are processed in parts, and up to 2,048 frames are combined on the GPU, see `docs/superpowers/specs/2026-12-22-single-image-stack-design.md`.
   8. `Batch Queue` *(existing)*
 - **Single Primary Run Action:** Keep the existing `Start Batch Stack` / `Start Meteor Scan` controls; no extra "Start Process" button is added.
 

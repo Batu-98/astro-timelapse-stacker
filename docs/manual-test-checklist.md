@@ -67,7 +67,9 @@ Reusable verification checklist for the end of each development phase and before
 
 - [ ] Paint a sky mask, choose **Output ▸ Single image**, open a middle frame and run: one file `stack_single.tif` appears, round stars, sharp foreground, and the message shows how many frames were combined
 - [ ] Run again: the result is `stack_single_2.tif` and the first file is unchanged
-- [ ] Cancel once while frames load and once while they are stacked (more than 32 frames): it stops within a few seconds and writes no file
-- [ ] Include more frames than fit in RAM: the RAM line turns amber and the run button opens the "Not enough memory" window; *Choose fewer frames* opens the Frames panel
+- [ ] Cancel once while frames load and once while they are stacked (100 or more frames): it stops within a few seconds and writes no file
+- [ ] Include more frames than fit in RAM: the RAM line turns amber and says "will run in parts"; the run button opens the "Not enough memory" window with the RAM and disk numbers; *Choose fewer frames* opens the Frames panel
+- [ ] Same with *Process in parts*: the status shows "part 1/n", the message says "processed in parts", and no `tlstack_*.tmp` file is left in the output folder. Repeat and cancel, and once end the program in Task Manager: no file is left either
+- [ ] Output folder on a drive with too little space: *Process in parts* is disabled and says why
 - [ ] Queue the same folder twice plus a folder with one frame: two files are written and the one-frame folder is not added
 - [ ] Switch back to **Timelapse**: the earlier sequence, video and meteor settings are still there
