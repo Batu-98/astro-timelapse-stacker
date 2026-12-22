@@ -192,7 +192,7 @@ impl TlStackApp {
                 }
             }
             Section::Output => {
-                if !self.cfg.write_sequence && !self.enable_video && !self.enable_meteor_tiff {
+                if !self.any_output_enabled() {
                     Status::Warn("No output enabled")
                 } else {
                     Status::Ok

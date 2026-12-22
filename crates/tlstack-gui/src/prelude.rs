@@ -25,6 +25,7 @@ pub(crate) use tlstack_core::{
     InputColorSpace, LinearImage, LoadedPresetFile, LoadedWatermark, MasterDark, MasterFlat,
     MeteorCoordMode, MeteorSensitivity, Orientation, OutputFormat, OutputGamma, OutputMode, PerformanceProfile,
     PresetStackMode, PreviewResult, ProcessMemoryMb, ProgressUpdate, RunReport, SkyMask,
+    available_memory_bytes, fits_in_memory, single_image_required_bytes, TlError,
     StackConfig, StackPreset, StageCache, StageId, Star, VideoAspect, VideoCodec, VideoFitMode,
     VideoQuality, VideoResolution, WatermarkAnchor,
     WatermarkConfig, WatermarkPreset,

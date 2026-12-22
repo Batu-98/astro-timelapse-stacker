@@ -80,6 +80,7 @@ impl TlStackApp {
         self.show_about_window(ctx);
         self.show_shortcuts_window(ctx);
         self.show_settings_window(ctx);
+        self.show_memory_dialog(ctx);
     }
 
     fn file_menu(&mut self, ui: &mut egui::Ui) {

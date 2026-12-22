@@ -115,6 +115,8 @@ pub(crate) struct TlStackApp {
     pub(crate) show_about: bool,
     /// Program Settings window visibility (opened from top menu bar).
     pub(crate) show_settings: bool,
+    /// Open "Not enough memory" dialog.
+    pub(crate) memory_dialog: Option<MemoryShortfall>,
     /// Performance profile, thread override, proxy resolution and StageCache budget.
     pub(crate) compute: ComputeSettings,
     /// Proxy-only LRU StageCache (never holds full-resolution batch frames).
@@ -296,6 +298,7 @@ impl TlStackApp {
             show_shortcuts: false,
             show_about: false,
             show_settings: false,
+            memory_dialog: None,
             compute: ComputeSettings::default(),
             stage_cache: StageCache::new(ComputeSettings::default().effective_cache_budget_mb()),
             auto_preview: true,

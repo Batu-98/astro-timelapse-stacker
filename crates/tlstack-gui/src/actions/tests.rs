@@ -1147,3 +1147,139 @@ fn single_image_reference_follows_the_open_frame() {
     app.output_mode = OutputMode::Timelapse;
     assert!(app.build_effective_config().single_image.is_none());
 }
+
+fn last_toast(app: &TlStackApp) -> (ToastKind, String) {
+    let t = app.toasts.visible().last().expect("a toast");
+    (t.kind, t.text.clone())
+}
+
+#[test]
+fn memory_shortfall_only_in_single_mode() {
+    let mut app = single_image_app(20);
+    app.frame_enabled[0] = false;
+    assert!(app.single_image_shortfall(Some(0)).is_none(), "no image loaded yet: size unknown");
+    app.current_image = Some(LinearImage::new_zeroed(1000, 1000));
+    let need = 23 * 6 * 1_000_000u64; // 19 included frames + 4 working frames
+    let reserve = 1u64 << 30;
+    assert!(app.single_image_shortfall(Some(need + reserve)).is_none());
+    assert!(app.single_image_shortfall(None).is_none());
+    let short = app.single_image_shortfall(Some(need + reserve - 1)).expect("too little memory");
+    assert_eq!((short.frames, short.required_mb), (19, need >> 20));
+    assert_eq!(short.available_mb, (need + reserve - 1) >> 20);
+    app.output_mode = OutputMode::Timelapse;
+    assert!(app.single_image_shortfall(Some(0)).is_none());
+}
+
+#[test]
+fn single_image_needs_two_frames_and_an_output_folder() {
+    let mut app = single_image_app(3);
+    app.cfg.write_sequence = false;
+    app.output_dir = None;
+    app.start_batch_stack();
+    assert!(!app.is_batch_running);
+    assert!(last_toast(&app).1.contains("output folder"));
+
+    app.output_dir = Some(std::env::temp_dir());
+    app.frame_enabled = vec![false, true, false];
+    app.start_batch_stack();
+    assert!(!app.is_batch_running);
+    assert!(last_toast(&app).1.contains("at least 2 frames"));
+    app.input_dir = Some(std::env::temp_dir());
+    app.add_current_to_queue();
+    assert!(app.batch_queue.is_empty());
+}
+
+#[test]
+fn single_image_queues_without_timelapse_outputs() {
+    let mut app = single_image_app(4);
+    app.input_dir = Some(std::env::temp_dir());
+    app.output_dir = Some(std::env::temp_dir());
+    app.cfg.write_sequence = false;
+    app.current_frame_idx = 3;
+    assert!(app.any_output_enabled());
+    app.add_current_to_queue();
+    assert_eq!(app.batch_queue.len(), 1);
+    assert_eq!(app.batch_queue[0].cfg.single_image.as_ref().unwrap().ref_index, Some(3));
+
+    let dir = temp_frames_dir("single_queue", &["a1.png", "a2.png"]);
+    app.add_folders_to_queue(vec![dir]);
+    assert_eq!(app.batch_queue.len(), 2);
+    assert_eq!(app.batch_queue[1].cfg.single_image.as_ref().unwrap().ref_index, None);
+
+    app.output_mode = OutputMode::Timelapse;
+    assert!(!app.any_output_enabled());
+    app.add_current_to_queue();
+    assert_eq!(app.batch_queue.len(), 2, "timelapse mode still needs an output");
+}
+
+#[test]
+fn single_frame_folder_is_not_queued() {
+    let mut app = single_image_app(0);
+    let one = temp_frames_dir("single_one", &["a1.png"]);
+    let two = temp_frames_dir("single_two", &["a1.png", "a2.png"]);
+    app.add_folders_to_queue(vec![one.clone(), two]);
+    assert_eq!(app.batch_queue.len(), 1);
+    assert_eq!(app.batch_queue[0].input_frames.len(), 2);
+    assert!(last_toast(&app).1.contains("skipped 1"), "{}", last_toast(&app).1);
+    app.output_mode = OutputMode::Timelapse;
+    app.add_folders_to_queue(vec![one]);
+    assert_eq!(app.batch_queue.len(), 2, "one frame is fine for a timelapse, as before");
+}
+
+#[test]
+fn single_image_result_message() {
+    let message = |combined: usize, passthrough_frames: usize| {
+        let mut app = single_image_app(24);
+        app.is_batch_running = true;
+        let report = RunReport {
+            input_frames: 24,
+            output_frames: 1,
+            elapsed_secs: 20.0,
+            avg_matched_stars: 300.0,
+            avg_rms_error_px: 0.4,
+            alignment_failures: 24 - combined,
+            stage_timings: tlstack_core::StageTimings::default(),
+            peak_rss_mb: None,
+            output_paths: vec![PathBuf::from("out/stack_single_2.tif")],
+            frames_combined: combined,
+            meteor_report: None,
+            passthrough_frames,
+            exif_compensated_frames: 0,
+            unmatched_keyframes: Vec::new(),
+            compute_backend_used: "CPU".to_string(),
+            gpu_fallback_warning: None,
+            plate_solutions: Vec::new(),
+        };
+        let done = WorkerMsg::BatchDone { output_dir: PathBuf::from("out"), result: Box::new(Ok(report)) };
+        app.tx.send(done).unwrap();
+        app.poll_messages(&egui::Context::default());
+        assert!(!app.is_batch_running);
+        last_toast(&app)
+    };
+    let (kind, text) = message(24, 0);
+    assert!(kind == ToastKind::Success && text.contains("24 frames combined"), "{text}");
+    assert!(text.contains("stack_single_2.tif"), "{text}");
+    let (kind, text) = message(20, 0);
+    assert!(kind == ToastKind::Warning && text.contains("20 of 24 frames combined"), "{text}");
+    let (kind, text) = message(1, 1);
+    assert!(kind == ToastKind::Warning && text.contains("reference frame has too few stars"), "{text}");
+}
+
+#[test]
+fn queue_reports_skipped_jobs() {
+    let mut app = TlStackApp::new_for_test();
+    app.is_batch_running = true;
+    let summary = QueueSummary {
+        jobs_completed: 1,
+        total_output_frames: 1,
+        total_meteor_layers: 0,
+        elapsed_secs: 3.0,
+        alignment_failures: 0,
+        peak_rss_mb: None,
+        skipped: vec!["Orion: Not enough memory".into()],
+    };
+    app.tx.send(WorkerMsg::QueueDone(Ok(summary))).unwrap();
+    app.poll_messages(&egui::Context::default());
+    let (kind, text) = last_toast(&app);
+    assert!(kind == ToastKind::Warning && text.contains("Orion: Not enough memory"), "{text}");
+}

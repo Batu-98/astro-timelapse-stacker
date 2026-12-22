@@ -255,6 +255,45 @@ impl TlStackApp {
         });
     }
 
+    /// Whether the current settings write anything.
+    pub(crate) fn any_output_enabled(&self) -> bool {
+        self.output_mode == OutputMode::SingleImage
+            || self.cfg.write_sequence
+            || self.enable_video
+            || self.enable_meteor_tiff
+    }
+
+    /// How far a single image stack of the included frames is from fitting into `available`
+    /// bytes. `None` when it fits, in timelapse mode, or while the frame size is unknown.
+    pub(crate) fn single_image_shortfall(&self, available: Option<u64>) -> Option<MemoryShortfall> {
+        if self.output_mode != OutputMode::SingleImage {
+            return None;
+        }
+        let img = self.current_image.as_ref()?;
+        let frames = self.enabled_frame_count();
+        let required = single_image_required_bytes(frames, img.width, img.height);
+        let free = available.filter(|_| !fits_in_memory(required, available))?;
+        Some(MemoryShortfall {
+            frames,
+            required_mb: required >> 20,
+            available_mb: free >> 20,
+        })
+    }
+
+    /// Checks a single image stack before it starts or is queued, and tells the user what is
+    /// wrong. Always true in timelapse mode.
+    fn single_image_ready(&mut self) -> bool {
+        if self.output_mode != OutputMode::SingleImage {
+            return true;
+        }
+        if self.enabled_frame_count() < 2 {
+            self.notify(ToastKind::Info, "A single image needs at least 2 frames. Include more in the Frames list.");
+            return false;
+        }
+        self.memory_dialog = self.single_image_shortfall(available_memory_bytes());
+        self.memory_dialog.is_none()
+    }
+
     pub(crate) fn start_batch_stack(&mut self) {
         if self.input_frames.is_empty() || self.is_batch_running {
             return;
@@ -264,7 +303,8 @@ impl TlStackApp {
             self.notify(ToastKind::Info, "No frames enabled. Enable frames in the Frames list first.");
             return;
         }
-        let needs_out = self.cfg.write_sequence
+        let needs_out = self.output_mode == OutputMode::SingleImage
+            || self.cfg.write_sequence
             || (self.enable_video && !PathBuf::from(&self.video_filename).is_absolute())
             || (self.enable_meteor_tiff && !PathBuf::from(&self.meteor_filename).is_absolute());
         let out_dir = match &self.output_dir {
@@ -275,6 +315,9 @@ impl TlStackApp {
             }
             None => PathBuf::new(),
         };
+        if !self.single_image_ready() {
+            return;
+        }
         let cfg = self.build_effective_config_for_output(if out_dir.as_os_str().is_empty() {
             None
         } else {
@@ -287,7 +330,10 @@ impl TlStackApp {
         self.progress = None;
         self.queue_progress_frac = None;
         self.toasts.clear_run_results();
-        self.status_line = format!("Starting batch stacking ({} active frames)...", frames.len());
+        self.status_line = match self.output_mode {
+            OutputMode::Timelapse => format!("Starting batch stacking ({} active frames)...", frames.len()),
+            OutputMode::SingleImage => format!("Stacking {} frames into one image...", frames.len()),
+        };
 
         let mask = self.sky_mask.clone();
         let (dark_cached, flat_cached, darks, flats) = self.resolve_cached_masters(cfg.input_color);
@@ -352,9 +398,12 @@ impl TlStackApp {
             .clone()
             .unwrap_or_else(|| input_dir.join("stacked_out"));
         let cfg = self.build_effective_config_for_output(Some(&output_dir));
-        if !cfg.write_sequence && cfg.video_export.is_none() && cfg.meteor_export.is_none() {
+        if !cfg.has_output() {
             self.notify(ToastKind::Info, "Enable image sequence, video export, or meteor TIFF export before queueing."
                     );
+            return;
+        }
+        if !self.single_image_ready() {
             return;
         }
         let label = input_dir
@@ -386,9 +435,11 @@ impl TlStackApp {
         let preset = self.to_stack_preset();
         let mut added = 0usize;
         let mut skipped = 0usize;
+        // One frame is enough for a timelapse job, but a single image cannot be made from it.
+        let min_frames = if self.output_mode == OutputMode::SingleImage { 2 } else { 1 };
         for dir in dirs {
             match discover_frames_in_dir(&dir) {
-                Ok(frames) if !frames.is_empty() => {
+                Ok(frames) if frames.len() >= min_frames => {
                     let output_dir = dir.join("stacked_out");
                     let mut cfg = preset.to_stack_config(Some(&output_dir));
                     cfg.compute = self.compute;
@@ -406,10 +457,7 @@ impl TlStackApp {
                             format!("Ignoring {SIDECAR_FILE_NAME} in {}: {e}", dir.display()),
                         ),
                     }
-                    if !cfg.write_sequence
-                        && cfg.video_export.is_none()
-                        && cfg.meteor_export.is_none()
-                    {
+                    if !cfg.has_output() {
                         self.notify(ToastKind::Info, "Enable image sequence, video export, or meteor TIFF export before queueing."
                                 );
                         return;
@@ -454,9 +502,10 @@ impl TlStackApp {
         }
         let msg = if skipped > 0 {
             format!(
-                "Added {} folder(s) to queue (skipped {} empty/unreadable); total {}.",
+                "Added {} folder(s) to queue (skipped {} {}); total {}.",
                 added,
                 skipped,
+                if min_frames > 1 { "unreadable or with fewer than 2 frames" } else { "empty/unreadable" },
                 self.batch_queue.len()
             )
         } else {
@@ -511,6 +560,7 @@ impl TlStackApp {
                 let mut total_meteor_layers = 0usize;
                 let mut total_failures = 0usize;
                 let mut peak_rss: Option<f64> = None;
+                let mut skipped: Vec<String> = Vec::new();
 
                 for (job_idx, job) in jobs.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
@@ -585,8 +635,16 @@ impl TlStackApp {
                                 update: p,
                             });
                         },
-                    )
-                    .map_err(|e| format!("Job '{}' ({}): {e}", job.label, job.input_dir.display()))?;
+                    );
+                    let report = match report {
+                        Ok(report) => report,
+                        // The other jobs may well fit: go on with them.
+                        Err(e @ TlError::NotEnoughMemory { .. }) => {
+                            skipped.push(format!("{}: {e}", job.label));
+                            continue;
+                        }
+                        Err(e) => return Err(format!("Job '{}' ({}): {e}", job.label, job.input_dir.display())),
+                    };
 
                     total_outputs += report.output_frames;
                     if let Some(mr) = &report.meteor_report {
@@ -599,12 +657,13 @@ impl TlStackApp {
                 }
 
                 Ok(QueueSummary {
-                    jobs_completed: job_count,
+                    jobs_completed: job_count - skipped.len(),
                     total_output_frames: total_outputs,
                     total_meteor_layers,
                     elapsed_secs: t_all.elapsed().as_secs_f64(),
                     alignment_failures: total_failures,
                     peak_rss_mb: peak_rss.or_else(|| process_memory_mb().map(|m| m.peak_rss_mb)),
+                    skipped,
                 })
             })) {
                 Ok(r) => r,

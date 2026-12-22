@@ -238,7 +238,9 @@ impl TlStackApp {
                             ),
                             None => String::new(),
                         };
-                        let summary = if report.output_frames == 0 && report.meteor_report.is_some() {
+                        let summary = if report.frames_combined > 0 {
+                            single_image_summary(&report, &peak_part)
+                        } else if report.output_frames == 0 && report.meteor_report.is_some() {
                             format!(
                                 "Meteor scan done in {:.2}s{}!{}",
                                 report.elapsed_secs,
@@ -269,12 +271,17 @@ impl TlStackApp {
                                 meteor_part
                             )
                         };
-                        let summary = if report.passthrough_frames > 0 {
+                        let summary = if report.passthrough_frames > 0 && report.frames_combined == 0 {
                             format!("{summary} | {} starless passed through", report.passthrough_frames)
                         } else {
                             summary
                         };
-                        let kind = if report.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
+                        let unaligned_single = report.frames_combined > 0 && report.passthrough_frames > 0;
+                        let kind = if report.alignment_failures > 0 || unaligned_single {
+                            ToastKind::Warning
+                        } else {
+                            ToastKind::Success
+                        };
                         let mut actions = Vec::new();
                         if !output_dir.as_os_str().is_empty() {
                             actions.push(ToastAction::OpenFolder(output_dir));
@@ -357,8 +364,9 @@ impl TlStackApp {
                     } else {
                         String::new()
                     };
+                    let not_run: String = sum.skipped.iter().map(|s| format!("\nNot run: {s}")).collect();
                     let summary = format!(
-                        "Queue done! {} job(s), {} frames in {:.2}s ({:.2} fps{}){}{}",
+                        "Queue done! {} job(s), {} frames in {:.2}s ({:.2} fps{}){}{}{not_run}",
                         sum.jobs_completed,
                         sum.total_output_frames,
                         sum.elapsed_secs,
@@ -367,7 +375,11 @@ impl TlStackApp {
                         skip_part,
                         meteor_part
                     );
-                    let kind = if sum.alignment_failures > 0 { ToastKind::Warning } else { ToastKind::Success };
+                    let kind = if sum.alignment_failures > 0 || !sum.skipped.is_empty() {
+                        ToastKind::Warning
+                    } else {
+                        ToastKind::Success
+                    };
                     self.status_line.clear();
                     self.notify_with(kind, summary, vec![ToastAction::NewSession]);
                 }
@@ -415,4 +427,25 @@ impl TlStackApp {
         }
     }
 
+}
+
+/// Result line of a single image stack: how many frames it holds and where it is.
+fn single_image_summary(report: &RunReport, peak_part: &str) -> String {
+    let (used, total) = (report.frames_combined, report.input_frames);
+    let count = if used == total { format!("{total}") } else { format!("{used} of {total}") };
+    let file = report
+        .output_paths
+        .first()
+        .and_then(|p| p.file_name())
+        .map(|n| format!(" into {}", n.to_string_lossy()))
+        .unwrap_or_default();
+    let note = if report.passthrough_frames > 0 {
+        let what = if used == 1 { "it was saved alone" } else { "the frames were not aligned" };
+        format!(" | The reference frame has too few stars, so {what}. Open a clearer frame and run again.")
+    } else if used < total {
+        format!(" | avg RMS={:.2}px | {} could not be aligned", report.avg_rms_error_px, total - used)
+    } else {
+        format!(" | avg RMS={:.2}px", report.avg_rms_error_px)
+    };
+    format!("Done! {count} frames combined{file} in {:.1}s{peak_part}{note}", report.elapsed_secs)
 }

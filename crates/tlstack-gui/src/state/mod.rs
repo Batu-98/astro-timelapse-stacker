@@ -139,6 +139,16 @@ pub(crate) struct QueueSummary {
     pub(crate) elapsed_secs: f64,
     pub(crate) alignment_failures: usize,
     pub(crate) peak_rss_mb: Option<f64>,
+    /// Jobs left out because they did not fit in memory: one line each.
+    pub(crate) skipped: Vec<String>,
+}
+
+/// A single image stack that needs more memory than is free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryShortfall {
+    pub(crate) frames: usize,
+    pub(crate) required_mb: u64,
+    pub(crate) available_mb: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
