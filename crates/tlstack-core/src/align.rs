@@ -249,6 +249,20 @@ pub fn align_stars(
         )));
     }
 
+    Ok(refine_transform(
+        best_h, ref_stars, src_stars, width, height, cfg,
+    ))
+}
+
+/// Refine a rough homography on all stars, fit the optional mesh and measure the RMS error.
+fn refine_transform(
+    mut best_h: Matrix3<f64>,
+    ref_stars: &[Star],
+    src_stars: &[Star],
+    width: u32,
+    height: u32,
+    cfg: &AlignConfig,
+) -> StarTransform {
     // 3. Iteratively refine global projective homography over all inliers (IRLS-style)
     for round in 0..3 {
         let radius = if round == 0 {
@@ -269,7 +283,6 @@ pub fn align_stars(
                 .collect();
             if let Some(refined) = fit_homography_dlt(&pts) {
                 best_h = refined;
-                best_inliers = inliers;
             }
         }
     }
@@ -297,7 +310,7 @@ pub fn align_stars(
     let transform = StarTransform {
         homography: best_h,
         local_mesh,
-        inlier_count: best_inliers.len(),
+        inlier_count: 0,
         rms_error_px: 0.0,
     };
 
@@ -339,11 +352,93 @@ pub fn align_stars(
         0.0
     };
 
-    Ok(StarTransform {
+    StarTransform {
         inlier_count: final_count,
         rms_error_px: rms,
         ..transform
-    })
+    }
+}
+
+/// Aligns a long run of frames to one reference, walking away from it frame by frame.
+///
+/// Matching the reference directly becomes unreliable when the sky has moved far, and may then
+/// return a wrong transform with a handful of matches. Here the last aligned frame predicts the
+/// transform, which is refined against the reference itself, so errors do not add up.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct GuidedAligner<'a> {
+    ref_stars: &'a [Star],
+    width: u32,
+    height: u32,
+    cfg: AlignConfig,
+    /// Stars of the last aligned frame and its homography from the reference.
+    last: Option<(Vec<Star>, Matrix3<f64>)>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<'a> GuidedAligner<'a> {
+    pub(crate) fn new(ref_stars: &'a [Star], width: u32, height: u32, cfg: AlignConfig) -> Self {
+        Self {
+            ref_stars,
+            width,
+            height,
+            cfg,
+            last: None,
+        }
+    }
+
+    /// Continue from the reference again, for frames on its other side.
+    pub(crate) fn restart(&mut self) {
+        self.last = None;
+    }
+
+    /// Transform from the reference to the frame with these stars.
+    pub(crate) fn align(&mut self, stars: Vec<Star>) -> Result<StarTransform> {
+        // Unrelated star fields still match a few stars by chance.
+        let min_matches = (self.ref_stars.len().min(stars.len()) / 20).max(4);
+        let transform = match self
+            .predict(&stars)
+            .map(|h| self.refine(h, &stars))
+            .filter(|tf| tf.inlier_count >= min_matches)
+        {
+            Some(tf) => tf,
+            None => align_stars(self.ref_stars, &stars, self.width, self.height, &self.cfg)?,
+        };
+        if transform.inlier_count < min_matches {
+            return Err(TlError::Alignment(format!(
+                "Only {} stars match the reference; need at least {min_matches}",
+                transform.inlier_count
+            )));
+        }
+        self.last = Some((stars, transform.homography));
+        Ok(transform)
+    }
+
+    fn predict(&self, stars: &[Star]) -> Option<Matrix3<f64>> {
+        let (last_stars, last_h) = self.last.as_ref()?;
+        let step = align_stars(last_stars, stars, self.width, self.height, &self.cfg).ok()?;
+        Some(step.homography * last_h)
+    }
+
+    /// The prediction ignores the lens distortion, so matching starts with a wider radius.
+    fn refine(&self, mut h: Matrix3<f64>, stars: &[Star]) -> StarTransform {
+        for radius in [8.0f64, 5.0] {
+            let pairs: Vec<PointPair> =
+                collect_all_inliers(&h, self.ref_stars, stars, radius * radius)
+                    .into_iter()
+                    .map(|(ri, si)| {
+                        let (r, s) = (&self.ref_stars[ri], &stars[si]);
+                        ((r.x as f64, r.y as f64), (s.x as f64, s.y as f64))
+                    })
+                    .collect();
+            if pairs.len() < 4 {
+                break;
+            }
+            if let Some(better) = fit_homography_dlt(&pairs) {
+                h = better;
+            }
+        }
+        refine_transform(h, self.ref_stars, stars, self.width, self.height, &self.cfg)
+    }
 }
 
 /// Fit a regularized, smooth 2D displacement grid using iterative Gaussian RBF boosting
@@ -748,5 +843,122 @@ impl SimpleRng {
     #[inline]
     fn gen_range(&mut self, bound: usize) -> usize {
         (self.next_u64() as usize) % bound.max(1)
+    }
+}
+
+#[cfg(test)]
+mod guided_tests {
+    use super::*;
+
+    const W: f32 = 3000.0;
+    const H: f32 = 2000.0;
+
+    /// Seeded stars over an area much larger than the frame, about 300 per frame area.
+    fn star_field(seed: u64) -> Vec<(f64, f64)> {
+        let mut rng = SimpleRng::new(seed);
+        let mut unit = move || (rng.next_u64() >> 40) as f64 / (1u64 << 24) as f64;
+        (0..2700)
+            .map(|_| ((unit() * 3.0 - 1.0) * W as f64, (unit() * 3.0 - 1.0) * H as f64))
+            .collect()
+    }
+
+    /// Reference position to position in frame `k`: rotation about a pole above the frame.
+    fn moved(p: (f64, f64), k: usize) -> (f64, f64) {
+        let (pole_x, pole_y) = (1500.0, -3000.0);
+        let (s, c) = (k as f64 * 0.25 / 60.0).sin_cos();
+        let (dx, dy) = (p.0 - pole_x, p.1 - pole_y);
+        (pole_x + c * dx - s * dy, pole_y + s * dx + c * dy)
+    }
+
+    fn visible(field: &[(f64, f64)], k: usize) -> Vec<Star> {
+        let mut rng = SimpleRng::new(77 + k as u64);
+        let mut noise = move || ((rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.4;
+        let mut stars: Vec<Star> = field
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (i, moved(p, k)))
+            .filter(|(_, p)| p.0 >= 0.0 && p.1 >= 0.0 && p.0 < W as f64 && p.1 < H as f64)
+            .map(|(i, p)| Star {
+                x: p.0 as f32 + noise(),
+                y: p.1 as f32 + noise(),
+                // Twinkling reorders the stars, as in real frames.
+                flux: (i % 97) as f32 / 97.0 + 2.0 * noise(),
+                peak: 0.5,
+                snr: 20.0,
+            })
+            .collect();
+        stars.sort_by(|a, b| b.flux.total_cmp(&a.flux));
+        stars
+    }
+
+    fn assert_follows(tf: &StarTransform, field: &[(f64, f64)], k: usize) {
+        for &p in field {
+            let q = moved(p, k);
+            let inside = |a: (f64, f64)| {
+                a.0 >= 0.0 && a.1 >= 0.0 && a.0 < W as f64 && a.1 < H as f64
+            };
+            if inside(p) && inside(q) {
+                let (x, y) = tf.map_point(p.0 as f32, p.1 as f32);
+                let err = (x as f64 - q.0).hypot(y as f64 - q.1);
+                assert!(err < 1.0, "frame {k}: {err:.2} px off at {p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn guided_aligner_follows_a_long_sequence() {
+        let field = star_field(1);
+        let reference = visible(&field, 0);
+        let mut aligner =
+            GuidedAligner::new(&reference, W as u32, H as u32, AlignConfig::default());
+        let mut direct_failures = 0;
+        for k in 1..=60 {
+            let stars = visible(&field, k);
+            let direct = align_stars(
+                &reference,
+                &stars,
+                W as u32,
+                H as u32,
+                &AlignConfig::default(),
+            );
+            direct_failures += usize::from(direct.map_or(true, |tf| tf.inlier_count < 15));
+            let tf = aligner.align(stars).unwrap();
+            assert_follows(&tf, &field, k);
+        }
+        // Without the prediction this sequence cannot be followed.
+        assert!(direct_failures > 0);
+        aligner.restart();
+        let tf = aligner.align(visible(&field, 1)).unwrap();
+        assert_follows(&tf, &field, 1);
+    }
+
+    #[test]
+    fn guided_aligner_rejects_a_wrong_match() {
+        let field = star_field(2);
+        let reference = visible(&field, 0);
+        let mut aligner =
+            GuidedAligner::new(&reference, W as u32, H as u32, AlignConfig::default());
+        aligner.align(visible(&field, 1)).unwrap();
+        for seed in 10..20 {
+            assert!(aligner.align(visible(&star_field(seed), 0)).is_err());
+        }
+        let tf = aligner.align(visible(&field, 2)).unwrap();
+        assert_follows(&tf, &field, 2);
+    }
+
+    #[test]
+    fn guided_aligner_survives_a_gap() {
+        let field = star_field(3);
+        let reference = visible(&field, 0);
+        let mut aligner =
+            GuidedAligner::new(&reference, W as u32, H as u32, AlignConfig::default());
+        for k in 1..=30 {
+            aligner.align(visible(&field, k)).unwrap();
+        }
+        for _ in 0..5 {
+            assert!(aligner.align(Vec::new()).is_err());
+        }
+        let tf = aligner.align(visible(&field, 36)).unwrap();
+        assert_follows(&tf, &field, 36);
     }
 }
