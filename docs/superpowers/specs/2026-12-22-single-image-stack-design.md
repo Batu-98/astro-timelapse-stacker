@@ -185,8 +185,8 @@ TL02, 24 MP, hand-painted mask, kappa-sigma. The output files of all runs with t
 - Cancel took 0.2 s while loading and 0.5 s while combining in parts. After killing the process, its 6 GB temporary
   file was gone.
 - With 648 frames, stars in the extreme upper corners smear along the sky motion, and bright ones break up; the centre and the edges stay
-  sharp. With 150 frames the corners look like those of the phase 1 still. The likely cause is lens distortion that the
-  alignment model does not fully describe after so much sky rotation; this was not investigated further.
+  sharp. With 150 frames the corners look like those of the phase 1 still. The cause was lens distortion; it is fixed,
+  see `2026-12-22-lens-alignment-design.md`.
 
 ## Constraints
 

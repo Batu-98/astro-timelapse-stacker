@@ -56,10 +56,10 @@ impl Lens {
             }
             before = ru;
         }
-        if !(focal > 0.0 && focal.is_finite() && center.0.is_finite() && center.1.is_finite()) {
+        let max_ru2 = before * before;
+        if ![focal, center.0, center.1, max_ru2].iter().all(|v| v.is_finite()) || focal < 1.0 {
             return None;
         }
-        let max_ru2 = before * before;
         let table = (0..=TABLE)
             .map(|i| {
                 let ru = (max_ru2 * i as f64 / TABLE as f64).sqrt();
@@ -102,7 +102,7 @@ impl Lens {
         }
         let (u, w) = (v.x / v.z * self.focal, v.y / v.z * self.focal);
         let at = (u * u + w * w) / self.max_ru2 * TABLE as f64;
-        if at >= TABLE as f64 {
+        if at >= TABLE as f64 || !at.is_finite() {
             return None;
         }
         let i = at as usize;
@@ -552,6 +552,10 @@ mod tests {
         let folded = Lens::new(2000.0, (1500.0, 1000.0), [-0.9, 0.0, 0.0], 1800.0);
         assert!(folded.is_none(), "the image would fold over");
         assert!(Lens::new(f64::NAN, (0.0, 0.0), [0.0; 3], 1800.0).is_none());
+        assert!(Lens::new(1e-320, (0.0, 0.0), [0.0; 3], 1800.0).is_none());
+        assert!(Lens::new(2000.0, (0.0, 0.0), [1e200, 0.0, 0.0], 1800.0).is_none());
+        assert!(lens.project(&Vector3::new(f64::NAN, 0.0, 1.0)).is_none());
+        assert!(lens.project(&Vector3::new(0.0, 0.0, f64::NAN)).is_none());
     }
 
     #[test]
@@ -589,6 +593,20 @@ mod tests {
         let (reference, frames) = sequence(truth, 4, 0.05);
         let frames: Vec<_> = frames.into_iter().map(|(_, f)| f).collect();
         assert!(fit_lens(&reference, &frames, W, H).is_none(), "the sky hardly moved");
+    }
+
+    #[test]
+    fn odd_star_lists_do_not_panic() {
+        let truth = &lenses()[0];
+        let (reference, frames) = sequence(truth, 4, 3.0);
+        let mut frames: Vec<_> = frames.into_iter().map(|(_, f)| f).collect();
+        for (w, h) in [(0, 0), (1, 1)] {
+            fit_lens(&reference, &frames, w, h);
+        }
+        // Every star in one spot, in the reference and in the frames.
+        let spot = vec![reference[0]; 200];
+        frames.iter_mut().for_each(|f| f.stars = spot.clone());
+        fit_lens(&spot, &frames, W, H);
     }
 
     #[test]

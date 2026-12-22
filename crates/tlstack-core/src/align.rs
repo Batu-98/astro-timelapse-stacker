@@ -121,6 +121,12 @@ fn apply_homography(h: &Matrix3<f64>, x: f64, y: f64) -> (f64, f64) {
     (vx / w, vy / w)
 }
 
+/// Whether to keep the lens for a frame, from the stars within 1 px with and without it.
+fn lens_holds(with: usize, without: usize) -> bool {
+    // As many stars as a rotation needs in `align_through`.
+    with >= 6 && 10 * with >= 9 * without
+}
+
 fn map_f64(tf: &StarTransform, x: f64, y: f64) -> (f64, f64) {
     let (x, y) = tf.map_point(x as f32, y as f32);
     (x as f64, y as f64)
@@ -508,7 +514,7 @@ impl<'a> GuidedAligner<'a> {
                 // Most stars are far from the corners, so a few more or less say nothing.
                 let (with, without) =
                     (self.stars_in_place(tf, &stars), self.stars_in_place(&transform, &stars));
-                10 * with >= 9 * without
+                lens_holds(with, without)
             });
         if self.lens.is_some() && through_lens.is_none() {
             log::info!("The lens does not fit a frame: aligned without it");
@@ -964,6 +970,15 @@ impl SimpleRng {
 #[cfg(test)]
 mod guided_tests {
     use super::*;
+
+    #[test]
+    fn lens_holds_table() {
+        assert!(lens_holds(200, 150));
+        assert!(lens_holds(180, 200), "a few stars less say nothing");
+        assert!(!lens_holds(179, 200));
+        assert!(!lens_holds(0, 0), "no star fits: nothing speaks for the lens");
+        assert!(!lens_holds(5, 0));
+    }
 
     const W: f32 = 3000.0;
     const H: f32 = 2000.0;

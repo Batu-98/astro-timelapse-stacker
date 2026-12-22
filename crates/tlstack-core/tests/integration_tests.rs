@@ -4019,6 +4019,49 @@ fn single_image_measures_the_lens_before_loading() {
 }
 
 #[test]
+fn single_image_lens_from_any_reference() {
+    let (frames, _) = distorted_sequence(9, 1.5);
+    let cloudy = LinearImage::new_zeroed(frames[0].width, frames[0].height);
+    // (name, reference, a frame without stars, mesh on, frames read for the lens)
+    for (tag, at, cloud, mesh, reads) in [
+        ("lens_first", 0, None, true, 8),
+        ("lens_last", 8, None, true, 8),
+        ("lens_cloud", 4, Some(5), true, 8),
+        ("lens_off", 4, None, false, 0),
+    ] {
+        let edit = |f: &mut Vec<LinearImage>, cfg: &mut StackConfig| {
+            *f = frames.clone();
+            if let Some(k) = cloud {
+                f[k] = cloudy.clone();
+            }
+            cfg.align.enable_local_mesh = mesh;
+        };
+        let mut read = Vec::new();
+        let report = single_image_run(tag, Some(at), edit, None, |p| {
+            if p.stage.starts_with("Measuring the lens") {
+                read.push(p.current_frame_name);
+            }
+        })
+        .0
+        .unwrap();
+        let lost = cloud.is_some() as usize;
+        assert_eq!((report.frames_combined, report.alignment_failures), (9 - lost, lost), "{tag}");
+        assert_eq!(read.len(), reads, "{tag}: {read:?}");
+        read.sort();
+        read.dedup();
+        assert_eq!(read.len(), reads, "{tag}: a frame was read twice");
+        assert!(!read.contains(&format!("img_{at:03}.tif")), "{tag}: read the reference");
+    }
+
+    let odd_size = |f: &mut Vec<LinearImage>, _: &mut StackConfig| {
+        *f = frames.clone();
+        f[3] = LinearImage::new_zeroed(600, 400);
+    };
+    let res = single_image_run("lens_size", Some(4), odd_size, None, |_| {}).0;
+    assert!(matches!(res, Err(tlstack_core::TlError::DimensionMismatch { .. })), "{res:?}");
+}
+
+#[test]
 fn single_image_lens_progress_and_cancel() {
     let (frames, _) = distorted_sequence(12, 1.5);
     let mut seen: Vec<(String, usize)> = Vec::new();

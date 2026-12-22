@@ -43,6 +43,25 @@ Median position error 160-330 frames from the reference:
   stars within 1 px than today. For a frame: less than 90 % of the stars within 1 px that today's alignment has.
 - **Warping** uses the camera model for every pixel. Pixels behind the camera or beyond the fitted field have no sample.
 
+## Measured
+
+TL02 (Z6 II, 24 mm), old and new code on the same frames, median of the same stars. Peak is brightness, width in pixels.
+
+| Frames | Region | Peak | Width |
+| :--- | :--- | ---: | ---: |
+| 648 | Centre | 54,432 -> 54,602 | 3.1 -> 3.0 |
+| 648 | Top left corner | 903 -> 13,508 | 8.1 -> 3.8 |
+| 648 | Top right corner | 4,153 -> 12,332 | 7.1 -> 4.5 |
+| 150 | Top left corner | 7,752 -> 10,388 | 4.3 -> 4.4 |
+| 150 | Top right corner | 10,783 -> 11,275 | 4.7 -> 4.8 |
+
+- The program found a focal length of 4,167-4,169 px in every run; the investigation had found 4,166 px. No frame was skipped.
+- Time: 81 frames 64 -> 73 s, 150 frames 150 -> 143 s (measuring the lens takes about 5 s, the rest is noise). The 648 frames took
+  1,044 s while tests of a code review ran at the same time, so that number does not compare with the 756 s of phase 2.
+- TL01 (D5300, 24 mm, 20 frames) turns too little, so the old alignment is used. With the limit lowered for a trial, the lens
+  came out at 6,278 px, close to the 6,130 px expected from 24 mm and the pixel size, and the still was as good as before.
+- Not tested: a long sequence with another focal length.
+
 ## Tests
 
 Round trip pixel → ray → pixel; recovering a synthetic camera from noisy star lists with corner errors below 1 px;

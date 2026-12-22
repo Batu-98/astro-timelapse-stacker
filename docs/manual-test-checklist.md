@@ -70,6 +70,7 @@ Reusable verification checklist for the end of each development phase and before
 - [ ] Cancel once while frames load and once while they are stacked (100 or more frames): it stops within a few seconds and writes no file
 - [ ] Include more frames than fit in RAM: the RAM line turns amber and says "will run in parts"; the run button opens the "Not enough memory" window with the RAM and disk numbers; *Choose fewer frames* opens the Frames panel
 - [ ] Same with *Process in parts*: the status shows "part 1/n", the message says "processed in parts", and no `tlstack_*.tmp` file is left in the output folder. Repeat and cancel, and once end the program in Task Manager: no file is left either
+- [ ] Run 100 or more wide-angle frames: the status shows "Measuring the lens: frame n/8" first, and stars in the corners are as sharp as in a single frame. Cancel during that step works
 - [ ] Output folder on a drive with too little space: *Process in parts* is disabled and says why
 - [ ] Queue the same folder twice plus a folder with one frame: two files are written and the one-frame folder is not added
 - [ ] Switch back to **Timelapse**: the earlier sequence, video and meteor settings are still there
