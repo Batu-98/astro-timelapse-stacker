@@ -1,7 +1,7 @@
 # Astro Timelapse Stacker — Long-Term Development Roadmap (v0.3.0 – v0.7.0)
 
 **Source:** [GitHub Issue #2 (`improvements`)](https://github.com/Batu-98/astro-timelapse-stacker/issues/2) + technical evaluation + [Fable review feedback](https://github.com/Batu-98/astro-timelapse-stacker/issues/2#issuecomment-7763170553)  
-**Current Base:** `v0.5.3` (Phases 0–5 shipped; pre-Phase 6 hardening round in progress — see [docs/hardening-plan.md](docs/hardening-plan.md))  
+**Current Base:** `v0.6.0` (Phases 0–6 shipped; open hand checks in §12 item 4)  
 **Working Style:** Primary roadmap for local development and rapid iteration. Each release is delivered in small, verifiable, backwards-compatible steps.
 
 ## Phase Status Summary
@@ -14,7 +14,7 @@
 | Phase 3 | `v0.4.0` | Standalone develop engine, RGB curves, Holy Grail keyframes, `.tlstack.xml` & read-only `.XMP` | **Done** |
 | Phase 4 | `v0.4.5` | Streamlined layered masks & classical PSF star shape correction | **Done** |
 | Phase 5 | `v0.5.0` | Profile-guided `wgpu` GPU acceleration | **Done** |
-| Phase 6 | `v0.6.0` | Bundled Gaia catalog, ray-based plate solving & photometric star color | **Implemented, not released** |
+| Phase 6 | `v0.6.0` | Bundled Gaia catalog, ray-based plate solving & photometric star color | **Done** |
 | Phase 7 | `v0.7.0` | Optional downloadable ONNX AI modules | **Planned** |
 
 ---
@@ -254,7 +254,7 @@ flowchart LR
 
 ---
 
-## 9. Phase 6 (`v0.6.0`) — Bundled Gaia Catalog, Ray-Based Plate Solving & Photometric Star Color (Implemented, Not Released)
+## 9. Phase 6 (`v0.6.0`) — Bundled Gaia Catalog, Ray-Based Plate Solving & Photometric Star Color (Shipped)
 
 **Focus:** Port the wide-field ray-based solver validated on real data in AstroMosaic R8 (ADR-0043) to Rust, enabling single-reference-frame solving + homography WCS propagation and photometric star color calibration.
 

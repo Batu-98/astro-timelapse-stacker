@@ -2,7 +2,7 @@
 
 All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
-## [Unreleased]
+## [0.6.0] — 2026-12-23
 
 ### Added
 - **Plate solving** against an optional star catalog derived from ESA Gaia DR4 and the Hipparcos new reduction: blind solving with four-star patterns (method of astrometry.net and tetra3, written for this project), a focal-length sweep for lenses without EXIF focal length, hinted solving from the previous window, and a refit of focal length, radial distortion `k1` and the principal point. On three real timelapses (Nikon D5300 24 mm, two Nikon Z6 II 24 mm) every 5-frame window solved with a median catalog-match P95 of 0.6-1.2 px, as did a Canon 6D 35 mm window (1.3 px, also without a focal length) and two Z6 II 50 mm frames (1.0 px); the median blind solve took 28 ms, and none of 1,000 random star fields was accepted. Untracked 60-90 s frames at 50 mm (35-55 px trails) do not always solve.
