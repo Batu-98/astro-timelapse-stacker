@@ -97,8 +97,21 @@ impl TlStackApp {
 
         sub_header(ui, "Colour");
         toggle_row(ui, "Star colour calibration", &mut self.cfg.astro.color_calibration_enabled).on_hover_text(
-            "Balances star colours so the median star is neutral without shifting the sky background or foreground (no catalogue or plate solving needed)",
+            "Removes the colour cast from the stars without shifting the sky background or foreground",
         );
+        if self.cfg.astro.color_calibration_enabled {
+            segmented(
+                ui,
+                &mut self.cfg.astro.star_color_mode,
+                &[(StarColorMode::CatalogFree, "Median star"), (StarColorMode::Photometric, "Gaia catalog")],
+            )
+            .on_hover_text(
+                "Median star: the average star of the field is taken as white; works without a catalog.\nGaia catalog: finds where the camera points and gives the stars their measured Gaia colours, with a sun-like star white. Needs the star catalog (Settings) and a field of about 8° or wider; other frames use the median star",
+            );
+            if let Some(problem) = self.star_color_problem() {
+                info_box(ui, ph::INFO, problem);
+            }
+        }
         toggle_row(ui, "Chroma denoise", &mut self.cfg.astro.chroma_denoise_enabled)
             .on_hover_text("Removes colour noise only; luminance detail and star colour are protected");
         if self.cfg.astro.chroma_denoise_enabled {

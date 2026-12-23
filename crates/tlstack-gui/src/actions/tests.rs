@@ -40,6 +40,7 @@ fn proxy_cache_follows_a_rerun_preview_and_hits_on_orientation_change() {
             passthrough: false,
             compute_backend_used: "CPU".to_string(),
             gpu_fallback_warning: None,
+            star_color_refs: None,
         }),
     };
     app.tx.send(preview(10)).unwrap();
@@ -740,6 +741,7 @@ fn preview_done_reports_unaligned_frames() {
                 passthrough: false,
                 compute_backend_used: "CPU".to_string(),
                 gpu_fallback_warning: None,
+                star_color_refs: None,
             }),
         })
         .unwrap();
@@ -921,6 +923,7 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
                 passthrough: false,
                 compute_backend_used: "CPU (fallback)".to_string(),
                 gpu_fallback_warning: Some("GPU unavailable — running on CPU (test)".into()),
+                star_color_refs: None,
             }),
         })
         .unwrap();
@@ -958,6 +961,7 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
                 compute_backend_used: "CPU (fallback)".to_string(),
                 gpu_fallback_warning: Some("GPU unavailable — running on CPU (batch)".into()),
                 plate_solutions: Vec::new(),
+            star_colors: Vec::new(),
             })),
         })
         .unwrap();
@@ -1053,7 +1057,7 @@ fn catalog_check_runs_off_the_ui_thread() {
     assert!(matches!(app.catalog_status, CatalogStatus::Checking));
     poll_until(&mut app, |s| matches!(s, CatalogStatus::Ready { .. }));
     match &app.catalog_status {
-        CatalogStatus::Ready { version, path } => {
+        CatalogStatus::Ready { version, path, .. } => {
             assert_eq!(version, "gui-test-1");
             assert_eq!(path, &dir);
         }
@@ -1103,13 +1107,58 @@ fn catalog_licence_dialog_shows_once() {
     assert!(app.catalog_cancel.is_none());
 }
 
+fn ready_catalog(tag: &str) -> CatalogStatus {
+    let dir = temp_frames_dir(tag, &[]);
+    write_test_catalog(&dir, "gui-test-1");
+    let catalog = tlstack_core::catalog::StarCatalog::open(&dir, false).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    CatalogStatus::Ready { version: catalog.version.clone(), path: dir, catalog: Arc::new(catalog) }
+}
+
+#[test]
+fn photometric_star_color_uses_the_catalog_once_it_is_ready() {
+    let mut app = TlStackApp::new_for_test();
+    app.catalog_status = CatalogStatus::Missing;
+    app.cfg.astro.color_calibration_enabled = true;
+    assert_eq!(app.cfg.astro.star_color_mode, StarColorMode::CatalogFree);
+    assert!(app.build_effective_config().plate_solve.is_none());
+    assert!(app.star_color_problem().is_none());
+
+    let key = app.cfg.astro.cache_key();
+    app.cfg.astro.star_color_mode = StarColorMode::Photometric;
+    assert_ne!(app.cfg.astro.cache_key(), key, "the preview must follow the mode");
+    assert!(app.build_effective_config().plate_solve.is_none());
+    assert!(app.star_color_problem().unwrap().contains("Settings"));
+
+    app.catalog_status = ready_catalog("catalog_star_color");
+    app.optics_override.focal_length_mm = Some(24.0);
+    let solve = app.build_effective_config().plate_solve.expect("catalog is ready");
+    assert_eq!(solve.optics.focal_length_mm, Some(24.0));
+    assert!(app.star_color_problem().is_none(), "nothing to explain before a preview exists");
+    app.stacked_preview = Some(flat_image(10));
+    assert!(app.star_color_problem().unwrap().contains("Preview Window"));
+    app.star_color_refs = Some(Err("No star pattern matched the catalog.".into()));
+    assert!(app.star_color_problem().unwrap().contains("No star pattern"));
+
+    let dir = temp_frames_dir("queue_star_color", &["a1.png", "a2.png"]);
+    app.add_folders_to_queue(vec![dir.clone()]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(app.batch_queue[0].cfg.plate_solve.is_some(), "queued folders need the catalog too");
+
+    // The mode is part of presets and saved state; the solve itself is not.
+    let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+    let mut restored = TlStackApp::new_for_test();
+    restored.restore_persisted(serde_json::from_str(&json).unwrap());
+    assert_eq!(restored.cfg.astro, app.cfg.astro);
+
+    app.cfg.astro.color_calibration_enabled = false;
+    assert!(app.build_effective_config().plate_solve.is_none());
+}
+
 #[test]
 fn catalog_stale_check_result_is_ignored() {
     let mut app = TlStackApp::new_for_test();
-    app.catalog_status = CatalogStatus::Ready {
-        version: "gui-test-1".to_string(),
-        path: PathBuf::from("cat"),
-    };
+    app.catalog_status = ready_catalog("catalog_stale");
     app.tx
         .send(WorkerMsg::CatalogChecked {
             gen: app.catalog_check_gen.wrapping_sub(1),
@@ -1251,6 +1300,7 @@ fn single_image_result_message() {
             compute_backend_used: "CPU".to_string(),
             gpu_fallback_warning: None,
             plate_solutions: Vec::new(),
+            star_colors: Vec::new(),
         };
         let done = WorkerMsg::BatchDone { output_dir: PathBuf::from("out"), result: Box::new(Ok(report)) };
         app.tx.send(done).unwrap();

@@ -162,6 +162,7 @@ impl TlStackApp {
                     self.current_image = Some(res.reference_image);
                     self.current_image_gen = self.current_image_gen.wrapping_add(1);
                     self.stacked_preview = Some(res.stacked_image);
+                    self.star_color_refs = res.star_color_refs;
                     self.stacked_preview_gen = self.stacked_preview_gen.wrapping_add(1);
                     self.preview_stars = res.reference_stars;
                     self.view_mode = PreviewViewMode::Split;
@@ -310,6 +311,7 @@ impl TlStackApp {
                         } else {
                             summary
                         };
+                        let summary = summary + &star_color_summary(&report);
                         let unaligned_single = report.frames_combined > 0 && report.passthrough_frames > 0;
                         let kind = if report.alignment_failures > 0 || unaligned_single {
                             ToastKind::Warning
@@ -469,6 +471,19 @@ impl TlStackApp {
 }
 
 /// Result line of a single image stack: how many frames it holds and where it is.
+/// How many frames got their star colours from the catalog; empty when that was not asked for.
+fn star_color_summary(report: &RunReport) -> String {
+    if report.plate_solutions.is_empty() {
+        return String::new();
+    }
+    let photometric = report
+        .star_colors
+        .iter()
+        .filter(|c| c.result.method == Some(StarColorMode::Photometric))
+        .count();
+    format!(" | catalog star colours: {photometric} of {} frames", report.star_colors.len())
+}
+
 fn single_image_summary(report: &RunReport, peak_part: &str) -> String {
     let (used, total) = (report.frames_combined, report.input_frames);
     let count = if used == total { format!("{total}") } else { format!("{used} of {total}") };

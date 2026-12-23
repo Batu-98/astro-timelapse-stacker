@@ -216,7 +216,7 @@ impl TlStackApp {
                             .color(p.warn),
                         );
                     }
-                    CatalogStatus::Ready { version, path } => {
+                    CatalogStatus::Ready { version, path, .. } => {
                         ui.label(
                             RichText::new(format!("Installed: {version}"))
                                 .small()

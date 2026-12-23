@@ -213,6 +213,7 @@ fn tl01_stacked_windows_solve() {
             catalog: Arc::new(catalog),
             optics: OpticsOverride::default(),
             budget: Duration::from_secs(10),
+            every_window: true,
         }),
         ..StackConfig::default()
     };
@@ -368,6 +369,7 @@ fn stack_and_solve(
             catalog: std::sync::Arc::clone(catalog),
             optics,
             budget: Duration::from_secs(10),
+            every_window: true,
         }),
         ..StackConfig::default()
     };
@@ -580,4 +582,53 @@ fn real_catalog_random_fields_never_accepted() {
         started.elapsed().as_secs_f64()
     );
     assert_eq!(n, 0, "{n} false solves");
+}
+
+/// Photometric star colour on real frames: a tint added to the frame is found again exactly, and
+/// a proxy gets the same gains as the full-size frame.
+/// `TLSTACK_COLOR_FRAMES` (`;`-separated) picks frames; the default is one TL01 frame.
+#[test]
+#[ignore = "needs TLSTACK_STAR_CATALOG and tests/TL01"]
+fn photometric_star_color_finds_a_known_tint() {
+    use tlstack_core::{
+        apply_astro_with_refs, downsample_proxy, AstroConfig, AstroState, StarColorMode, StarColorRefs,
+    };
+    let Some(catalog) = catalog() else { return };
+    let frames: Vec<PathBuf> = match std::env::var("TLSTACK_COLOR_FRAMES") {
+        Ok(v) => v.split(';').map(PathBuf::from).collect(),
+        Err(_) => vec![repo_tests_dir("TL01").join("DSC_0009.NEF")],
+    };
+    let cfg = AstroConfig {
+        color_calibration_enabled: true,
+        star_color_mode: StarColorMode::Photometric,
+        ..Default::default()
+    };
+    for path in frames.iter().filter(|p| p.is_file()) {
+        let sol = solve_frame(path, &catalog, &OpticsOverride::default(), FocalSweep::Auto).expect("solves");
+        let full = load_linear(path);
+        let refs = StarColorRefs::new(&sol, &catalog, full.width, full.height);
+        // Returns the cast [ln R/G, ln B/G] that the gains remove.
+        let cast = |img: &LinearImage| {
+            let mut state = AstroState::default();
+            apply_astro_with_refs(&mut img.clone(), None, &cfg, &mut state, Some(&refs));
+            let r = state.star_color().unwrap();
+            assert_eq!(r.method, Some(StarColorMode::Photometric));
+            let c = [-(r.gain[0] / r.gain[1]).ln(), -(r.gain[2] / r.gain[1]).ln()];
+            eprintln!("{} px: {} stars, cast R/G {:+.3} B/G {:+.3}", img.width, r.stars, c[0], c[1]);
+            c
+        };
+        let plain = cast(&full);
+        let proxy = cast(&downsample_proxy(&full, 1600));
+        let mut tinted = full.clone();
+        for px in tinted.data.chunks_mut(3) {
+            px[0] = (px[0] as f32 * 0.85) as u16;
+            px[2] = (px[2] as f32 * 0.7) as u16;
+        }
+        let tinted = cast(&tinted);
+        for (c, tint) in [0.85f32, 0.7].into_iter().enumerate() {
+            let found = tinted[c] - plain[c];
+            assert!((found - tint.ln()).abs() < 0.03, "channel {c}: tint {found} vs {}", tint.ln());
+            assert!((proxy[c] - plain[c]).abs() < 0.08, "channel {c}: proxy {} vs {}", proxy[c], plain[c]);
+        }
+    }
 }

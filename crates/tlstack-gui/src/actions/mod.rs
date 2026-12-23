@@ -33,6 +33,7 @@ impl TlStackApp {
         // Keyframes are per sequence and not part of a preset: hand them to the run directly.
         cfg.keyframes = self.cfg.keyframes.clone();
         cfg.masks = self.cfg.masks.clone();
+        cfg.plate_solve = self.star_color_solve_config();
         if let Some(single) = &mut cfg.single_image {
             single.ref_index = self.reference_enabled_pos();
         }

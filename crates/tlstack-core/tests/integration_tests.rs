@@ -3453,6 +3453,7 @@ fn plate_solve_test_config() -> StackConfig {
                 pixel_pitch_um: Some(5.0),
             },
             budget: Duration::from_secs(10),
+            every_window: true,
         }),
         ..Default::default()
     }
@@ -3516,6 +3517,35 @@ fn cloudy_window_does_not_stop_the_run() {
         .find_map(|ws| ws.result.as_ref().ok())
         .expect("at least one window after clouds should solve");
     assert!(!first_ok_after.hinted, "first ok after error must not be hinted");
+}
+
+#[test]
+fn photometric_star_color_falls_back_per_window_without_a_jump() {
+    use tlstack_core::StarColorMode;
+    let (dir, paths, _) = plate_solve_sequence("starcolor", &[3, 4, 5], None);
+    let mut cfg = plate_solve_test_config();
+    cfg.astro.color_calibration_enabled = true;
+    cfg.astro.star_color_mode = StarColorMode::Photometric;
+    let report = process_sequence(&paths, &dir.join("out"), None, &[], &[], &cfg, None, |_| {}).unwrap();
+    // Without a catalog the same settings run and use the catalog-free estimate.
+    cfg.plate_solve = None;
+    let without = process_sequence(&paths[..3], &dir.join("out2"), None, &[], &[], &cfg, None, |_| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(report.star_colors.len(), 8);
+    for (color, solve) in report.star_colors.iter().zip(&report.plate_solutions) {
+        assert_eq!(color.output_index, solve.output_index);
+        let photometric = color.result.method == Some(StarColorMode::Photometric);
+        assert_eq!(photometric, solve.result.is_ok(), "{color:?}");
+    }
+    assert!(report.plate_solutions.iter().any(|s| s.result.is_err()));
+    for pair in report.star_colors.windows(2) {
+        for c in 0..3 {
+            let (a, b) = (pair[0].result.gain[c], pair[1].result.gain[c]);
+            assert!((a - b).abs() < 0.08, "{pair:?}");
+        }
+    }
+    assert_eq!(without.star_colors[0].result.method, Some(StarColorMode::CatalogFree));
 }
 
 #[test]

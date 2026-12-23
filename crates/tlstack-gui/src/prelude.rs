@@ -11,7 +11,7 @@ pub(crate) use std::time::{Duration, Instant};
 pub(crate) use tlstack_core::auto_mask::AutoMask;
 pub(crate) use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 pub(crate) use tlstack_core::{
-    apply_astro, build_master_dark_from_paths, build_master_flat_from_paths, composite_watermark_u8_rgb,
+    apply_astro, apply_astro_with_refs, build_master_dark_from_paths, build_master_flat_from_paths, composite_watermark_u8_rgb,
     decode_frame, delete_watermark_preset, discover_frames_in_dir, downsample_proxy,
     hash_stage_key, list_watermark_presets, plan_windows, preview_single_window_with_masters,
     process_memory_mb, process_sequence_with_masters, resolve_video_dimensions, save_image,
@@ -28,7 +28,7 @@ pub(crate) use tlstack_core::{
     PresetStackMode, PreviewResult, ProcessMemoryMb, ProgressUpdate, RunReport, SkyMask,
     available_memory_bytes, fits_in_memory, fits_on_disk, free_disk_bytes, single_image_disk_bytes,
     single_image_required_bytes, TlError,
-    StackConfig, StackPreset, StageCache, StageId, Star, VideoAspect, VideoCodec, VideoFitMode,
+    StackConfig, StackPreset, StageCache, StageId, Star, StarColorMode, StarColorRefs, VideoAspect, VideoCodec, VideoFitMode,
     VideoQuality, VideoResolution, WatermarkAnchor,
     WatermarkConfig, WatermarkPreset,
 };

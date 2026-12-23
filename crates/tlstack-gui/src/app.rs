@@ -55,6 +55,8 @@ pub(crate) struct TlStackApp {
     pub(crate) current_frame_idx: usize,
     pub(crate) current_image: Option<LinearImage>,
     pub(crate) stacked_preview: Option<LinearImage>,
+    /// Catalog stars of `stacked_preview`, or why it has no plate solution (`None`: not tried).
+    pub(crate) star_color_refs: Option<Result<Arc<StarColorRefs>, String>>,
     /// Bumped every time `current_image` / `stacked_preview` is replaced; the proxy cache keys on
     /// these so an entry can never outlive the pixels it was built from.
     pub(crate) current_image_gen: u64,
@@ -258,6 +260,7 @@ impl TlStackApp {
             current_frame_idx: 0,
             current_image: None,
             stacked_preview: None,
+            star_color_refs: None,
             current_image_gen: 0,
             stacked_preview_gen: 0,
             preview_stars: Vec::new(),

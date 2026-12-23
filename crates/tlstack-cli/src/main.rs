@@ -19,9 +19,10 @@ use tlstack_core::{
     resolve_optics, save_image, ComputeMode, DecodedFrame, DevelopConfig, EdgeHandling, FrameMeta,
     GroundMode, InputColorSpace, LinearImage, MeteorCoordMode, MeteorExportConfig,
     MeteorSensitivity, OpticsOverride, Orientation, OutputFormat, OutputGamma, PassthroughMode,
-    PerformanceProfile, PlateSolveConfig, PresetStackMode, Sidecar, SkyMask, StackPreset, TlError,
+    PerformanceProfile, PlateSolveConfig, PresetStackMode, Sidecar, SkyMask, StackPreset,
+    StarColorMode, TlError,
     VideoAspect, VideoCodec, VideoExportConfig, VideoFitMode, VideoQuality, VideoResolution,
-    WatermarkAnchor, WindowSolve,
+    WatermarkAnchor, WindowSolve, WindowStarColor,
 };
 
 /// Develop stage options of `stack`. Any `--dev-*` value switches the stage on.
@@ -365,6 +366,11 @@ enum Commands {
         #[arg(long)]
         star_color_calibration: bool,
 
+        /// Star colour calibration against the median star or the Gaia colours of the star
+        /// catalog (turns the calibration on; photometric plate-solves every window)
+        #[arg(long, value_enum)]
+        star_color: Option<StarColorArg>,
+
         /// Enable chroma denoise with this strength 0.0..1.0
         #[arg(long)]
         chroma_denoise: Option<f32>,
@@ -374,15 +380,15 @@ enum Commands {
         plate_solve: bool,
 
         /// Star catalog folder for plate solving
-        #[arg(long, requires = "plate_solve")]
+        #[arg(long)]
         catalog: Option<PathBuf>,
 
         /// Manual focal length in mm for plate solving (manual lenses, or to override EXIF)
-        #[arg(long, requires = "plate_solve")]
+        #[arg(long)]
         focal_length: Option<f32>,
 
         /// Manual pixel pitch in micrometres for plate solving (cameras missing from the sensor table)
-        #[arg(long, requires = "plate_solve")]
+        #[arg(long)]
         pixel_pitch: Option<f32>,
 
         #[command(flatten)]
@@ -487,6 +493,24 @@ enum PassthroughArg {
     Reference,
     /// Combine the window's frames without alignment
     Blend,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum StarColorArg {
+    /// The median star of the field is white; needs no star catalog
+    CatalogFree,
+    /// Stars get their Gaia colours, with a G2V star white; windows without a plate solution
+    /// use the catalog-free estimate
+    Photometric,
+}
+
+impl From<StarColorArg> for StarColorMode {
+    fn from(mode: StarColorArg) -> Self {
+        match mode {
+            StarColorArg::CatalogFree => StarColorMode::CatalogFree,
+            StarColorArg::Photometric => StarColorMode::Photometric,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -615,6 +639,46 @@ fn searched_places(configured: Option<&Path>) -> Vec<PathBuf> {
     }
     places.push(user_catalog_dir());
     places
+}
+
+/// Refuse solver options that would have no effect. Checked after parsing, because photometric
+/// star colour can also come from a preset.
+fn check_solve_options(solving: bool, options_given: bool) -> tlstack_core::Result<()> {
+    if options_given && !solving {
+        return Err(TlError::InvalidConfig(
+            "--catalog, --focal-length and --pixel-pitch need --plate-solve or --star-color photometric.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// One line on how many windows got catalog colours, and the range of the applied gains.
+fn format_star_colors(colors: &[WindowStarColor]) -> String {
+    let photometric: Vec<_> = colors
+        .iter()
+        .filter(|c| c.result.method == Some(StarColorMode::Photometric))
+        .collect();
+    let mut line = format!("Star colour: {}/{} windows photometric", photometric.len(), colors.len());
+    if photometric.len() < colors.len() {
+        line += ", the rest catalog-free or unchanged";
+    }
+    if !photometric.is_empty() {
+        let mut stars: Vec<usize> = photometric.iter().map(|c| c.result.stars).collect();
+        stars.sort_unstable();
+        let range = |c: usize| {
+            let gains = photometric.iter().map(|w| w.result.gain[c]);
+            let (lo, hi) = gains.fold((f32::MAX, f32::MIN), |(lo, hi), g| (lo.min(g), hi.max(g)));
+            format!("{lo:.3}..{hi:.3}")
+        };
+        line += &format!(
+            " | median {} stars | gains R {} G {} B {}",
+            stars[stars.len() / 2],
+            range(0),
+            range(1),
+            range(2)
+        );
+    }
+    line
 }
 
 fn open_catalog(configured: Option<&Path>) -> tlstack_core::Result<StarCatalog> {
@@ -1062,6 +1126,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
             star_saturation,
             star_reduction,
             star_color_calibration,
+            star_color,
             chroma_denoise,
             plate_solve,
             catalog,
@@ -1295,6 +1360,10 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
             if star_color_calibration {
                 active_preset.astro.color_calibration_enabled = true;
             }
+            if let Some(mode) = star_color {
+                active_preset.astro.color_calibration_enabled = true;
+                active_preset.astro.star_color_mode = mode.into();
+            }
             if let Some(v) = chroma_denoise {
                 active_preset.astro.chroma_denoise_enabled = true;
                 active_preset.astro.chroma_denoise_strength = v.clamp(0.0, 1.0);
@@ -1427,7 +1496,10 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 };
                 println!("Saved sidecar to {}", side.save_for_dir(&input)?.display());
             }
-            if plate_solve {
+            let photometric = cfg.astro.wants_plate_solution();
+            let solve_options = catalog.is_some() || focal_length.is_some() || pixel_pitch.is_some();
+            check_solve_options(plate_solve || photometric, solve_options)?;
+            if plate_solve || photometric {
                 let cat = open_catalog(catalog.as_deref())?;
                 println!("Star catalog: {} ({} stars)", cat.version, cat.stars.len());
                 cfg.plate_solve = Some(PlateSolveConfig {
@@ -1437,6 +1509,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                         pixel_pitch_um: pixel_pitch,
                     },
                     budget: Duration::from_secs_f64(BUDGET_SECONDS),
+                    every_window: plate_solve,
                 });
             }
             let dark_paths = match darks {
@@ -1587,6 +1660,9 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     report.alignment_failures
                 );
             }
+            if photometric {
+                println!("{}", format_star_colors(&report.star_colors));
+            }
             if plate_solve {
                 let mut ok_count = 0usize;
                 for ws in &report.plate_solutions {
@@ -1663,10 +1739,14 @@ mod tests {
             }
             _ => panic!("expected Stack command"),
         }
-        assert!(
-            Cli::try_parse_from(["tlstack", "stack", "-i", "in", "-o", "out", "--catalog", "c"])
-                .is_err()
-        );
+        assert!(check_solve_options(false, true).is_err());
+        assert!(check_solve_options(true, true).is_ok() && check_solve_options(false, false).is_ok());
+        let photometric =
+            ["tlstack", "stack", "-i", "in", "-o", "out", "--star-color", "photometric", "--catalog", "c"];
+        match Cli::try_parse_from(photometric).unwrap().command {
+            Commands::Stack { star_color, .. } => assert_eq!(star_color, Some(StarColorArg::Photometric)),
+            _ => panic!("expected Stack command"),
+        }
     }
 
     #[test]

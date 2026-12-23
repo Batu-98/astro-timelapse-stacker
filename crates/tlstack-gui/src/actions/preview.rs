@@ -64,6 +64,11 @@ impl TlStackApp {
         Some(self.stacked_proxy_with_astro(&stk, max_dim))
     }
 
+    /// Catalog stars of the stacked preview, when it has a plate solution.
+    fn color_refs(&self) -> Option<&StarColorRefs> {
+        self.star_color_refs.as_ref()?.as_deref().ok()
+    }
+
     /// The sky mask the astro stage sees (none in all-sky mode), as in the export.
     pub(super) fn astro_mask(&self) -> Option<&SkyMask> {
         self.sky_mask
@@ -102,13 +107,18 @@ impl TlStackApp {
                 h.finish()
             })
         });
+        // The stars belong to `stacked_preview_gen`, which is part of the cache key.
+        let refs = match &self.star_color_refs {
+            Some(Ok(refs)) => Some(refs.as_ref()),
+            _ => None,
+        };
         astro_oriented_proxy(
             &mut self.stage_cache,
             self.stacked_preview_gen,
             max_dim,
             self.cfg.orientation,
             stk,
-            (&self.cfg.astro, mask, mask_key),
+            (&self.cfg.astro, mask, mask_key, refs),
             &self.compute,
         )
     }
@@ -280,8 +290,9 @@ impl TlStackApp {
             let mut img = source.clone();
             let astro = self.cfg.astro;
             let mask = self.astro_mask();
+            let refs = self.color_refs();
             self.compute
-                .run_in_pool(|| apply_astro(&mut img, mask, &astro, &mut AstroState::default()));
+                .run_in_pool(|| apply_astro_with_refs(&mut img, mask, &astro, &mut AstroState::default(), refs));
             if let Some(dev) = self.developed(&img, None, Orientation::IDENTITY) {
                 img = dev;
             }
@@ -486,7 +497,7 @@ pub(super) fn astro_oriented_proxy(
     max_dim: u32,
     orient: Orientation,
     source: &LinearImage,
-    (astro, mask, mask_key): (&AstroConfig, Option<&SkyMask>, Option<u64>),
+    (astro, mask, mask_key, refs): (&AstroConfig, Option<&SkyMask>, Option<u64>, Option<&StarColorRefs>),
     compute: &ComputeSettings,
 ) -> Arc<LinearImage> {
     let astro_key = hash_stage_key(&(StageId::AstroProxy, image_gen, max_dim, astro.cache_key(), mask_key));
@@ -508,7 +519,7 @@ pub(super) fn astro_oriented_proxy(
             source,
         );
         let mut img = (*base).clone();
-        compute.run_in_pool(|| apply_astro(&mut img, mask, astro, &mut AstroState::default()));
+        compute.run_in_pool(|| apply_astro_with_refs(&mut img, mask, astro, &mut AstroState::default(), refs));
         let img = Arc::new(img);
         cache.insert(StageId::AstroProxy, astro_key, Arc::clone(&img));
         img

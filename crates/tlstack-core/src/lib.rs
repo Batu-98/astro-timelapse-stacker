@@ -31,6 +31,7 @@ pub mod sidecar;
 pub mod single_image;
 mod single_stack;
 pub mod stack;
+pub mod star_color;
 pub mod star_patterns;
 pub mod star_shape;
 pub mod stars;
@@ -41,7 +42,9 @@ pub mod warp;
 pub mod watermark;
 
 pub use align::{align_stars, AlignConfig, LocalMesh, StarTransform};
-pub use astro::{apply_astro, AstroConfig, AstroState};
+pub use astro::{
+    apply_astro, apply_astro_with_refs, AstroConfig, AstroState, StarColorMode, StarColorResult,
+};
 pub use cache::{
     downsample_proxy, hash_stage_key, ScaledRadius, StageCache, StageCacheStats, StageId,
     MAX_PROXY_DIM,
@@ -60,6 +63,7 @@ pub use develop::{
     apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,
 };
 pub use error::{Result, TlError};
+pub use star_color::StarColorRefs;
 pub use star_shape::mean_star_ellipticity;
 pub use masks::{
     apply_masks, BrushMask, LocalAdjust, MaskLayer, MaskPlanes, MaskShape, MaskStack, RadialMask,
@@ -90,7 +94,7 @@ pub use pipeline::{
     build_calibration_masters, plan_windows, prepare_mask, preview_single_window,
     preview_single_window_with_masters, process_sequence, process_sequence_with_masters,
     EdgeHandling, PassthroughConfig, PassthroughMode, PlateSolveConfig, PreviewResult,
-    ProgressUpdate, RunReport, StackConfig, StageTimings, VideoExportConfig, WindowSolve,
+    ProgressUpdate, RunReport, StackConfig, StageTimings, VideoExportConfig, WindowSolve, WindowStarColor,
 };
 pub use preset::{LoadedPresetFile, OutputMode, PresetStackMode, StackPreset};
 pub use sidecar::{

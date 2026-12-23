@@ -1,4 +1,4 @@
-//! Astro stage: star shape correction, star saturation, star reduction, catalog-free star
+//! Astro stage: star shape correction, star saturation, star reduction, star
 //! colour calibration and star-protected chroma denoise. Every option is an independent ON/OFF switch.
 //!
 //! The stage runs on the stacked output frame, in place, before orientation. All spatial sizes
@@ -9,10 +9,33 @@
 use crate::cache::{downsample_proxy, ScaledRadius, MAX_PROXY_DIM};
 use crate::calibration::fast_median;
 use crate::image_buf::{float_to_u16, LinearImage, SkyMask};
+use crate::star_color::{fit_cast, StarColorRefs};
 use crate::star_shape::correct_star_shapes;
 use crate::stars::{detect_stars, Star, StarDetectConfig};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+
+/// How star colour calibration finds the colour cast.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StarColorMode {
+    /// The median star of the field is taken as white.
+    #[default]
+    CatalogFree,
+    /// Measured colours are compared with the Gaia colours of the same stars. Needs a plate
+    /// solution; a frame without one uses the catalog-free estimate.
+    Photometric,
+}
+
+/// What star colour calibration did on one frame.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct StarColorResult {
+    /// `None`: too few stars for either estimate; the previous gains fade towards neutral.
+    pub method: Option<StarColorMode>,
+    /// Stars behind the estimate.
+    pub stars: usize,
+    /// Red, green and blue gains applied to star light, after smoothing over time.
+    pub gain: [f32; 3],
+}
 
 /// Settings of the `Astro Settings` card. Everything is off by default.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -34,8 +57,10 @@ pub struct AstroConfig {
     pub star_reduction_enabled: bool,
     /// `0.0..=1.0`: how far star halos are pulled in.
     pub star_reduction_strength: f32,
-    /// Catalog-free star colour calibration.
+    /// Star colour calibration.
     pub color_calibration_enabled: bool,
+    /// Where star colour calibration takes its reference from.
+    pub star_color_mode: StarColorMode,
     /// Classical chroma denoise.
     pub chroma_denoise_enabled: bool,
     /// `0.0..=1.0`.
@@ -54,6 +79,7 @@ impl Default for AstroConfig {
             star_reduction_enabled: false,
             star_reduction_strength: 0.5,
             color_calibration_enabled: false,
+            star_color_mode: StarColorMode::CatalogFree,
             chroma_denoise_enabled: false,
             chroma_denoise_strength: 0.5,
         }
@@ -68,6 +94,11 @@ impl AstroConfig {
             || (self.star_reduction_enabled && self.star_reduction_strength > 1e-3)
             || self.color_calibration_enabled
             || (self.chroma_denoise_enabled && self.chroma_denoise_strength > 1e-3)
+    }
+
+    /// True when star colour calibration wants a plate solution.
+    pub fn wants_plate_solution(&self) -> bool {
+        self.color_calibration_enabled && self.star_color_mode == StarColorMode::Photometric
     }
 
     /// Stable key for proxy caching (`f32` fields hashed by bit pattern).
@@ -86,6 +117,7 @@ impl AstroConfig {
             self.star_shape_enabled,
             self.star_shape_strength.to_bits(),
             self.star_shape_threshold.to_bits(),
+            self.star_color_mode,
         )
             .hash(&mut h);
         h.finish()
@@ -96,6 +128,7 @@ impl AstroConfig {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AstroState {
     color_gain: Option<[f32; 3]>,
+    star_color: Option<StarColorResult>,
     frames_seen: usize,
 }
 
@@ -103,6 +136,11 @@ impl AstroState {
     /// White-balance gains currently in effect (`None` before the first calibrated frame).
     pub fn color_gain(&self) -> Option<[f32; 3]> {
         self.color_gain
+    }
+
+    /// What star colour calibration did on the last frame (`None` when it did not run).
+    pub fn star_color(&self) -> Option<StarColorResult> {
+        self.star_color
     }
 }
 
@@ -364,6 +402,19 @@ pub fn apply_astro(
     cfg: &AstroConfig,
     state: &mut AstroState,
 ) {
+    apply_astro_with_refs(img, mask, cfg, state, None)
+}
+
+/// [`apply_astro`] with the catalog stars of the frame for photometric star colour. `refs` may
+/// come from the full-size frame when `img` is a proxy of it.
+pub fn apply_astro_with_refs(
+    img: &mut LinearImage,
+    mask: Option<&SkyMask>,
+    cfg: &AstroConfig,
+    state: &mut AstroState,
+    refs: Option<&StarColorRefs>,
+) {
+    state.star_color = None;
     if !cfg.is_active() || img.width < 32 || img.height < 32 {
         return;
     }
@@ -375,8 +426,20 @@ pub fn apply_astro(
     let shapes = measure_stars(img, &stars, rmax);
 
     if cfg.color_calibration_enabled {
-        let estimate = estimate_star_white_balance(img, &stars, &shapes);
-        let gain = state.advance_color_gain(estimate);
+        let photometric = refs
+            .filter(|_| cfg.star_color_mode == StarColorMode::Photometric)
+            .and_then(|refs| estimate_photometric_gains(img, &stars, &shapes, refs))
+            .map(|(gain, n)| (StarColorMode::Photometric, gain, n));
+        let estimate = photometric.or_else(|| {
+            let colors = measure_star_colors(img, &stars, &shapes, 2);
+            estimate_star_white_balance(&colors).map(|gain| (StarColorMode::CatalogFree, gain, colors.len()))
+        });
+        let gain = state.advance_color_gain(estimate.map(|e| e.1));
+        state.star_color = Some(StarColorResult {
+            method: estimate.map(|e| e.0),
+            stars: estimate.map_or(0, |e| e.2),
+            gain,
+        });
         apply_star_color_gain(img, mask, &stars, &shapes, cfg.star_mask_feather, gain);
     }
     state.frames_seen += 1;
@@ -432,35 +495,41 @@ impl AstroState {
     }
 }
 
-/// White-balance gains that make the median star neutral.
-///
-/// The light of a field of stars averages out close to white, while skyglow, light pollution
-/// and atmospheric extinction tint everything alike. The median star colour (background
-/// subtracted, unsaturated stars only) therefore measures the cast on star light. Gains are
-/// normalised so luminance is unchanged, and [`apply_star_color_gain`] applies them only to
-/// star excess light above the local sky background so sky and foreground remain untouched.
-fn estimate_star_white_balance(
+/// Colour of one star as measured on the image.
+#[derive(Clone, Copy, Debug)]
+struct MeasuredColor {
+    x: f32,
+    y: f32,
+    /// `ln(R/G)` of the background-subtracted flux.
+    rg: f32,
+    /// `ln(B/G)` of the background-subtracted flux.
+    bg: f32,
+}
+
+/// Background-subtracted colours of the unsaturated, clearly detected stars, from a window of
+/// `half` pixels to each side of the star.
+fn measure_star_colors(
     img: &LinearImage,
     stars: &[AstroStar],
     shapes: &[Option<StarShape>],
-) -> Option<[f32; 3]> {
+    half: i32,
+) -> Vec<MeasuredColor> {
     let (w, h) = (img.width as i32, img.height as i32);
-    let mut log_rg = Vec::new();
-    let mut log_bg = Vec::new();
+    let mut out = Vec::new();
     for (star, shape) in stars.iter().zip(shapes) {
         let Some(shape) = shape.filter(|_| star.star.snr >= 8.0) else {
             continue;
         };
         let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
-        // Re-centring can leave a star within two pixels of the border; its 5x5 window
-        // would not fit, so it is not used for the colour estimate.
-        if ix < 2 || iy < 2 || ix >= w - 2 || iy >= h - 2 {
+        // Re-centring can leave a star so close to the border that its window would not fit;
+        // it is not used for the colour estimate.
+        if ix < half || iy < half || ix >= w - half || iy >= h - half {
             continue;
         }
         let mut flux = [0.0f32; 3];
         let mut clipped = false;
-        for dy in -2..=2 {
-            for dx in -2..=2 {
+        for dy in -half..=half {
+            for dx in -half..=half {
                 let rgb = img.get_rgb_f32((ix + dx) as u32, (iy + dy) as u32);
                 if rgb.iter().any(|&v| v > 0.92) {
                     clipped = true;
@@ -473,16 +542,68 @@ fn estimate_star_white_balance(
         if clipped || flux.iter().any(|&f| f <= 1e-4) {
             continue;
         }
-        log_rg.push((flux[0] / flux[1]).ln());
-        log_bg.push((flux[2] / flux[1]).ln());
+        out.push(MeasuredColor {
+            x: shape.cx,
+            y: shape.cy,
+            rg: (flux[0] / flux[1]).ln(),
+            bg: (flux[2] / flux[1]).ln(),
+        });
     }
-    if log_rg.len() < MIN_COLOR_STARS {
+    out
+}
+
+/// Half size of the flux window for photometric colour: two pixels on a proxy, and the same
+/// share of the picture at full size. A lens spreads red and blue light wider than green, so a
+/// window fixed in pixels would measure a different colour at each size.
+fn flux_half_window(w: u32, h: u32) -> i32 {
+    ((2.5 * w.max(h) as f32 / MAX_PROXY_DIM as f32 - 0.5).round() as i32).max(2)
+}
+
+/// White-balance gains that make the median star neutral.
+///
+/// The light of a field of stars averages out close to white, while skyglow, light pollution
+/// and atmospheric extinction tint everything alike. The median star colour (background
+/// subtracted, unsaturated stars only) therefore measures the cast on star light. Gains are
+/// normalised so luminance is unchanged, and [`apply_star_color_gain`] applies them only to
+/// star excess light above the local sky background so sky and foreground remain untouched.
+fn estimate_star_white_balance(colors: &[MeasuredColor]) -> Option<[f32; 3]> {
+    if colors.len() < MIN_COLOR_STARS {
         return None;
     }
-    let gr = (-fast_median(&mut log_rg)).exp().clamp(0.5, 2.0);
-    let gb = (-fast_median(&mut log_bg)).exp().clamp(0.5, 2.0);
+    let mut log_rg: Vec<f32> = colors.iter().map(|c| c.rg).collect();
+    let mut log_bg: Vec<f32> = colors.iter().map(|c| c.bg).collect();
+    Some(gains_from_cast(fast_median(&mut log_rg), fast_median(&mut log_bg)))
+}
+
+/// Gains that give matched stars their catalog colours, with the number of stars used.
+fn estimate_photometric_gains(
+    img: &LinearImage,
+    stars: &[AstroStar],
+    shapes: &[Option<StarShape>],
+    refs: &StarColorRefs,
+) -> Option<([f32; 3], usize)> {
+    let half = flux_half_window(img.width, img.height);
+    let colors = measure_star_colors(img, stars, shapes, half);
+    let positions: Vec<(f32, f32)> = colors.iter().map(|c| (c.x, c.y)).collect();
+    let pairs: Vec<([f32; 2], [f32; 2])> = refs
+        .match_colors(&positions, img.width, img.height, half)
+        .into_iter()
+        .zip(&colors)
+        .filter_map(|(expected, c)| Some((expected?, [c.rg, c.bg])))
+        .collect();
+    if pairs.len() < MIN_COLOR_STARS {
+        return None;
+    }
+    let [rg, bg] = fit_cast(&pairs);
+    Some((gains_from_cast(rg, bg), pairs.len()))
+}
+
+/// Luminance-preserving gains that remove a cast given as `ln(R/G)` and `ln(B/G)`.
+fn gains_from_cast(rg: f32, bg: f32) -> [f32; 3] {
+    let gr = (-rg).exp().clamp(0.5, 2.0);
+    let gb = (-bg).exp().clamp(0.5, 2.0);
     let norm = 1.0 / (0.2126 * gr + 0.7152 + 0.0722 * gb);
-    Some([gr * norm, norm, gb * norm])
+    [gr * norm, norm, gb * norm]
 }
 
 /// Apply `gain` strictly to star discs (excess light above each star's local sky background),
@@ -1272,7 +1393,7 @@ mod tests {
             let rmax = max_star_radius(w, h);
             let shapes = measure_stars(&img, &[star], rmax);
             // Must not panic, whatever it decides about the star.
-            let _ = estimate_star_white_balance(&img, &[star], &shapes);
+            let _ = estimate_star_white_balance(&measure_star_colors(&img, &[star], &shapes, 2));
             let mut out = img.clone();
             let _ = build_star_mask(&out, &shapes, 3.0);
             reduce_stars(&mut out, &[star], &shapes, rmax, 1.0);

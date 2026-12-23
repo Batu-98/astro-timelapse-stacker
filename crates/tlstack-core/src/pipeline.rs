@@ -1,5 +1,6 @@
 use crate::align::{align_stars, AlignConfig, StarTransform};
-use crate::astro::{apply_astro, AstroConfig, AstroState};
+use crate::astro::{apply_astro_with_refs, AstroConfig, AstroState, StarColorResult};
+use crate::star_color::StarColorRefs;
 use crate::cache::ScaledRadius;
 use crate::catalog::StarCatalog;
 use crate::develop::{apply_develop, DevelopConfig};
@@ -59,6 +60,47 @@ pub struct PlateSolveConfig {
     pub catalog: Arc<StarCatalog>,
     pub optics: OpticsOverride,
     pub budget: Duration,
+    /// Try every window, whatever it costs. When false, windows that follow slow failures are
+    /// skipped in growing steps, so a cloudy stretch cannot take the full budget each time.
+    pub every_window: bool,
+}
+
+/// Star colour calibration of a single stacked window.
+#[derive(Clone, Debug, Serialize)]
+pub struct WindowStarColor {
+    pub output_index: usize,
+    pub center_frame: String,
+    #[serde(flatten)]
+    pub result: StarColorResult,
+}
+
+/// Spaces out solve attempts after slow failures.
+#[derive(Debug, Default)]
+struct SolveBackoff {
+    failures: u32,
+    skip: u32,
+}
+
+impl SolveBackoff {
+    const SLOW: Duration = Duration::from_secs(1);
+    const MAX_SKIP: u32 = 31;
+
+    /// Whether the next window should be left out.
+    fn skip_next(&mut self) -> bool {
+        let skip = self.skip > 0;
+        self.skip = self.skip.saturating_sub(1);
+        skip
+    }
+
+    fn record(&mut self, solved: bool, took: Duration) {
+        if solved {
+            *self = Self::default();
+        } else if took >= Self::SLOW {
+            self.failures += 1;
+            self.skip = (1u32 << self.failures.min(5)) - 1;
+            debug_assert!(self.skip <= Self::MAX_SKIP);
+        }
+    }
 }
 
 /// Plate-solve outcome for a single stacked window.
@@ -537,6 +579,8 @@ pub struct RunReport {
     pub gpu_fallback_warning: Option<String>,
     /// Plate solve result for each stacked window (empty when plate solving is off).
     pub plate_solutions: Vec<WindowSolve>,
+    /// Star colour calibration of each stacked window (empty when it is off).
+    pub star_colors: Vec<WindowStarColor>,
 }
 
 /// Result of a fast single-window preview (for instant Before/After GUI inspection).
@@ -555,6 +599,9 @@ pub struct PreviewResult {
     pub compute_backend_used: String,
     /// Warning emitted if GPU stacking failed and fell back to CPU.
     pub gpu_fallback_warning: Option<String>,
+    /// Catalog stars of the stacked frame, or why it has no plate solution. `None` when plate
+    /// solving is off.
+    pub star_color_refs: Option<std::result::Result<Arc<StarColorRefs>, String>>,
 }
 
 /// Compute the list of `(window_start, window_end_exclusive, ref_idx_in_window)` specs for a sequence.
@@ -832,6 +879,8 @@ pub fn process_sequence_with_masters(
     let mut passthrough_frames = 0usize;
     let mut astro_state = AstroState::default();
     let mut plate_solutions: Vec<WindowSolve> = Vec::new();
+    let mut star_colors: Vec<WindowStarColor> = Vec::new();
+    let mut solve_backoff = SolveBackoff::default();
     let mut prev_solve: Option<(PlateSolution, Option<f64>)> = None;
     let mut solved_optics: Option<(Option<f64>, Option<f64>)> = None;
 
@@ -1270,10 +1319,15 @@ pub fn process_sequence_with_masters(
             }
 
             // Plate solve before the astro stage when enabled.
-            if let Some(ps) = &cfg.plate_solve {
+            let mut color_refs = None;
+            if let Some(ps) = cfg
+                .plate_solve
+                .as_ref()
+                .filter(|ps| ps.every_window || !solve_backoff.skip_next())
+            {
                 let t_ps = Instant::now();
                 let center_path = &input_frames[win_start + ref_rel];
-                plate_solutions.push(solve_window(
+                let solved = solve_window(
                     out_idx,
                     center_path,
                     &cur_name,
@@ -1283,7 +1337,14 @@ pub fn process_sequence_with_masters(
                     &mut solved_optics,
                     &mut prev_solve,
                     worker_pool.as_ref(),
-                ));
+                );
+                solve_backoff.record(solved.result.is_ok(), t_ps.elapsed());
+                if cfg.astro.wants_plate_solution() {
+                    color_refs = solved.result.as_ref().ok().map(|sol| {
+                        StarColorRefs::new(sol, &ps.catalog, stacked.width, stacked.height)
+                    });
+                }
+                plate_solutions.push(solved);
                 timings.plate_solve_secs += t_ps.elapsed().as_secs_f64();
             }
 
@@ -1292,13 +1353,21 @@ pub fn process_sequence_with_masters(
             if cfg.astro.is_active() {
                 let t_astro = Instant::now();
                 install_or_run(worker_pool.as_ref(), || {
-                    apply_astro(
+                    apply_astro_with_refs(
                         &mut stacked,
                         prepared_mask.as_ref(),
                         &cfg.astro,
                         &mut astro_state,
+                        color_refs.as_ref(),
                     )
                 });
+                if let Some(result) = astro_state.star_color() {
+                    star_colors.push(WindowStarColor {
+                        output_index: out_idx,
+                        center_frame: cur_name.to_string(),
+                        result,
+                    });
+                }
                 timings.astro_secs += t_astro.elapsed().as_secs_f64();
             }
 
@@ -1637,6 +1706,7 @@ pub fn process_sequence_with_masters(
         compute_backend_used,
         gpu_fallback_warning,
         plate_solutions,
+        star_colors,
     })
 }
 
@@ -1959,6 +2029,15 @@ fn preview_single_window_in_current_pool(
     );
     drop(aligned_imgs);
     let (reference_image, reference_stars) = loaded.swap_remove(ref_rel);
+    let star_color_refs = cfg.plate_solve.as_ref().map(|ps| {
+        let path = &input_frames[center];
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let mask = prepared_mask.as_ref();
+        solve_window(0, path, name, &stacked, mask, ps, &mut None, &mut None, None)
+            .result
+            .map(|sol| Arc::new(StarColorRefs::new(&sol, &ps.catalog, w, h)))
+            .map_err(|e| e.reason)
+    });
 
     Ok(PreviewResult {
         reference_image,
@@ -1975,6 +2054,7 @@ fn preview_single_window_in_current_pool(
         passthrough,
         compute_backend_used: stack_info.backend_label,
         gpu_fallback_warning: stack_info.fallback_warning,
+        star_color_refs,
     })
 }
 
@@ -2008,7 +2088,27 @@ mod tests {
     use super::exif_datetime_seconds;
 
     #[test]
-    fn exif_datetime_seconds_parses_and_rejects_invalid() {
+    fn solve_attempts_thin_out_after_slow_failures_only() {
+        use super::{Duration, SolveBackoff};
+        let mut b = SolveBackoff::default();
+        let (slow, fast) = (Duration::from_secs(10), Duration::from_millis(20));
+        b.record(false, fast);
+        assert!(!b.skip_next());
+        let mut attempts = 0;
+        for _ in 0..1000 {
+            if !b.skip_next() {
+                attempts += 1;
+                b.record(false, slow);
+            }
+        }
+        assert!((30..=36).contains(&attempts), "{attempts} attempts");
+        while b.skip_next() {}
+        b.record(true, fast);
+        assert!(!b.skip_next());
+    }
+
+    #[test]
+   fn exif_datetime_seconds_parses_and_rejects_invalid() {
         assert_eq!(exif_datetime_seconds("1970:01:01 00:00:00"), Some(0.0));
         let a = exif_datetime_seconds("2026:12:19 23:59:50").unwrap();
         let b = exif_datetime_seconds("2026:12:20 00:00:20").unwrap();

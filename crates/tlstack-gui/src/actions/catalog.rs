@@ -2,6 +2,8 @@
 
 use crate::prelude::*;
 use tlstack_core::catalog::{find_catalog, user_catalog_dir, StarCatalog};
+use tlstack_core::platesolve::BUDGET_SECONDS;
+use tlstack_core::PlateSolveConfig;
 use tlstack_core::catalog_download::{download_catalog, CatalogSource, DownloadProgress};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -10,7 +12,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) enum CatalogStatus {
     Checking,
     Missing,
-    Ready { version: String, path: PathBuf },
+    Ready { version: String, path: PathBuf, catalog: Arc<StarCatalog> },
     Corrupt(String),
     Downloading(DownloadProgress),
     Failed(String),
@@ -31,6 +33,53 @@ impl TlStackApp {
         )
     }
 
+    /// Plate solving for photometric star colour: `None` when the option is off or the star
+    /// catalog is not ready, in which case star colour stays catalog-free.
+    pub(crate) fn star_color_solve_config(&self) -> Option<PlateSolveConfig> {
+        let CatalogStatus::Ready { catalog, .. } = &self.catalog_status else {
+            return None;
+        };
+        self.cfg.astro.wants_plate_solution().then(|| PlateSolveConfig {
+            catalog: Arc::clone(catalog),
+            optics: self.optics_override,
+            budget: Duration::from_secs_f64(BUDGET_SECONDS),
+            every_window: false,
+        })
+    }
+
+    /// Say so when a run is about to start without the star catalog it asks for.
+    pub(crate) fn warn_about_missing_catalog(&mut self, cfg: &StackConfig) {
+        if cfg.astro.wants_plate_solution() && cfg.plate_solve.is_none() {
+            if let Some(problem) = self.star_color_problem() {
+                self.notify(ToastKind::Warning, problem);
+            }
+        }
+    }
+
+    /// Why star colours do not come from the catalog although the option is on.
+    pub(crate) fn star_color_problem(&self) -> Option<String> {
+        if !self.cfg.astro.wants_plate_solution() {
+            return None;
+        }
+        Some(match &self.catalog_status {
+            CatalogStatus::Ready { .. } => {
+                self.stacked_preview.as_ref()?;
+                match &self.star_color_refs {
+                    Some(Ok(_)) => return None,
+                    Some(Err(reason)) => format!(
+                        "This frame has no sky position, so the preview uses the catalog-free colours. {reason} The focal length can be set under Sequence & Calibration."
+                    ),
+                    None => "Run Preview Window again to see the catalog colours.".into(),
+                }
+            }
+            CatalogStatus::Checking => "The star catalog is being checked. Until then colours are catalog-free.".into(),
+            CatalogStatus::Downloading(_) => "The star catalog is downloading. Until then colours are catalog-free.".into(),
+            CatalogStatus::Missing | CatalogStatus::Corrupt(_) | CatalogStatus::Failed(_) => {
+                "The star catalog is not installed, so colours stay catalog-free. Download it in Settings.".into()
+            }
+        })
+    }
+
     pub(crate) fn is_catalog_downloading(&self) -> bool {
         matches!(self.catalog_status, CatalogStatus::Downloading(_))
     }
@@ -49,8 +98,9 @@ impl TlStackApp {
                 None => CatalogStatus::Missing,
                 Some(dir) => match StarCatalog::open(&dir, true) {
                     Ok(cat) => CatalogStatus::Ready {
-                        version: cat.version,
+                        version: cat.version.clone(),
                         path: dir,
+                        catalog: Arc::new(cat),
                     },
                     Err(e) => CatalogStatus::Corrupt(e.to_string()),
                 },

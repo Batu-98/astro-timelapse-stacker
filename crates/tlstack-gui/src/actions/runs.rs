@@ -382,6 +382,7 @@ impl TlStackApp {
             OutputMode::Timelapse => format!("Starting batch stacking ({} active frames)...", frames.len()),
             OutputMode::SingleImage => format!("Stacking {} frames into one image...", frames.len()),
         };
+        self.warn_about_missing_catalog(&cfg);
 
         let mask = self.sky_mask.clone();
         let (dark_cached, flat_cached, darks, flats) = self.resolve_cached_masters(cfg.input_color);
@@ -461,6 +462,7 @@ impl TlStackApp {
             .unwrap_or_else(|| input_dir.join("stacked_out"));
         let mut cfg = self.build_effective_config_for_output(Some(&output_dir));
         allow_parts_in_queue(&mut cfg);
+        self.warn_about_missing_catalog(&cfg);
         if !cfg.has_output() {
             self.notify(ToastKind::Info, "Enable image sequence, video export, or meteor TIFF export before queueing."
                     );
@@ -509,6 +511,8 @@ impl TlStackApp {
                     let output_dir = dir.join("stacked_out");
                     let mut cfg = preset.to_stack_config(Some(&output_dir));
                     cfg.compute = self.compute;
+                    cfg.plate_solve = self.star_color_solve_config();
+                    self.warn_about_missing_catalog(&cfg);
                     allow_parts_in_queue(&mut cfg);
                     // A folder with its own sidecar is developed with it; any other folder
                     // gets the adjustments shown now, without this sequence's keyframes.
