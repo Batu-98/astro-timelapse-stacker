@@ -3,7 +3,8 @@
 //! Tracking drift, wind and lens aberrations (coma, astigmatism towards the corners) draw
 //! stars out into short ovals. For every detected star this module measures how elongated
 //! it is from the second moments of its light, and, only when the elongation exceeds the
-//! chosen threshold, squeezes the star along its long axis until it is round.
+//! chosen threshold, squeezes the star along its long axis until it is round. The shape of a
+//! faint star drowns in noise, so it is taken from the brighter stars around it.
 //!
 //! The correction is a resampling of the star's own pixels inside the star's own radius:
 //!
@@ -15,8 +16,9 @@
 //!   grow.
 
 use crate::astro::{
-    detect_astro_stars, luma, max_star_radius, measure_stars, sample_bilinear, snr_weight, AstroStar, StarShape,
+    detect_shape_stars, luma, max_star_radius, measure_stars, sample_bilinear, smoothstep, snr_weight, AstroStar, StarShape,
 };
+use crate::calibration::fast_median;
 use crate::image_buf::{LinearImage, SkyMask};
 use rayon::prelude::*;
 
@@ -28,6 +30,13 @@ const MIN_HWHM: f32 = 1.0;
 const MAX_SQUEEZE: f32 = 0.5;
 /// Light below this share of the star's peak is ignored when measuring its shape.
 const MOMENT_FLOOR: f32 = 0.12;
+/// Signal to noise from which a star's own shape starts to count, and from which it alone
+/// counts. Fainter stars take the shape of the brighter stars around them.
+const OWN_SHAPE_SNR: (f32, f32) = (30.0, 90.0);
+/// Fewest bright stars that describe the shape of a region.
+const MIN_REGION_STARS: usize = 6;
+/// A region is never wider than this many cells to each side (a cell is 1/16 of the short edge).
+const MAX_REGION_REACH: usize = 3;
 
 /// Shape of one star from the second moments of its light.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +55,80 @@ impl StarMoments {
     pub fn ellipticity(&self) -> f32 {
         1.0 - 1.0 / self.axis_ratio
     }
+}
+
+/// Elongation as a vector: length `ln(axis ratio)`, direction twice the angle. Unlike angles,
+/// these can be averaged and interpolated.
+type Stretch = [f32; 2];
+
+fn stretch_of(m: &StarMoments) -> Stretch {
+    let len = m.axis_ratio.ln();
+    [len * (2.0 * m.angle).cos(), len * (2.0 * m.angle).sin()]
+}
+
+/// How bright stars are drawn out in each region of the picture. Smear by the lens or by
+/// tracking is nearly the same for neighbours, so faint stars, whose own shape drowns in
+/// noise, are corrected with it. That also keeps them from flickering in a sequence.
+struct ShapeField {
+    cell: f32,
+    cols: usize,
+    rows: usize,
+    cells: Vec<Option<Stretch>>,
+}
+
+impl ShapeField {
+    fn new(img: &LinearImage, stars: &[(&AstroStar, StarShape)], rmax: f32) -> Self {
+        let cell = (img.width.min(img.height) as f32 / 16.0).max(1.0);
+        let cols = (img.width as f32 / cell).ceil() as usize;
+        let rows = (img.height as f32 / cell).ceil() as usize;
+        let measured: Vec<(usize, usize, Stretch)> = stars
+            .par_iter()
+            .filter(|(s, _)| s.star.snr >= OWN_SHAPE_SNR.0)
+            .filter_map(|(_, shape)| {
+                let (m, radius) = measure_twice(img, shape, rmax)?;
+                let at = |v: f32, n: usize| ((v / cell) as usize).min(n - 1);
+                (!has_companion(img, shape, radius)).then(|| (at(shape.cx, cols), at(shape.cy, rows), stretch_of(&m)))
+            })
+            .collect();
+        // Median over a cell and its neighbours; further out where bright stars are sparse.
+        let cells = (0..cols * rows)
+            .into_par_iter()
+            .map(|i| {
+                let (cx, cy) = (i % cols, i / cols);
+                (1..=MAX_REGION_REACH).find_map(|reach| {
+                    let near = measured.iter().filter(|(x, y, _)| x.abs_diff(cx) <= reach && y.abs_diff(cy) <= reach);
+                    let (mut a, mut b): (Vec<f32>, Vec<f32>) = near.map(|(_, _, s)| (s[0], s[1])).unzip();
+                    (a.len() >= MIN_REGION_STARS).then(|| [fast_median(&mut a), fast_median(&mut b)])
+                })
+            })
+            .collect();
+        Self { cell, cols, rows, cells }
+    }
+
+    /// Interpolated between cell centres; `None` where there are too few bright stars.
+    fn at(&self, x: f32, y: f32) -> Option<Stretch> {
+        let (fx, fy) = ((x / self.cell - 0.5).max(0.0), (y / self.cell - 0.5).max(0.0));
+        let (x0, y0) = (fx as usize, fy as usize);
+        let (mut sum, mut weight) = ([0.0f32; 2], 0.0f32);
+        for (cx, wx) in [(x0, 1.0 - fx.fract()), (x0 + 1, fx.fract())] {
+            for (cy, wy) in [(y0, 1.0 - fy.fract()), (y0 + 1, fy.fract())] {
+                let (cx, cy) = (cx.min(self.cols - 1), cy.min(self.rows - 1));
+                if let Some(s) = self.cells[cy * self.cols + cx] {
+                    let w = wx * wy;
+                    sum = [sum[0] + w * s[0], sum[1] + w * s[1]];
+                    weight += w;
+                }
+            }
+        }
+        (weight > 0.2).then(|| [sum[0] / weight, sum[1] / weight])
+    }
+}
+
+/// Measure generously first, then again inside the radius that fits the long axis.
+fn measure_twice(img: &LinearImage, shape: &StarShape, rmax: f32) -> Option<(StarMoments, f32)> {
+    let first = star_moments(img, shape, patch_radius(shape, 2.0, rmax))?;
+    let radius = patch_radius(shape, first.axis_ratio, rmax);
+    Some((star_moments(img, shape, radius)?, radius))
 }
 
 /// Radius around a star that holds all of its light, long axis included.
@@ -196,23 +279,27 @@ fn analyse_star(
     star: &AstroStar,
     shape: &StarShape,
     rmax: f32,
+    field: &ShapeField,
     strength: f32,
     threshold: f32,
 ) -> Analysis {
     let (w, h) = (img.width as i32, img.height as i32);
-    // Measure generously first, then again inside the radius that fits the long axis.
     let first_radius = patch_radius(shape, 2.0, rmax);
     // Everything below reads within 2.5 radii of the star (patch centre within one radius,
     // resampling up to 1.5 radii further out) plus a few pixels for neighbours.
     let reach = |radius: f32| (2.5 * radius.max(first_radius)).ceil() as i32 + 3;
     let skip = |radius: f32| Analysis { plan: None, read_reach: reach(radius) };
-    let Some(first) = star_moments(img, shape, first_radius) else {
-        return skip(first_radius);
+    let Some((mut m, mut radius)) = measure_twice(img, shape, rmax) else {
+        return skip(rmax);
     };
-    let radius = patch_radius(shape, first.axis_ratio, rmax);
-    let Some(m) = star_moments(img, shape, radius) else {
-        return skip(radius);
-    };
+    let own = smoothstep(OWN_SHAPE_SNR.0, OWN_SHAPE_SNR.1, star.star.snr);
+    if let Some(region) = field.at(shape.cx, shape.cy).filter(|_| own < 1.0) {
+        let mine = stretch_of(&m);
+        let s = [0, 1].map(|i| region[i] + (mine[i] - region[i]) * own);
+        m.axis_ratio = s[0].hypot(s[1]).exp();
+        m.angle = 0.5 * s[1].atan2(s[0]);
+        radius = patch_radius(shape, m.axis_ratio, rmax);
+    }
     if m.ellipticity() < threshold || has_companion(img, shape, radius) {
         return skip(radius);
     }
@@ -292,12 +379,13 @@ fn correct_pass(
         .filter(|(_, shape)| shape.hwhm >= MIN_HWHM)
         .collect();
     order.sort_unstable_by(|a, b| a.0.star.flux.total_cmp(&b.0.star.flux));
+    let field = ShapeField::new(img, &order, rmax);
 
     let mut corrected = 0usize;
     for batch in order.chunks(BATCH) {
         let analyses: Vec<Analysis> = batch
             .par_iter()
-            .map(|(star, shape)| analyse_star(img, star, shape, rmax, strength, threshold))
+            .map(|(star, shape)| analyse_star(img, star, shape, rmax, &field, strength, threshold))
             .collect();
         // Squares (centre x, centre y, half-width) already written in this batch.
         let mut written: Vec<(i32, i32, i32)> = Vec::new();
@@ -308,7 +396,7 @@ fn correct_pass(
                 (wx - sx).abs() <= reach && (wy - sy).abs() <= reach
             });
             let plan = if touched {
-                analyse_star(img, star, shape, rmax, strength, threshold).plan
+                analyse_star(img, star, shape, rmax, &field, strength, threshold).plan
             } else {
                 analysis.plan
             };
@@ -348,12 +436,12 @@ pub(crate) fn correct_star_shapes(
 
 /// Mean ellipticity of the stars in `img` and how many were measured. `None` without stars.
 ///
-/// A diagnostic: it uses the same detection and the same measurement as the correction.
+/// A diagnostic: it uses the same detection as the correction and every star's own shape.
 pub fn mean_star_ellipticity(img: &LinearImage, mask: Option<&SkyMask>) -> Option<(f32, usize)> {
     if img.width < 32 || img.height < 32 {
         return None;
     }
-    let stars = detect_astro_stars(img, mask);
+    let stars = detect_shape_stars(img, mask);
     let rmax = max_star_radius(img.width, img.height);
     let shapes = measure_stars(img, &stars, rmax);
     let values: Vec<f32> = stars
@@ -363,10 +451,9 @@ pub fn mean_star_ellipticity(img: &LinearImage, mask: Option<&SkyMask>) -> Optio
         .filter_map(|(_, shape)| shape.as_ref())
         .filter(|shape| shape.hwhm >= MIN_HWHM)
         .filter_map(|shape| {
-            let first = star_moments(img, shape, patch_radius(shape, 2.0, rmax))?;
-            star_moments(img, shape, patch_radius(shape, first.axis_ratio, rmax))
+            measure_twice(img, shape, rmax)
         })
-        .map(|m| m.ellipticity())
+        .map(|(m, _)| m.ellipticity())
         .collect();
     (!values.is_empty()).then(|| (values.iter().sum::<f32>() / values.len() as f32, values.len()))
 }
@@ -646,5 +733,77 @@ mod tests {
                 assert!(diff.min(std::f32::consts::PI - diff) < 0.06, "angle {} vs {angle}", m.angle);
             }
         }
+    }
+
+    /// Faint, smeared stars in the calm corners of a large frame whose middle is full of
+    /// Milky Way grain. One threshold for the whole frame, on a reduced copy, misses them.
+    #[test]
+    fn faint_corner_stars_of_a_large_frame_become_round() {
+        let (w, h) = (3000u32, 2000u32);
+        let mut blobs = Vec::new();
+        for (x0, y0) in [(60.0, 60.0), (2440.0, 60.0), (60.0, 1640.0), (2440.0, 1640.0)] {
+            for i in 0..56 {
+                blobs.push(Blob {
+                    x: x0 + (i % 8) as f32 * 68.0 + 0.13 * (i % 7) as f32,
+                    y: y0 + (i / 8) as f32 * 46.0 + 0.17 * (i % 5) as f32,
+                    long: 2.2,
+                    short: 1.2,
+                    angle: 0.5,
+                    amp: 0.01,
+                });
+            }
+        }
+        let mut src = render(w, h, &blobs, 0.0012);
+        let mut seed = 77u32;
+        for y in 420..1580 {
+            for x in 0..w {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let grain = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.06;
+                src.set_rgb_f32(x, y, src.get_rgb_f32(x, y).map(|v| v + grain));
+            }
+        }
+        // One faint star is too noisy to judge, the mean of all of them is not.
+        let mean_star = |img: &LinearImage| {
+            let mut sum = LinearImage::new_zeroed(41, 41);
+            for y in 0..41u32 {
+                for x in 0..41u32 {
+                    let mean = blobs.iter().map(|b| {
+                        luma(sample_bilinear(img, b.x + x as f32 - 20.0, b.y + y as f32 - 20.0))
+                    });
+                    let v = (mean.sum::<f32>() / blobs.len() as f32 - 0.05) * 20.0;
+                    sum.set_rgb_f32(x, y, [v; 3]);
+                }
+            }
+            let bg = sum.get_rgb_f32(2, 2);
+            let shape = StarShape { cx: 20.0, cy: 20.0, bg, hwhm: 2.0 };
+            star_moments(&sum, &shape, 9.0).unwrap().ellipticity()
+        };
+        let mut img = src.clone();
+        apply_astro(&mut img, None, &shape_cfg(1.0, 0.15), &mut AstroState::default());
+        let (before, after) = (mean_star(&src), mean_star(&img));
+        assert!(before > 0.35, "{before}");
+        assert!(after < 0.5 * before, "ellipticity {before} -> {after}");
+    }
+
+    /// Noise makes a faint round star look lopsided. Its bright neighbours show that it is not.
+    #[test]
+    fn faint_round_stars_among_bright_round_stars_are_untouched() {
+        let mut blobs = Vec::new();
+        for i in 0..176 {
+            blobs.push(Blob {
+                x: 30.0 + (i % 16) as f32 * 38.0 + 0.13 * (i % 7) as f32,
+                y: 30.0 + (i / 16) as f32 * 41.0 + 0.17 * (i % 5) as f32,
+                long: 1.7,
+                short: 1.7,
+                angle: 0.0,
+                amp: if (i + i / 16) % 2 == 0 { 0.3 } else { 0.012 },
+            });
+        }
+        let src = render(640, 480, &blobs, 0.004);
+        let faint = detect_shape_stars(&src, None).iter().filter(|s| s.star.snr < OWN_SHAPE_SNR.0).count();
+        assert!(faint > 60, "the faint stars must be found ({faint})");
+        let mut img = src.clone();
+        apply_astro(&mut img, None, &shape_cfg(1.0, 0.15), &mut AstroState::default());
+        assert!(img.data == src.data);
     }
 }

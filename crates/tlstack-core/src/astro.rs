@@ -11,7 +11,7 @@ use crate::calibration::fast_median;
 use crate::image_buf::{float_to_u16, LinearImage, SkyMask};
 use crate::star_color::{fit_cast, StarColorRefs};
 use crate::star_shape::correct_star_shapes;
-use crate::stars::{detect_stars, Star, StarDetectConfig};
+use crate::stars::{detect_stars, detect_stars_local_noise, Star, StarDetectConfig};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -160,7 +160,7 @@ pub(crate) fn luma(rgb: [f32; 3]) -> f32 {
 }
 
 #[inline]
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     if edge1 <= edge0 {
         return if x >= edge1 { 1.0 } else { 0.0 };
     }
@@ -366,13 +366,28 @@ pub(crate) fn sample_bilinear(img: &LinearImage, x: f32, y: f32) -> [f32; 3] {
 /// accepts compact peaks, and at full resolution a bright star is wider than it allows. It
 /// also means the preview proxy and the export pick the same stars.
 pub(crate) fn detect_astro_stars(img: &LinearImage, mask: Option<&SkyMask>) -> Vec<AstroStar> {
+    detect_on_proxy(img, mask, 20_000, detect_stars)
+}
+
+/// Stars for the shape correction: also the faint, smeared ones in the corners, which the
+/// frame-wide noise of [`detect_astro_stars`] hides.
+pub(crate) fn detect_shape_stars(img: &LinearImage, mask: Option<&SkyMask>) -> Vec<AstroStar> {
+    detect_on_proxy(img, mask, 60_000, detect_stars_local_noise)
+}
+
+fn detect_on_proxy(
+    img: &LinearImage,
+    mask: Option<&SkyMask>,
+    max_stars: usize,
+    detect: fn(&LinearImage, Option<&SkyMask>, &StarDetectConfig) -> Vec<Star>,
+) -> Vec<AstroStar> {
     let cfg = StarDetectConfig {
         threshold_sigma: 5.0,
-        max_stars: 20_000,
+        max_stars,
         min_mask_alpha: 0.7,
     };
     if img.width.max(img.height) <= MAX_PROXY_DIM {
-        return detect_stars(img, mask, &cfg)
+        return detect(img, mask, &cfg)
             .into_iter()
             .map(|star| AstroStar { star, search: 0 })
             .collect();
@@ -381,7 +396,7 @@ pub(crate) fn detect_astro_stars(img: &LinearImage, mask: Option<&SkyMask>) -> V
     let sx = img.width as f32 / proxy.width as f32;
     let sy = img.height as f32 / proxy.height as f32;
     let search = sx.max(sy).ceil() as i32 + 1;
-    detect_stars(&proxy, mask, &cfg)
+    detect(&proxy, mask, &cfg)
         .into_iter()
         .map(|mut star| {
             star.x = (star.x + 0.5) * sx - 0.5;
@@ -451,10 +466,12 @@ pub fn apply_astro_with_refs(
     // Shape first: star reduction and saturation then work on stars that are already round.
     let mut shapes = shapes;
     if cfg.star_shape_enabled && cfg.star_shape_strength > 1e-3 {
+        let shape_stars = detect_shape_stars(img, mask);
+        let measured = measure_stars(img, &shape_stars, rmax);
         let corrected = correct_star_shapes(
             img,
-            &stars,
-            &shapes,
+            &shape_stars,
+            &measured,
             rmax,
             cfg.star_shape_strength,
             cfg.star_shape_threshold,

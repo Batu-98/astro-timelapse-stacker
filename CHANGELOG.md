@@ -10,9 +10,10 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
 ### Changed
 - The Settings window scrolls when it is taller than the screen.
+- **Star shape correction** reaches the faint stars in the corners. The noise of the whole frame, mostly Milky Way grain, used to hide them; the noise of their own region now counts. Faint stars take their shape from the brighter stars around them, so the tool follows noise far less: round stars in the middle of the frame are mostly left alone now. On a 24 MP Milky Way frame the median elongation of all visible stars went from 0.38 to 0.20 in one corner and from 0.40 to 0.23 in another (before this change: 0.31 in both). It takes about 0.1 s more per 24 MP frame. Bright stars flicker less from frame to frame than before, the faintest corner stars somewhat more. Faint coma wings of bright stars stay.
 
 ### Notes
-- With RC Astro off, image output is bit-identical to v0.6.0.
+- With RC Astro and star shape correction off, image output is bit-identical to v0.6.0.
 
 ## [0.6.0] — 2026-12-23
 
