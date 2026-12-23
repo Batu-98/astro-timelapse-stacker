@@ -358,7 +358,10 @@ fn stack_and_solve(
     use std::time::Duration;
     use tlstack_core::compute::{ComputeMode, ComputeSettings};
     use tlstack_core::pipeline::{process_sequence, EdgeHandling, PlateSolveConfig, StackConfig};
-    let out = std::env::temp_dir().join(format!("tlstack_real_solve_{}", std::process::id()));
+    // The tests run in parallel in one process, so every call needs its own folder.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("tlstack_real_solve_{}_{call}", std::process::id()));
     let cfg = StackConfig {
         window_size: WINDOW,
         stride: 1,
