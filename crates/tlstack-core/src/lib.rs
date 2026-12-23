@@ -1,5 +1,6 @@
 pub mod align;
 pub mod astro;
+pub mod auto_mask;
 pub mod cache;
 pub mod calibration;
 pub mod catalog;
