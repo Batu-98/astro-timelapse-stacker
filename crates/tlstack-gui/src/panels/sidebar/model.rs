@@ -145,6 +145,7 @@ impl TlStackApp {
                     OutputFormat::Tiff16 => "TIFF 16",
                     OutputFormat::Png16 => "PNG 16",
                     OutputFormat::Jpeg8 => "JPEG",
+                    OutputFormat::Fits32 => "FITS 32",
                 };
                 if self.output_mode == OutputMode::SingleImage {
                     return format!("Single · {format}");

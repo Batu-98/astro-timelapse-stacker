@@ -45,7 +45,7 @@ impl TlStackApp {
                 );
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new("Drop a folder of night-sky frames").size(19.0).strong().color(text));
-                ui.label(egui::RichText::new("RAW (CR2, CR3, ARW, NEF, DNG…), TIFF, PNG or JPEG").color(muted));
+                ui.label(egui::RichText::new("RAW (CR2, CR3, ARW, NEF, DNG…), FITS, TIFF, PNG or JPEG").color(muted));
                 ui.add_space(16.0);
                 let bw = 290.0;
                 ui.allocate_ui(egui::vec2(bw, 34.0), |ui| {

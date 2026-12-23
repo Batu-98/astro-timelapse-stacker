@@ -514,6 +514,8 @@ enum FormatArg {
     Tiff16,
     Png16,
     Jpeg8,
+    /// Linear 32-bit float FITS (no gamma, no watermark; WCS header with --plate-solve)
+    Fits32,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1126,6 +1128,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     FormatArg::Tiff16 => OutputFormat::Tiff16,
                     FormatArg::Png16 => OutputFormat::Png16,
                     FormatArg::Jpeg8 => OutputFormat::Jpeg8,
+                    FormatArg::Fits32 => OutputFormat::Fits32,
                 };
             }
             if let Some(gm) = gamma {
@@ -1366,7 +1369,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
             let frames = discover_frames_in_dir(&input)?;
             if frames.is_empty() {
                 return Err(tlstack_core::TlError::InvalidConfig(format!(
-                    "No supported RAW/TIFF/PNG/JPEG images found in {}",
+                    "No supported RAW/FITS/TIFF/PNG/JPEG images found in {}",
                     input.display()
                 )));
             }
@@ -1712,5 +1715,10 @@ mod tests {
             }),
         };
         assert!(format_window_solve(&ws).contains("not solved (too few stars)"));
+    }
+
+    #[test]
+    fn fits32_format_is_accepted() {
+        assert!(matches!(FormatArg::from_str("fits32", true), Ok(FormatArg::Fits32)));
     }
 }

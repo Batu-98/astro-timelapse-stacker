@@ -25,7 +25,7 @@ impl TlStackApp {
             let open_text = if self.input_dir.is_some() { "Change…" } else { "Open…" };
             if ui
                 .add_enabled(idle, egui::Button::new(label(ph::FOLDER_OPEN, open_text)))
-                .on_hover_text("Open a folder of RAW (.NEF/.CR2/.ARW/.DNG), TIFF, PNG, or JPEG frames (Ctrl+O)")
+                .on_hover_text("Open a folder of RAW (.NEF/.CR2/.ARW/.DNG), FITS, TIFF, PNG, or JPEG frames (Ctrl+O)")
                 .clicked()
             {
                 self.open_input_dialog();
@@ -37,7 +37,7 @@ impl TlStackApp {
             });
         });
 
-        ui.label(egui::RichText::new("Input gamma (non-RAW files)").weak());
+        ui.label(egui::RichText::new("Input gamma (TIFF, PNG, JPEG)").weak());
         segmented(
             ui,
             &mut self.cfg.input_color,

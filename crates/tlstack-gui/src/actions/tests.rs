@@ -1415,3 +1415,20 @@ fn memory_error_reopens_the_dialog() {
     assert_eq!(asked.then, AfterMemoryDialog::Run);
     assert_eq!(app.toasts.visible().len(), before, "no error message on top");
 }
+
+#[test]
+fn gamma_and_watermark_are_off_only_when_everything_is_fits() {
+    let mut app = single_image_app(1);
+    assert!(!app.fits_only_output(), "TIFF uses both");
+    app.cfg.output_format = OutputFormat::Fits32;
+    assert!(app.fits_only_output());
+    app.output_mode = OutputMode::Timelapse;
+    app.cfg.write_sequence = true;
+    app.enable_video = false;
+    app.enable_meteor_tiff = false;
+    assert!(app.fits_only_output() && app.gamma_unused());
+    app.enable_meteor_tiff = true;
+    assert!(!app.gamma_unused(), "meteor layers use the gamma");
+    app.enable_video = true;
+    assert!(!app.fits_only_output(), "video still uses both");
+}

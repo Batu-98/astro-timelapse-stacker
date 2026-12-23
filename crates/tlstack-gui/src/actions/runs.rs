@@ -105,7 +105,7 @@ impl TlStackApp {
             }
             Ok(_) => {
                 self.notify(ToastKind::Info, format!(
-                    "No supported RAW/TIFF/PNG/JPEG images found in {}",
+                    "No supported RAW/FITS/TIFF/PNG/JPEG images found in {}",
                     dir.display()
                 ));
             }

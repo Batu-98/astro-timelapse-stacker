@@ -16,7 +16,11 @@ impl TlStackApp {
             OutputMode::SingleImage => self.output_single_image(ui),
         }
         self.output_look(ui);
-        self.output_watermark(ui);
+        let fits_only = self.fits_only_output();
+        let watermark = ui.add_enabled_ui(!fits_only, |ui| self.output_watermark(ui)).response;
+        if fits_only {
+            watermark.on_hover_text("FITS is saved without a watermark");
+        }
     }
 
     /// One image from all included frames: what goes in, the memory it takes, format and name.
@@ -53,8 +57,23 @@ impl TlStackApp {
         segmented(
             ui,
             &mut self.cfg.output_format,
-            &[(OutputFormat::Tiff16, "TIFF 16"), (OutputFormat::Png16, "PNG 16"), (OutputFormat::Jpeg8, "JPEG")],
+            &[(OutputFormat::Tiff16, "TIFF 16"), (OutputFormat::Png16, "PNG 16"), (OutputFormat::Jpeg8, "JPEG"), (OutputFormat::Fits32, "FITS 32")],
         );
+    }
+
+    /// Whether the picture is saved as FITS only, so a watermark has nothing to act on.
+    /// Video still uses it.
+    pub(crate) fn fits_only_output(&self) -> bool {
+        self.cfg.output_format == OutputFormat::Fits32
+            && match self.output_mode {
+                OutputMode::SingleImage => true,
+                OutputMode::Timelapse => self.cfg.write_sequence && !self.enable_video,
+            }
+    }
+
+    /// Whether nothing uses the output gamma: FITS only, and no meteor layers either.
+    pub(crate) fn gamma_unused(&self) -> bool {
+        self.fits_only_output() && (self.output_mode == OutputMode::SingleImage || !self.enable_meteor_tiff)
     }
 
     /// Frame count and reference frame of the single image, e.g. `24 frames · ref #112`.
@@ -263,11 +282,15 @@ impl TlStackApp {
     fn output_look(&mut self, ui: &mut egui::Ui) {
         sub_header(ui, "Look");
         ui.label(egui::RichText::new("Output gamma").weak());
-        segmented(
-            ui,
-            &mut self.cfg.output_gamma,
-            &[(OutputGamma::Srgb, "sRGB"), (OutputGamma::Rec709, "Rec.709"), (OutputGamma::Linear, "Linear")],
-        );
+        ui.add_enabled_ui(!self.gamma_unused(), |ui| {
+            segmented(
+                ui,
+                &mut self.cfg.output_gamma,
+                &[(OutputGamma::Srgb, "sRGB"), (OutputGamma::Rec709, "Rec.709"), (OutputGamma::Linear, "Linear")],
+            );
+        })
+        .response
+        .on_hover_text(if self.gamma_unused() { "FITS is always saved linear" } else { "Transfer curve of saved frames and video" });
         slider_row(
             ui,
             "Output EV",
