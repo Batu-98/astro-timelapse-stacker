@@ -1359,6 +1359,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
             }
             if star_color_calibration {
                 active_preset.astro.color_calibration_enabled = true;
+                active_preset.astro.star_color_mode = StarColorMode::CatalogFree;
             }
             if let Some(mode) = star_color {
                 active_preset.astro.color_calibration_enabled = true;
