@@ -17,9 +17,15 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - The **Output & Video** card is now **Output**: a Timelapse / Single image switch, then image sequence, video and meteor layers, each showing its settings only when it is on. Watermark is collapsible, meteor layers left the "Advanced" group, and input gamma moved to *Sequence & Calibration*.
 - The frame name no longer covers the bottom bar buttons in a narrow window, and the frame count under the Frames list is no longer cut off.
 
+### Fixed
+- **Meteor layered TIFF in Photoshop:** Photoshop 2026 reported "There was a problem reading the layer data" for every file, because the global layer mask block was empty. A 42-layer export from `tests/TL01` now opens with all its layers. Files written by earlier versions must be exported again.
+- **Star saturation** no longer paints coloured discs on the sky along a ridge, or coloured blobs on bright Milky Way clouds. The sky background of a star was measured on the ground or outside the cloud; such stars are now left out by all star tools. In very crowded areas a few real stars are left out too.
+- `[` and `]` change the brush size when the keyboard reports AltGr as Ctrl+Alt (for example Turkish Q).
+- A fast drag on a radial mask handle grabs the handle that was pressed.
+
 ### Notes
 - The star catalog is a separate data component under CC BY-NC 3.0 IGO (credit: ESA, Gaia DPAC), not under the MIT licence of the code. See `THIRD_PARTY_NOTICES.md`.
-- With plate solving off (the default), output is bit-identical to v0.5.3.
+- With plate solving and the star tools off (the default), image output is bit-identical to v0.5.3.
 
 ## [0.5.3] — 2026-12-17
 

@@ -334,6 +334,13 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
      - (B) Add after Phase 6 as an **off-by-default, clearly labeled ("Astro-Modded Cameras")** optional mode (with a compact built-in Messier/Sharpless/Barnard region catalog).
 2. **Adobe `.XMP` Write Support:**
    - Phase 3 implements safe read-only `.XMP` import. Exporting stack settings as Adobe `.XMP` (e.g., generating fresh `.xmp` sidecars in a separate export folder while never overwriting source RAW `.xmp` files) will be revisited after Phase 4+ based on user demand.
+3. **Look of the Previous Folder in a Folder Without a Sidecar (2026-12-23):**
+   - Opening a folder that has no `sequence.tlstack.xml` clears keyframes and mask layers but keeps the develop settings (exposure, tone curve) of the folder before it. A test expects this, so it stays for now.
+   - *Options:* (A) keep it, so one look can be used on several folders; (B) start every new folder neutral, and use a preset to carry a look over.
+4. **Still to Check by Hand (2026-12-23):**
+   - `[` / `]` with the physical AltGr key on a Turkish Q keyboard, and star saturation in the GUI preview (both fixed and tested without the GUI).
+   - The message and the output when no GPU is available, and *Find sky* (section 10 of the [manual checklist](docs/manual-test-checklist.md)).
+   - The status bar showed the same text for a long time during runs in parts. Not reproduced; the GUI already asks for a repaint every 33 ms during a run.
 
 ---
 

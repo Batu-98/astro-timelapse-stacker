@@ -6,13 +6,13 @@ Reusable verification checklist for the end of each development phase and before
 
 ## 1. Automated Pre-Flight (Local Machine with Real GPU & Real Data)
 
-- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes with 0 warnings
-- [ ] `cargo clippy -p tlstack-core --no-default-features --all-targets --locked -- -D warnings` passes with 0 warnings
-- [ ] `cargo test --release --workspace --locked` passes
-- [ ] `cargo test --release --workspace --locked gpu_adapter_report -- --nocapture` prints a real hardware GPU adapter (confirming GPU parity tests actually ran rather than returning early)
-- [ ] `cargo test --release --workspace --locked -- --ignored` passes against `tests/TL01`
-- [ ] `python tools/third_party_notices.py --check` exits 0 (`THIRD_PARTY_NOTICES.md is up to date`)
-- [ ] End-to-end CPU time on `tests/TL01` has not regressed by more than 10% compared to the previous phase ([ROADMAP_PLAN.md §14](../ROADMAP_PLAN.md#14-engineering-rules-and-quality-gates))
+- [x] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes with 0 warnings
+- [x] `cargo clippy -p tlstack-core --no-default-features --all-targets --locked -- -D warnings` passes with 0 warnings
+- [x] `cargo test --release --workspace --locked` passes
+- [x] `cargo test --release --workspace --locked gpu_adapter_report -- --nocapture` prints a real hardware GPU adapter (confirming GPU parity tests actually ran rather than returning early)
+- [x] `cargo test --release --workspace --locked -- --ignored` passes against `tests/TL01`
+- [x] `python tools/third_party_notices.py --check` exits 0 (`THIRD_PARTY_NOTICES.md is up to date`)
+- [x] End-to-end CPU time on `tests/TL01` has not regressed by more than 10% compared to the previous phase ([ROADMAP_PLAN.md §14](../ROADMAP_PLAN.md#14-engineering-rules-and-quality-gates))
 
 ## 2. Sequence Loading, Sky Mask & Core Stacking
 
@@ -20,60 +20,60 @@ Reusable verification checklist for the end of each development phase and before
 - [x] Toggle frames in the Frames panel (`L`) and scrub along the bottom timeline; verify active window highlight and excluded-frame markers
 - [x] Run **Preview Window** (`Space`): verify `Original` / `Split` (draggable divider) / `Stacked` (`V`), `F` (Fit), and `1` (true 1:1 pixel zoom)
 - [ ] Open **Freeze Ground & Sky Mask** (`B` / `E` / `H`): paint sky, erase ground, draw horizon line, adjust brush size (`[` / `]`), and undo (`Ctrl+Z`)
-- [ ] Verify Dark, Light, and System themes (`View ▸ Theme` and top-right switch) keep the preview canvas dark and readable
+- [x] Verify Dark, Light, and System themes (`View ▸ Theme` and top-right switch) keep the preview canvas dark and readable
 
 ## 3. Layered Masks (`Photo Adjustments & Masks`)
 
-- [ ] Add and adjust all 4 mask layer types:
-  - [ ] `Radial Gradient` — drag center, radius, and angle handles directly on the canvas
-  - [ ] `Brush Mask` — paint, erase, undo (`Ctrl+Z`), and redo (`Ctrl+Y` / `Ctrl+Shift+Z`)
-  - [ ] `Auto Sky` — follows the sky/horizon mask with proportional feathering and invert
-  - [ ] `Foreground` — follows the inverted sky mask with independent proportional feathering and invert
-- [ ] Test layer reorder, duplicate, rename, toggle ON/OFF, opacity, and invert
-- [ ] Confirm full-resolution export matches the proxy preview falloff and visual look
+- [x] Add and adjust all 4 mask layer types:
+  - [x] `Radial Gradient` — drag center, radius, and angle handles directly on the canvas
+  - [x] `Brush Mask` — paint, erase, undo (`Ctrl+Z`), and redo (`Ctrl+Y` / `Ctrl+Shift+Z`)
+  - [x] `Auto Sky` — follows the sky/horizon mask with proportional feathering and invert
+  - [x] `Foreground` — follows the inverted sky mask with independent proportional feathering and invert
+- [x] Test layer reorder, duplicate, rename, toggle ON/OFF, opacity, and invert
+- [x] Confirm full-resolution export matches the proxy preview falloff and visual look
 
 ## 4. Orientation + Mask Alignment
 
-- [ ] Apply `Rotate 90° CW`, `Rotate 90° CCW`, `Flip H`, and `Flip V` from the viewport toolbar
-- [ ] Verify both the **Sky Mask** and **Local Mask Layers** (Radial + Brush + Sky + Foreground) track the rotated/mirrored image accurately in preview and in full-resolution export
-- [ ] Verify source RAW/TIFF files on disk are completely untouched (`mtime` and hashes unchanged)
+- [x] Apply `Rotate 90° CW`, `Rotate 90° CCW`, `Flip H`, and `Flip V` from the viewport toolbar
+- [x] Verify both the **Sky Mask** and **Local Mask Layers** (Radial + Brush + Sky + Foreground) track the rotated/mirrored image accurately in preview and in full-resolution export
+- [x] Verify source RAW/TIFF files on disk are completely untouched (`mtime` and hashes unchanged)
 
 ## 5. Sidecars, `.XMP` Import & Session Hygiene
 
-- [ ] Save `.tlstack.xml` (`sequence.tlstack.xml`), start a new session / reopen the folder, and verify global develop settings, tone curves, keyframes, and mask layers auto-load cleanly
-- [ ] Import Lightroom/ACR `.xmp` sidecars (`--import-xmp` / GUI import); verify WB/Exposure/Curve import and confirm source `.xmp` files stay read-only (`mtime` and contents unchanged)
+- [x] Save `.tlstack.xml` (`sequence.tlstack.xml`), start a new session / reopen the folder, and verify global develop settings, tone curves, keyframes, and mask layers auto-load cleanly
+- [x] Import Lightroom/ACR `.xmp` sidecars (`--import-xmp` / GUI import); verify WB/Exposure/Curve import and confirm source `.xmp` files stay read-only (`mtime` and contents unchanged)
 - [ ] Open a different sequence folder and verify previous mask layers and session state are cleared cleanly
 
 ## 6. Astro Tools
 
-- [ ] Enable **Star Shape Correction** and verify elongated corner stars become noticeably rounder in the full-resolution export without spurious artifacts or false stars
+- [x] Enable **Star Shape Correction** and verify elongated corner stars become noticeably rounder in the full-resolution export without spurious artifacts or false stars
 - [ ] Test **Anti-Flicker**, **Star Reduction**, **Star Saturation**, **Star Color Calibration**, and **Chroma Denoise** in both proxy preview and full-resolution export
 
 ## 7. Compute Backend & Program Settings
 
-- [ ] Open **Settings** (`Program Settings` modal) and confirm the UI does not freeze while GPU adapter info shows `"Detecting GPU…"` and resolves asynchronously
-- [ ] Switch between `CPU`, `GPU`, and `Auto (Fastest)` and run `Refresh` + batch export
+- [x] Open **Settings** (`Program Settings` modal) and confirm the UI does not freeze while GPU adapter info shows `"Detecting GPU…"` and resolves asynchronously
+- [x] Switch between `CPU`, `GPU`, and `Auto (Fastest)` and run `Refresh` + batch export
 - [ ] Trigger GPU-unavailable / fallback path (or verify on a CPU-only machine) and confirm `"GPU unavailable — running on CPU"` (or partial-fallback report) displays clearly via Toast without corrupting output
-- [ ] Test CPU performance profiles (`Eco` / `Balanced` / `Max`), manual thread limit, proxy resolution slider, and `Clear Cache`
+- [x] Test CPU performance profiles (`Eco` / `Balanced` / `Max`), manual thread limit, proxy resolution slider, and `Clear Cache`
 
 ## 8. Output, Video Export, Watermark & Meteor TIFF
 
-- [ ] Export image sequence (`TIFF 16-bit`, `PNG 16-bit`, `JPEG 8-bit`) across `sRGB` / `Rec.709` / `Linear`
-- [ ] Test **Direct FFmpeg Video Export** options: resolution (`original`, `4k`, `1440p`, `1080p`, custom), aspect ratio (`original`, `16:9`, `9:16`, `4:5`), fit mode (`crop` / `fit`), quality (`balanced` / `high` / `archival`), and codecs (`H.264`, `HEVC 10-bit`, `ProRes 422 HQ`)
-- [ ] Enable **Watermark** (`.png`/`.jpg`/`.webp`), test anchor/scale/opacity, save and reload a watermark preset
-- [ ] Run **Meteor Layered TIFF** (`Lr16` / Tag 37724) and open the output `.tif` in Photoshop / Affinity Photo / GIMP / Krita (when available) to confirm layers, transparency, and labels load properly
+- [x] Export image sequence (`TIFF 16-bit`, `PNG 16-bit`, `JPEG 8-bit`) across `sRGB` / `Rec.709` / `Linear`
+- [x] Test **Direct FFmpeg Video Export** options: resolution (`original`, `4k`, `1440p`, `1080p`, custom), aspect ratio (`original`, `16:9`, `9:16`, `4:5`), fit mode (`crop` / `fit`), quality (`balanced` / `high` / `archival`), and codecs (`H.264`, `HEVC 10-bit`, `ProRes 422 HQ`)
+- [x] Enable **Watermark** (`.png`/`.jpg`/`.webp`), test anchor/scale/opacity, save and reload a watermark preset
+- [x] Run **Meteor Layered TIFF** (`Lr16` / Tag 37724) and open the output `.tif` in Photoshop / Affinity Photo / GIMP / Krita (when available) to confirm layers, transparency, and labels load properly
 
 ## 9. Single Image
 
-- [ ] Paint a sky mask, choose **Output ▸ Single image**, open a middle frame and run: one file `stack_single.tif` appears, round stars, sharp foreground, and the message shows how many frames were combined
-- [ ] Run again: the result is `stack_single_2.tif` and the first file is unchanged
-- [ ] Cancel once while frames load and once while they are stacked (100 or more frames): it stops within a few seconds and writes no file
-- [ ] Include more frames than fit in RAM: the RAM line turns amber and says "will run in parts"; the run button opens the "Not enough memory" window with the RAM and disk numbers; *Choose fewer frames* opens the Frames panel
-- [ ] Same with *Process in parts*: the status shows "part 1/n", the message says "processed in parts", and no `tlstack_*.tmp` file is left in the output folder. Repeat and cancel, and once end the program in Task Manager: no file is left either
-- [ ] Run 100 or more wide-angle frames: the status shows "Measuring the lens: frame n/8" first, and stars in the corners are as sharp as in a single frame. Cancel during that step works
-- [ ] Output folder on a drive with too little space: *Process in parts* is disabled and says why
-- [ ] Queue the same folder twice plus a folder with one frame: two files are written and the one-frame folder is not added
-- [ ] Switch back to **Timelapse**: the earlier sequence, video and meteor settings are still there
+- [x] Paint a sky mask, choose **Output ▸ Single image**, open a middle frame and run: one file `stack_single.tif` appears, round stars, sharp foreground, and the message shows how many frames were combined
+- [x] Run again: the result is `stack_single_2.tif` and the first file is unchanged
+- [x] Cancel once while frames load and once while they are stacked (100 or more frames): it stops within a few seconds and writes no file
+- [x] Include more frames than fit in RAM: the RAM line turns amber and says "will run in parts"; the run button opens the "Not enough memory" window with the RAM and disk numbers; *Choose fewer frames* opens the Frames panel
+- [x] Same with *Process in parts*: the status shows "part 1/n", the message says "processed in parts", and no `tlstack_*.tmp` file is left in the output folder. Repeat and cancel, and once end the program in Task Manager: no file is left either
+- [x] Run 100 or more wide-angle frames: the status shows "Measuring the lens: frame n/8" first, and stars in the corners are as sharp as in a single frame. Cancel during that step works
+- [x] Output folder on a drive with too little space: *Process in parts* is disabled and says why
+- [x] Queue the same folder twice plus a folder with one frame: two files are written and the one-frame folder is not added
+- [x] Switch back to **Timelapse**: the earlier sequence, video and meteor settings are still there
 
 ## 10. Find Sky
 
