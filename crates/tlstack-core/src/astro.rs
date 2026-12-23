@@ -228,6 +228,10 @@ fn measure_star(img: &LinearImage, astro_star: &AstroStar, rmax: f32) -> Option<
             samples[c].push(rgb[c]);
         }
     }
+    // Pixel noise from neighbouring samples: a ridge crossing the ring makes only two jumps.
+    let ring_luma: Vec<f32> = (0..24).map(|k| luma([samples[0][k], samples[1][k], samples[2][k]])).collect();
+    let mut steps: Vec<f32> = (0..24).map(|k| (ring_luma[(k + 1) % 24] - ring_luma[k]).abs()).collect();
+    let ring_noise = fast_median(&mut steps);
     let bg = [
         fast_median(&mut samples[0]),
         fast_median(&mut samples[1]),
@@ -271,6 +275,22 @@ fn measure_star(img: &LinearImage, astro_star: &AstroStar, rmax: f32) -> Option<
     let hwhm = (sum / 8.0).max(0.5);
     if hwhm >= rmax * 0.95 {
         // Not a star: the moon, a cloud edge, a lamp.
+        return None;
+    }
+
+    // Next to a ridge the ring lies partly or mostly on the ground, and the whole sky around
+    // the star would count as star light. Real star light is gone three half widths out: when
+    // a third of the directions are still brighter there, or a fifth (a gap in the ridge) are
+    // much brighter, `bg` is not the background of this star.
+    let far = (3.0 * hwhm + 2.0).min(ring as f32);
+    let mut around: Vec<f32> = (0..24)
+        .map(|k| {
+            let a = k as f32 * std::f32::consts::TAU / 24.0;
+            luma(sample_bilinear(img, cx + a.cos() * far, cy + a.sin() * far)) - bg_l
+        })
+        .collect();
+    around.sort_unstable_by(f32::total_cmp);
+    if around[16] > (2.0 * ring_noise).max(0.1 * amp) || around[19] > (4.0 * ring_noise).max(0.2 * amp) {
         return None;
     }
     Some(StarShape { cx, cy, bg, hwhm })
@@ -1133,6 +1153,52 @@ mod tests {
             (acc / im.pixel_count() as f64).sqrt()
         };
         assert!(chroma(&img) < chroma(&src) * 1.1, "{} -> {}", chroma(&src), chroma(&img));
+    }
+
+    #[test]
+    fn stars_next_to_the_ground_do_not_colour_the_sky_around_them() {
+        // Bright sky over a dark orange ridge. The ring that measures the sky background of
+        // these stars lies mostly on the ground.
+        let (w, h) = (240u32, 180u32);
+        let sky = [0.10f32, 0.10, 0.11];
+        let ground = [0.02f32, 0.012, 0.005];
+        type Ground = fn(i32, i32) -> bool;
+        let flat: Ground = |_, y| y >= 95;
+        let notch: Ground = |x, y| y >= 95 || (y >= 84 && (x - 120).abs() > 6);
+        for (name, is_ground) in [("flat", flat), ("notch", notch)] {
+            for amp in [0.02f32, 0.06, 0.3] {
+                for star_y in [88.0f32, 91.0] {
+                    let mut rng = Lcg(9);
+                    let mut img = LinearImage::new_zeroed(w, h);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let on_ground = is_ground(x as i32, y as i32);
+                            let base = if on_ground { ground } else { sky };
+                            let d2 = (x as f32 - 120.0).powi(2) + (y as f32 - star_y).powi(2);
+                            let light = if on_ground { 0.0 } else { amp * (-d2 / (2.0 * 1.3 * 1.3)).exp() };
+                            img.set_rgb_f32(x, y, base.map(|v| v + light + 0.001 * rng.gauss()));
+                        }
+                    }
+                    let src = img.clone();
+                    let star = AstroStar {
+                        star: Star { x: 120.0, y: star_y, flux: 1.0, peak: amp, snr: 50.0 },
+                        search: 0,
+                    };
+                    saturate_stars(&mut img, &[star], max_star_radius(w, h), 3.0, 3.0);
+                    let mut worst = 0.0f32;
+                    for y in 0..h {
+                        for x in 0..w {
+                            if (x as f32 - 120.0).hypot(y as f32 - star_y) < 5.0 {
+                                continue;
+                            }
+                            let (a, b) = (src.get_rgb_f32(x, y), img.get_rgb_f32(x, y));
+                            worst = (0..3).fold(worst, |m, c| m.max((a[c] - b[c]).abs()));
+                        }
+                    }
+                    assert!(worst < 0.003, "{name}, amp {amp}, y {star_y}: sky changed by {worst}");
+                }
+            }
+        }
     }
 
     #[test]
