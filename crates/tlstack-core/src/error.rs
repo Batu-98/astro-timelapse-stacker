@@ -23,6 +23,9 @@ pub enum TlError {
     #[error("Invalid configuration: {0}")]
     InvalidConfig(String),
 
+    #[error("No sky found in the picture: {0}")]
+    NoSky(&'static str),
+
     #[error("Alignment failed: {0}")]
     Alignment(String),
 

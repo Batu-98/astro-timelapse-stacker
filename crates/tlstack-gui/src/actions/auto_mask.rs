@@ -234,6 +234,13 @@ mod tests {
         assert!(newer.load(Ordering::Relaxed) && app.mask_search.is_none());
     }
 
+    fn temp_folder_with_a_frame() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("tlstack_find_sky_queue_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), b"x").unwrap();
+        dir
+    }
+
     #[test]
     fn work_that_uses_the_mask_waits_for_the_search() {
         let (mut app, _search) = searching(false);
@@ -244,6 +251,9 @@ mod tests {
         app.request_preview_stack();
         app.start_batch_stack();
         app.add_current_to_queue();
+        let folder = temp_folder_with_a_frame();
+        app.add_folders_to_queue(vec![folder.clone()]);
+        std::fs::remove_dir_all(&folder).unwrap();
         assert!(!app.is_previewing && !app.is_batch_running && app.batch_queue.is_empty());
         app.cancel_mask_search();
         app.add_current_to_queue();

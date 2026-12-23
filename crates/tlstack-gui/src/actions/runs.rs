@@ -495,6 +495,9 @@ impl TlStackApp {
     }
 
     pub(crate) fn add_folders_to_queue(&mut self, dirs: Vec<PathBuf>) {
+        if self.mask_search_busy() {
+            return;
+        }
         let preset = self.to_stack_preset();
         let mut added = 0usize;
         let mut skipped = 0usize;

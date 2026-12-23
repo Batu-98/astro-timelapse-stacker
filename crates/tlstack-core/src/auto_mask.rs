@@ -22,6 +22,10 @@ const MIN_FRAMES: usize = 3;
 /// Fine detail of the ground, as a share of the local brightness, and in units of the noise.
 const DETAIL: f32 = 0.02;
 const DETAIL_NOISE: f32 = 3.0;
+/// With more noise than this the sky is found at half the size, where noise is weaker. Pictures
+/// with a short side below `MIN_SIDE` are not halved.
+const NOISY: f32 = 0.01;
+const MIN_SIDE: usize = 300;
 /// Darker than this share of the sky: a silhouette.
 const DARK: f32 = 0.6;
 /// Share of a ground area that must have detail; a dim corner of the lens has none.
@@ -183,6 +187,26 @@ impl Plane {
         Self { data, ..*self }
     }
 
+    /// The mean of every 2x2 pixels.
+    fn halved(&self) -> Self {
+        let (width, height) = (self.width / 2, self.height / 2);
+        let mut data = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let i = 2 * y * self.width + 2 * x;
+                let (a, b) = (self.data[i] + self.data[i + 1], self.data[i + self.width] + self.data[i + self.width + 1]);
+                data.push((a + b) / 4.0);
+            }
+        }
+        Self { width, height, data }
+    }
+
+    /// The picture at half the size when noise hides the detail in it.
+    fn if_noisy(&self) -> Option<Self> {
+        let noisy = self.width.min(self.height) >= MIN_SIDE && self.upper_third(&self.detail()) > NOISY;
+        noisy.then(|| self.halved().without_stars())
+    }
+
     /// Median over a 5x5 window: removes stars.
     fn without_stars(&self) -> Self {
         let (w, h) = (self.width, self.height);
@@ -253,6 +277,16 @@ impl Plane {
 }
 
 impl Labels {
+    fn halved(&self) -> Self {
+        let (width, height) = (self.width / 2, self.height / 2);
+        let at = |i: usize| self.data[i / width * 2 * self.width + i % width * 2];
+        Self {
+            width,
+            height,
+            data: (0..width * height).map(at).collect(),
+        }
+    }
+
     fn sky_share(&self) -> f32 {
         self.data.iter().filter(|&&s| s).count() as f32 / self.data.len() as f32
     }
@@ -352,16 +386,29 @@ fn median_plane(planes: &[&Plane]) -> Plane {
     first.with(data)
 }
 
-/// Label the sky of a picture without stars or with stars blurred. `None` when the upper part
-/// is not sky.
+/// Label the sky of a picture without stars. `None` when the upper part is not sky.
 fn label_sky(picture: &Plane) -> Option<Labels> {
     let (w, h) = (picture.width, picture.height);
-    let clean = picture.without_stars();
-    if clean.upper_third(&clean.detail()) > DETAIL {
-        return None;
+    if let Some(half) = picture.if_noisy() {
+        let small = label_sky(&half)?;
+        let at = |i: usize| {
+            let (x, y) = ((i % w / 2).min(small.width - 1), (i / w / 2).min(small.height - 1));
+            small.data[y * small.width + x]
+        };
+        let sky: Vec<bool> = (0..w * h).map(at).collect();
+        return Some(Labels {
+            width: w,
+            height: h,
+            data: follow_edges(picture, &sky),
+        });
     }
     let detail = picture.detail();
-    let limit = DETAIL.max(DETAIL_NOISE * picture.upper_third(&detail));
+    let noise = picture.upper_third(&detail);
+    // Noise gets weaker at half the size, the detail of ground does not.
+    if noise > DETAIL {
+        return None;
+    }
+    let limit = DETAIL.max(DETAIL_NOISE * noise);
     let detailed: Vec<bool> = detail.iter().map(|&d| d > limit).collect();
     let on_side = |i: usize| i.is_multiple_of(w) || (i + 1).is_multiple_of(w);
     let at_bottom = |i: &usize| i / w == h - 1 || (on_side(*i) && i / w >= 2 * h / 3);
@@ -450,6 +497,11 @@ fn likeness(plane: &Plane, median_fine: &[f32], sky: &[bool]) -> f32 {
 
 /// Whether the camera moved between the frames; the open frame comes first.
 fn camera_moved(planes: &[Plane], median: &Plane, sky: &Labels) -> bool {
+    if let Some(half) = median.if_noisy() {
+        // Noise makes frames of the same view look different.
+        let planes: Vec<Plane> = planes.iter().map(|p| p.halved().without_stars()).collect();
+        return camera_moved(&planes, &half, &sky.halved());
+    }
     let fine = median.fine();
     let alike: Vec<f32> = planes.iter().map(|p| likeness(p, &fine, &sky.data)).collect();
     log::debug!("Sky mask: likeness of the ground {alike:.2?}");
@@ -460,15 +512,17 @@ fn camera_moved(planes: &[Plane], median: &Plane, sky: &Labels) -> bool {
 /// The sky in `planes`, frames of the same view with the open one first.
 fn sky_of(mut planes: Vec<Plane>) -> Result<(Labels, Option<AutoMaskNote>)> {
     if !planes[0].normalize() {
-        return Err(no_sky("the frame is black"));
+        return Err(TlError::NoSky("the frame is black"));
     }
     let open = planes.remove(0);
     planes.retain_mut(|p| p.normalize());
     planes.insert(0, open);
+    // Also less noise, so large pictures need not be halved and keep a finer edge.
+    planes.iter_mut().for_each(|p| *p = p.without_stars());
 
-    let alone = |note| match label_sky(&planes[0].without_stars().without_stars()) {
+    let alone = |note| match label_sky(&planes[0].without_stars()) {
         Some(sky) => finish(sky, note),
-        None => Err(no_sky("its upper part is not sky")),
+        None => Err(TlError::NoSky("its upper part is not sky")),
     };
     if planes.len() < MIN_FRAMES {
         return alone(Some(AutoMaskNote::FewFrames));
@@ -476,16 +530,10 @@ fn sky_of(mut planes: Vec<Plane>) -> Result<(Labels, Option<AutoMaskNote>)> {
     let every: Vec<&Plane> = planes.iter().collect();
     let median = median_plane(&every);
     let Some(sky) = label_sky(&median) else {
-        return Err(no_sky("its upper part is not sky"));
+        return Err(TlError::NoSky("its upper part is not sky"));
     };
-    if 1.0 - sky.sky_share() < MIN_GROUND {
-        // A camera that moved a lot blurs the ground away.
-        return match alone(Some(AutoMaskNote::CameraMoved)) {
-            Ok(found) => Ok(found),
-            Err(_) => finish(sky, None),
-        };
-    }
-    if camera_moved(&planes, &median, &sky) {
+    // Without ground there is nothing to compare; one frame would take clouds for ground.
+    if 1.0 - sky.sky_share() >= MIN_GROUND && camera_moved(&planes, &median, &sky) {
         return alone(Some(AutoMaskNote::CameraMoved));
     }
     let note = (!halves_agree(&every)).then_some(AutoMaskNote::Unsure);
@@ -512,17 +560,13 @@ fn halves_agree(planes: &[&Plane]) -> bool {
 fn finish(mut sky: Labels, note: Option<AutoMaskNote>) -> Result<(Labels, Option<AutoMaskNote>)> {
     let share = sky.sky_share();
     if share < MIN_SKY {
-        return Err(no_sky("it is all ground"));
+        return Err(TlError::NoSky("it is all ground"));
     }
     if 1.0 - share < MIN_GROUND {
         sky.data.fill(true);
         return Ok((sky, Some(AutoMaskNote::AllSky)));
     }
     Ok((sky, note))
-}
-
-fn no_sky(why: &str) -> TlError {
-    TlError::InvalidConfig(format!("No sky found in the picture: {why}"))
 }
 
 #[cfg(test)]
@@ -704,6 +748,63 @@ mod tests {
             InputColorSpace::default(), &AtomicBool::new(false), |_, _| ()).unwrap();
         println!("REAL {} frames, {:?}, {:.1} s", paths.len(), found.note, start.elapsed().as_secs_f32());
         found.mask.save_png(std::path::Path::new(args[2])).unwrap();
+    }
+
+    #[test]
+    fn a_small_noisy_sequence_works() {
+        // Noise of 20 % of the sky, as in a small picture that is not reduced.
+        let noisy = |k: usize| {
+            let mut p = view(k, 0.02, 0, false);
+            for (i, v) in p.data.iter_mut().enumerate() {
+                let sum: f32 = (0..6).map(|n| hash(i % W, i / W, 1000 + 10 * k + n)).sum();
+                *v = (*v + 0.028 * (sum - 3.0)).max(0.0);
+            }
+            p
+        };
+        for count in [1, 3, 12] {
+            let (sky, note) = sky_of((0..count).map(noisy).collect()).unwrap();
+            assert_eq!(note, (count < 3).then_some(AutoMaskNote::FewFrames), "{count} frames");
+            let (sky_lost, ground_lost) = errors(&sky);
+            assert!(sky_lost < 0.02 && ground_lost < 0.05, "{count} frames: {sky_lost:.3} {ground_lost:.3}");
+        }
+    }
+
+    #[test]
+    fn noise_is_not_taken_for_a_moved_camera() {
+        // Rock with little contrast below a sky, in frames of the same view full of noise.
+        let frame = |k: usize, shift: usize| {
+            let data = (0..W * H).map(|i| {
+                let (x, y) = (i % W, i / W);
+                let rock = if y > 250 { 0.6 * hash((x + shift) / 8, y / 8, 1) } else { 0.3 };
+                let sum: f32 = (0..6).map(|n| hash(x, y, 1000 + 10 * k + n)).sum();
+                1.0 + rock + 0.35 * (sum - 3.0)
+            });
+            let p = Plane { width: W, height: H, data: data.collect() };
+            p.without_stars()
+        };
+        let sky = Labels { width: W, height: H, data: (0..W * H).map(|i| i / W <= 250).collect() };
+        for (step, moved) in [(0, false), (20, true)] {
+            let planes: Vec<Plane> = (0..12).map(|k| frame(k, step * k)).collect();
+            let median = median_plane(&planes.iter().collect::<Vec<_>>());
+            assert_eq!(camera_moved(&planes, &median, &sky), moved);
+        }
+    }
+
+    #[test]
+    fn clouds_down_to_the_bottom_edge_are_not_ground() {
+        let planes = (0..12)
+            .map(|k| {
+                let mut p = scene(k, 0.02, 0);
+                for (i, v) in p.data.iter_mut().enumerate() {
+                    let (x, y) = (i % W, i / W);
+                    let cloud = ((x + 37 * k) as f32 / 14.0).sin() * (y as f32 / 9.0 + k as f32).sin();
+                    *v = if y > 230 && cloud > 0.45 { 0.16 } else { 0.1 } + 0.002 * hash(x, y, 100 + k);
+                }
+                p
+            })
+            .collect();
+        let (sky, note) = sky_of(planes).unwrap();
+        assert_eq!((note, sky.sky_share()), (Some(AutoMaskNote::AllSky), 1.0));
     }
 
     #[test]
