@@ -118,6 +118,7 @@ impl TlStackApp {
     }
 
     pub(crate) fn poll_messages(&mut self, ctx: &egui::Context) {
+        self.drop_outdated_mask_search();
         let mut got_any = false;
         while let Ok(msg) = self.rx.try_recv() {
             got_any = true;

@@ -8,6 +8,8 @@ pub(crate) struct MaskSearch {
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) done: usize,
     pub(crate) total: usize,
+    /// How the picture was shown at the start: it decides where the ground is.
+    pub(crate) orientation: Orientation,
 }
 
 impl TlStackApp {
@@ -23,8 +25,8 @@ impl TlStackApp {
         let frames = self.enabled_frames();
         let cancel = Arc::new(AtomicBool::new(false));
         self.found_mask = None;
-        self.mask_search = Some(MaskSearch { cancel: cancel.clone(), done: 0, total: 0 });
         let (orientation, input_color, compute) = (self.cfg.orientation, self.cfg.input_color, self.compute);
+        self.mask_search = Some(MaskSearch { cancel: cancel.clone(), done: 0, total: 0, orientation });
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let search = || {
@@ -51,6 +53,17 @@ impl TlStackApp {
         self.found_mask = None;
     }
 
+    /// Stop a search whose result no longer fits: the mask is not used any more, or the picture
+    /// was turned. Called every frame, so it covers presets and shortcuts too.
+    pub(crate) fn drop_outdated_mask_search(&mut self) {
+        if self.cfg.stack.ground_mode == GroundMode::AllSky {
+            self.cancel_mask_search();
+        } else if self.mask_search.as_ref().is_some_and(|s| s.orientation != self.cfg.orientation) {
+            self.cancel_mask_search();
+            self.notify(ToastKind::Info, "The picture was turned, so the search was stopped. Click Find sky again.");
+        }
+    }
+
     /// Whether a search is running; tells the user to wait for it. Work started now would use
     /// the old mask.
     pub(crate) fn mask_search_busy(&mut self) -> bool {
@@ -67,7 +80,9 @@ impl TlStackApp {
 
     pub(crate) fn handle_mask_progress(&mut self, search: &Arc<AtomicBool>, done: usize, total: usize) {
         if self.is_current_search(search) {
-            self.mask_search = Some(MaskSearch { cancel: search.clone(), done, total });
+            if let Some(s) = &mut self.mask_search {
+                (s.done, s.total) = (done, total);
+            }
         }
     }
 
@@ -158,7 +173,7 @@ mod tests {
         app.sky_mask = Some(found(if painted { 0.25 } else { 1.0 }, None).mask);
         app.mask_untouched = !painted;
         let cancel = Arc::new(AtomicBool::new(false));
-        app.mask_search = Some(MaskSearch { cancel: cancel.clone(), done: 0, total: 0 });
+        app.mask_search = Some(MaskSearch { cancel: cancel.clone(), done: 0, total: 0, orientation: app.cfg.orientation });
         (app, cancel)
     }
 
@@ -224,7 +239,7 @@ mod tests {
         app.cancel_mask_search();
         assert!(old.load(Ordering::Relaxed));
         let newer = Arc::new(AtomicBool::new(false));
-        app.mask_search = Some(MaskSearch { cancel: newer.clone(), done: 3, total: 12 });
+        app.mask_search = Some(MaskSearch { cancel: newer.clone(), done: 3, total: 12, orientation: app.cfg.orientation });
         app.handle_mask_progress(&old, 9, 12);
         send(&mut app, &old, Ok(found(0.5, None)));
         assert_eq!(alpha(&app), 1.0);
@@ -239,6 +254,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.png"), b"x").unwrap();
         dir
+    }
+
+    #[test]
+    fn a_search_that_no_longer_fits_is_stopped() {
+        let ctx = egui::Context::default();
+        let (mut app, search) = searching(false);
+        app.poll_messages(&ctx);
+        assert!(app.mask_search.is_some());
+        app.cfg.orientation.rotate_cw();
+        app.poll_messages(&ctx);
+        assert!(app.mask_search.is_none() && search.load(Ordering::Relaxed));
+        assert!(!app.toasts.visible().is_empty(), "says why");
+
+        // The card with Cancel is hidden in All sky mode.
+        let (mut app, search) = searching(true);
+        app.cfg.stack.ground_mode = GroundMode::AllSky;
+        app.poll_messages(&ctx);
+        assert!(app.mask_search.is_none() && search.load(Ordering::Relaxed));
+        app.found_mask = Some(found(0.5, None));
+        app.poll_messages(&ctx);
+        assert!(app.found_mask.is_none());
     }
 
     #[test]
@@ -258,7 +294,7 @@ mod tests {
         app.cancel_mask_search();
         app.add_current_to_queue();
         assert_eq!(app.batch_queue.len(), 1);
-        app.mask_search = Some(MaskSearch { cancel: Default::default(), done: 0, total: 0 });
+        app.mask_search = Some(MaskSearch { cancel: Default::default(), done: 0, total: 0, orientation: app.cfg.orientation });
         app.start_batch_queue();
         assert!(!app.is_batch_running);
     }

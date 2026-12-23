@@ -828,8 +828,8 @@ mod tests {
     fn bottom_is_the_bottom_on_screen() {
         let shown = scene(0, 0.02, 0);
         for turns in 0..4 {
-            for flip_h in [false, true] {
-                let o = Orientation { rotation_quarter_turns: turns, flip_h, flip_v: false };
+            for (flip_h, flip_v) in [(false, false), (true, false), (false, true), (true, true)] {
+                let o = Orientation { rotation_quarter_turns: turns, flip_h, flip_v };
                 // The file that is shown as `shown`.
                 let (fw, fh) = if turns % 2 == 1 { (H, W) } else { (W, H) };
                 let mut file = LinearImage::new_zeroed(fw as u32, fh as u32);
