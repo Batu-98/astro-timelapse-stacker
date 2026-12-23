@@ -47,7 +47,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - **Airplane / Satellite Trail Removal**: Robust MAD-based **Kappa-Sigma Clipping** (plus optional $N=2$ bright-streak guard & per-window sky brightness normalization for twilight/moonrise transitions).
 
 ### Astro Processing, Develop, Holy Grail & Masks
-- **Astro Settings**: Independent ON/OFF toggles for ramp-preserving **Anti-Flicker**, **Star Masking & Saturation**, classical PSF **Star Shape Correction** (rounds elongated corner stars without hallucinating stars), halo-preserving **Star Reduction**, catalog-free **Star Color Calibration**, and star-protected **Chroma Denoise**.
+- **Astro Settings**: Independent ON/OFF toggles for ramp-preserving **Anti-Flicker**, **Star Masking & Saturation**, classical PSF **Star Shape Correction** (rounds elongated corner stars without hallucinating stars), halo-preserving **Star Reduction**, **Star Color Calibration** (catalog-free, or photometric against Gaia star colours), and star-protected **Chroma Denoise**.
 - **Standalone Develop & Tone Curves**: Global adjustments (`Temp`, `Tint`, `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, `Blacks`, `Texture`, `Clarity`, `Deblur`, `Vibrance`, `Saturation`) plus RGB/channel Tone Curves (monotone cubic Hermite spline + 16-bit LUT).
 - **Holy Grail Keyframes & Sidecars**: Automatic EXIF exposure-step compensation (`ISO` / shutter / aperture jumps) + cubic keyframe interpolation, persisted in non-destructive `sequence.tlstack.xml` sidecars alongside **read-only** Lightroom/ACR `.xmp` import (`--import-xmp`, never modifies source files).
 - **Streamlined Layered Masks**: Non-destructive local adjustments (`Exposure`, `Contrast`, `WB / Tint`, `Saturation`, `Opacity`, proportional `Feather`, `Invert`) across 4 mask types — `Radial Gradient` (interactive canvas handles), `Brush Mask` (with eraser and undo/redo), `Auto Sky`, and `Foreground` — saved in `.tlstack.xml`.
@@ -207,6 +207,14 @@ Solve every stacked window during a run; one line per window is printed and `pla
 ```bash
 tlstack stack --input ./raw_night --output ./night_out --window 5 --plate-solve
 ```
+
+Give the stars their Gaia colours, with a sun-like (G2V) star as white. Windows that cannot be solved use the catalog-free estimate; the run summary counts them:
+
+```bash
+tlstack stack --input ./raw_night --output ./night_out --window 5 --star-color photometric
+```
+
+In the GUI this is **Astro Settings ▸ Star colour calibration ▸ Gaia catalog**. Only star light changes; sky and ground stay as they are. The expected colours are black-body colours, not the spectral response of your camera, so this corrects the overall cast and does not calibrate each star.
 
 ### GUI Keyboard Shortcuts
 

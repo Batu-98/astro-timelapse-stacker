@@ -48,6 +48,7 @@ Reusable verification checklist for the end of each development phase and before
 
 - [x] Enable **Star Shape Correction** and verify elongated corner stars become noticeably rounder in the full-resolution export without spurious artifacts or false stars
 - [ ] Test **Anti-Flicker**, **Star Reduction**, **Star Saturation**, **Star Color Calibration**, and **Chroma Denoise** in both proxy preview and full-resolution export
+- [ ] Switch **Star colour calibration** to **Gaia catalog**, in both themes: without the catalog a note points to Settings; with it, *Run Preview Window* shows the catalog colours, and the export summary counts the frames. Preview and export look the same
 
 ## 7. Compute Backend & Program Settings
 

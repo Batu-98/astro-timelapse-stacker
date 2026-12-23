@@ -14,7 +14,7 @@
 | Phase 3 | `v0.4.0` | Standalone develop engine, RGB curves, Holy Grail keyframes, `.tlstack.xml` & read-only `.XMP` | **Done** |
 | Phase 4 | `v0.4.5` | Streamlined layered masks & classical PSF star shape correction | **Done** |
 | Phase 5 | `v0.5.0` | Profile-guided `wgpu` GPU acceleration | **Done** |
-| Phase 6 | `v0.6.0` | Bundled Gaia catalog, ray-based plate solving & photometric star color | **Planned** |
+| Phase 6 | `v0.6.0` | Bundled Gaia catalog, ray-based plate solving & photometric star color | **Implemented, not released** |
 | Phase 7 | `v0.7.0` | Optional downloadable ONNX AI modules | **Planned** |
 
 ---
@@ -254,7 +254,7 @@ flowchart LR
 
 ---
 
-## 9. Phase 6 (`v0.6.0`) — Bundled Gaia Catalog, Ray-Based Plate Solving & Photometric Star Color (Planned)
+## 9. Phase 6 (`v0.6.0`) — Bundled Gaia Catalog, Ray-Based Plate Solving & Photometric Star Color (Implemented, Not Released)
 
 **Focus:** Port the wide-field ray-based solver validated on real data in AstroMosaic R8 (ADR-0043) to Rust, enabling single-reference-frame solving + homography WCS propagation and photometric star color calibration.
 
@@ -344,6 +344,10 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
 5. **FITS Files Not Tested Yet (2026-12-23):**
    - Checked with real colour frames: N.I.N.A. (ToupTek ATR585C, `ROWORDER = 'TOP-DOWN'`) and ZWO Seestar S30 Pro (no `ROWORDER`). Both are upright, not mirrored and have the right colours, so frames with `BAYERPAT` and no `ROWORDER` are rightly taken as top row first.
    - Still open: mono camera frames without `ROWORDER` (taken as bottom row first, the standard), and a plate solution on real FITS frames. The files at hand cover 1.8-7.5°, below the 8° the star catalog is made for.
+6. **Photometric Star Colour, Left Open (2026-12-23):**
+   - Proper motion to the capture date and masking of the Moon and bright planets are not built. Proper motion is far below a pixel for nearly all stars at these scales, and a planet is one outlier among thousands of stars.
+   - No camera spectral response is modelled. On real frames `ln(B/G)` rises only 0.45-0.8 times as fast as black-body colours; a colour matrix per camera could correct that.
+   - The preview solves its own window, and the export smooths the gains over time, so the two can differ slightly.
 
 ---
 

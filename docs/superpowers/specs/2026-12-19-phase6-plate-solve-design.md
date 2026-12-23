@@ -368,3 +368,39 @@ AstroMosaic file's.)
   synthetic tests.
 - A 50 mm timelapse: the only 50 mm data are the ten Z6_topuklu test shots (§8.2).
 - False solves of hinted solves against the real catalog (§8.3.1).
+
+## 9. Photometric star colour as implemented (2026-12-23)
+
+Code: `star_color.rs` (expected colours, matching, fit), `astro.rs` (`StarColorMode`,
+`apply_astro_with_refs`), `pipeline.rs` (`WindowStarColor`, `SolveBackoff`).
+
+**Changes to §5.5, made because real frames needed them**
+
+1. **A fitted line instead of the median difference.** Measured colours do not follow black-body
+   colours one to one. With the 5 x 5 window the slope of `ln(R/G)` was 0.65-1.10 and that of
+   `ln(B/G)` 0.46-0.82, so a median of measured minus expected would depend on the mix of stars
+   in the field. The cast is read from a robust line (Theil's incomplete method) at the G2V
+   point.
+2. **A flux window that grows with the picture.** Lenses spread red and blue light wider than
+   green. With 5 x 5 pixels at both sizes, TL01 gave a cast in `ln(R/G)` of -0.10 at full size
+   and +0.04 on the 1600 px proxy. The window is now 5 x 5 at 1600 px and the same share of the
+   picture at full size (19 x 19 at 6000 px). The catalog-free mode keeps its fixed 5 x 5 window
+   and stays bit-identical.
+3. **Stars that share light with a catalog neighbour** up to 2.5 mag fainter are left out, as are
+   stars outside `BP-RP` -0.04 to 2.50, the range of the temperature table (no B stars).
+4. **Failed solves are spaced out.** After a failure that took over 1 s, 1, 3, 7, 15 and then 31
+   windows are skipped, unless `--plate-solve` asks for every window.
+
+**Measured casts** (`photometric_star_color_finds_a_known_tint`, single frames)
+
+| Frame | Stars, full size | `ln(R/G)` full / proxy | `ln(B/G)` full / proxy |
+|---|---|---|---|
+| TL01, D5300 24 mm | 4,105 | +0.031 / +0.039 | -0.080 / -0.083 |
+| z6_kartal, Z6 II 24 mm | 2,878 | -0.064 / -0.060 | +0.068 / +0.116 |
+| D6-raw, Canon 6D 35 mm | 4,357 | +0.264 / +0.300 | +0.088 / +0.096 |
+
+A tint of 0.85 in red and 0.70 in blue was found again within 0.03 in `ln` on all three. The catalog-free output of 7 TL01 frames (5 windows) is byte-identical to the build before
+this change.
+
+**Open:** proper motion to the capture epoch, Moon and planet masking (§5.4), and the camera
+response; see ROADMAP §12 item 6.
