@@ -8,6 +8,10 @@ use std::path::Path;
 
 const ROWS_PER_STRIP: u32 = 64;
 const TIFF_TAG_IMAGE_SOURCE_DATA: u16 = 37724;
+/// Global layer mask info as Photoshop writes it: RGB overlay colour (red), 50 % opacity,
+/// kind 128 (use the value stored per layer), one filler byte. Photoshop rejects the layers
+/// of a file whose `LMsk` block is empty.
+const GLOBAL_LAYER_MASK: [u8; 14] = [0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 50, 128, 0];
 const PSD_DOC_DATA_HEADER: &[u8] = b"Adobe Photoshop Document Data Block\0";
 
 /// A single cropped 16-bit RGBA layer inside a Photoshop-compatible Layered TIFF (`Tag 37724` / `Lr16`).
@@ -731,7 +735,8 @@ fn build_tag_37724_payload(path: &Path, layers: &[LayerSource<'_>]) -> Result<Ve
 
     tag.extend_from_slice(b"8BIM");
     tag.extend_from_slice(b"LMsk");
-    tag.extend_from_slice(&0u32.to_be_bytes());
+    tag.extend_from_slice(&(GLOBAL_LAYER_MASK.len() as u32).to_be_bytes());
+    tag.extend_from_slice(&GLOBAL_LAYER_MASK);
 
     while tag.len() % 4 != 0 {
         tag.push(0u8);
@@ -1121,6 +1126,30 @@ mod tests {
         assert_eq!(parsed[1].rgba16, l2_rgba);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Photoshop refuses the whole layer tree ("There was a problem reading the layer data")
+    /// when the global layer mask block is present but empty. The body is what Photoshop 2026
+    /// itself writes.
+    #[test]
+    fn global_layer_mask_block_has_the_body_photoshop_requires() {
+        let layer = LayeredTiffLayer {
+            name: "[Meteor] a".into(),
+            left: 1,
+            top: 1,
+            width: 2,
+            height: 2,
+            rgba16: vec![40000; 16],
+            visible: true,
+        };
+        let tag = build_tag_37724_payload(Path::new("memory.tif"), &[LayerSource::Dense(&layer)]).unwrap();
+        let lr16 = PSD_DOC_DATA_HEADER.len();
+        assert_eq!(&tag[lr16..lr16 + 8], b"8BIMLr16");
+        let len = u32::from_be_bytes(tag[lr16 + 8..lr16 + 12].try_into().unwrap()) as usize;
+        let mask = lr16 + 12 + len;
+        assert_eq!(&tag[mask..mask + 12], b"8BIMLMsk\x00\x00\x00\x0e");
+        assert_eq!(tag[mask + 12..mask + 26], [0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 50, 128, 0]);
+        assert_eq!(tag.len(), mask + 28, "blocks are padded to four bytes");
     }
 
     #[test]
