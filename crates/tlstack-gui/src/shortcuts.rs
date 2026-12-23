@@ -114,6 +114,10 @@ impl TlStackApp {
                 } else if i.key_pressed(egui::Key::H) {
                     set_tool = Some(CanvasTool::HorizonLine);
                 }
+            }
+            // Many layouts (Turkish Q, German) type the brackets with AltGr, which Windows can
+            // report as Ctrl+Alt.
+            if cmd == i.modifiers.alt {
                 if i.key_pressed(egui::Key::OpenBracket) {
                     brush_delta -= 0.01;
                 }
@@ -214,6 +218,30 @@ mod tests {
         for (_, keys, _) in SHORTCUTS {
             assert!(seen.insert(*keys), "duplicate {keys}");
         }
+    }
+
+    #[test]
+    fn brackets_size_the_brush_with_and_without_altgr() {
+        let altgr = egui::Modifiers { ctrl: true, alt: true, command: true, ..Default::default() };
+        let press = |key, modifiers| {
+            let mut app = TlStackApp::new_for_test();
+            app.tool = CanvasTool::EditLayer;
+            app.layer_brush_radius = 0.10;
+            let ctx = egui::Context::default();
+            let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            let input = egui::RawInput { modifiers, events: vec![event], ..Default::default() };
+            let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx));
+            app
+        };
+        for modifiers in [egui::Modifiers::NONE, altgr] {
+            let smaller = press(egui::Key::OpenBracket, modifiers).layer_brush_radius;
+            let larger = press(egui::Key::CloseBracket, modifiers).layer_brush_radius;
+            assert!((smaller - 0.09).abs() < 1e-6 && (larger - 0.11).abs() < 1e-6, "{modifiers:?}: {smaller} {larger}");
+        }
+        // Ctrl or Alt alone is not AltGr, and AltGr does not trigger the letter shortcuts.
+        assert_eq!(press(egui::Key::OpenBracket, egui::Modifiers::CTRL).layer_brush_radius, 0.10);
+        assert_eq!(press(egui::Key::OpenBracket, egui::Modifiers::ALT).layer_brush_radius, 0.10);
+        assert!(press(egui::Key::P, altgr).tool == CanvasTool::EditLayer);
     }
 
     #[test]

@@ -99,7 +99,10 @@ impl TlStackApp {
                 let handles = radial_handles(&mask, sensor).map(to_screen);
                 if editing {
                     if resp.drag_started() {
-                        self.layer_drag = resp.interact_pointer_pos().and_then(|ptr| {
+                        // Where the button went down: by the time egui calls it a drag, a fast
+                        // pointer has already left the handle.
+                        let pressed_at = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+                        self.layer_drag = pressed_at.and_then(|ptr| {
                             [LayerHandle::Centre, LayerHandle::AxisA, LayerHandle::AxisB]
                                 .into_iter()
                                 .zip(handles)
@@ -245,6 +248,53 @@ mod tests {
             assert!((p0.0 - h[1].0).abs() < 1e-5 && (p0.1 - h[1].1).abs() < 1e-5);
             assert!((p1.0 - h[2].0).abs() < 1e-5 && (p1.1 - h[2].1).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn a_fast_drag_still_grabs_the_handle_it_was_pressed_on() {
+        let mut app = TlStackApp::new_for_test();
+        app.current_image = Some(LinearImage::new_zeroed(600, 400));
+        app.open_section = Some(Section::Develop);
+        app.cfg.masks.enabled = true;
+        app.cfg.masks.layers = vec![MaskLayer { shape: MaskShape::Radial(RadialMask::default()), ..Default::default() }];
+        app.selected_layer = Some(0);
+        app.show_layer_overlay = false;
+        app.tool = CanvasTool::EditLayer;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let start = RadialMask::default();
+        let from = egui::pos2(start.cx * 600.0, start.cy * 400.0);
+        let to = from + egui::vec2(90.0, 60.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let ctx = egui::Context::default();
+        // The pointer is 108 points away by the first frame that counts as a drag.
+        let frames = [
+            vec![],
+            vec![egui::Event::PointerMoved(from)],
+            vec![button(from, true)],
+            vec![egui::Event::PointerMoved(to)],
+            vec![button(to, false)],
+        ];
+        for (i, events) in frames.into_iter().enumerate() {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                time: Some(i as f64 * 0.02),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    app.layer_canvas(ui, &resp, rect, false);
+                });
+            });
+        }
+        let MaskShape::Radial(m) = &app.cfg.masks.layers[0].shape else { unreachable!() };
+        assert!((m.cx - to.x / 600.0).abs() < 1e-3 && (m.cy - to.y / 400.0).abs() < 1e-3, "{m:?}");
     }
 
     #[test]
