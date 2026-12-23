@@ -8,6 +8,7 @@ pub(crate) use std::path::{Path, PathBuf};
 pub(crate) use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) use std::sync::{mpsc, Arc, Condvar, Mutex};
 pub(crate) use std::time::{Duration, Instant};
+pub(crate) use tlstack_core::auto_mask::AutoMask;
 pub(crate) use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 pub(crate) use tlstack_core::{
     apply_astro, build_master_dark_from_paths, build_master_flat_from_paths, composite_watermark_u8_rgb,

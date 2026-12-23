@@ -40,6 +40,7 @@ impl TlStackApp {
         let current_before = if rescan { self.input_frames.get(self.current_frame_idx).cloned() } else { None };
         match discover_frames_in_dir(&dir) {
             Ok(frames) if !frames.is_empty() => {
+                self.cancel_mask_search();
                 self.session_id = self.session_id.wrapping_add(1);
                 self.recent.touch(dir.clone(), frames.len(), unix_now());
                 self.toasts.clear_run_results();
@@ -203,7 +204,7 @@ impl TlStackApp {
     }
 
     pub(crate) fn request_preview_stack(&mut self) {
-        if self.input_frames.is_empty() || self.is_previewing || self.is_batch_running {
+        if self.input_frames.is_empty() || self.is_previewing || self.is_batch_running || self.mask_search_busy() {
             return;
         }
         let Some(center_in_enabled) = self.reference_enabled_pos() else {
@@ -339,7 +340,7 @@ impl TlStackApp {
     }
 
     fn start_batch(&mut self, in_parts_ok: bool) {
-        if self.input_frames.is_empty() || self.is_batch_running {
+        if self.input_frames.is_empty() || self.is_batch_running || self.mask_search_busy() {
             return;
         }
         let frames = self.enabled_frames();
@@ -442,6 +443,9 @@ impl TlStackApp {
     }
 
     fn queue_current(&mut self, in_parts_ok: bool) {
+        if self.mask_search_busy() {
+            return;
+        }
         let active_frames = self.enabled_frames();
         if active_frames.is_empty() {
             self.notify(ToastKind::Info, "Load and enable at least one frame before queueing.");
@@ -579,7 +583,7 @@ impl TlStackApp {
     }
 
     pub(crate) fn start_batch_queue(&mut self) {
-        if self.batch_queue.is_empty() || self.is_batch_running || self.is_previewing {
+        if self.batch_queue.is_empty() || self.is_batch_running || self.is_previewing || self.mask_search_busy() {
             return;
         }
         let jobs = self.batch_queue.clone();

@@ -1,6 +1,7 @@
 //! What the app does: settings and presets, loading and running sequences, building
 //! previews, and the per-sequence sidecar.
 
+mod auto_mask;
 mod catalog;
 mod preview;
 mod runs;
@@ -8,6 +9,7 @@ mod sidecar;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use auto_mask::MaskSearch;
 pub(crate) use catalog::CatalogStatus;
 
 use crate::prelude::*;
@@ -345,6 +347,7 @@ impl TlStackApp {
             self.notify(ToastKind::Info, "Wait for current job to finish or cancel it before starting a new session.");
             return;
         }
+        self.cancel_mask_search();
         self.session_id = self.session_id.wrapping_add(1);
         let (lock, _) = &*self.frame_loader_slot;
         if let Ok(mut guard) = lock.lock() {

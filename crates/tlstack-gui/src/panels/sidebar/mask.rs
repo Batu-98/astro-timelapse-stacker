@@ -38,6 +38,7 @@ impl TlStackApp {
         );
 
         sub_header(ui, "Mask");
+        self.find_sky_row(ui);
         ui.columns(2, |cols| {
             if cols[0]
                 .add_sized([cols[0].available_width(), 26.0], egui::Button::new(label(ph::SQUARE, "Fill sky")))
@@ -92,5 +93,37 @@ impl TlStackApp {
             }
         });
         toggle_row(ui, "Show mask overlay", &mut self.show_mask_overlay).on_hover_text("Toggle the mask tint (M)");
+    }
+
+    /// "Find sky", or its progress while it runs.
+    fn find_sky_row(&mut self, ui: &mut egui::Ui) {
+        if let Some(search) = &self.mask_search {
+            let (done, total) = (search.done, search.total);
+            ui.horizontal(|ui| {
+                if ui.button(label(ph::STOP, "Cancel")).clicked() {
+                    self.cancel_mask_search();
+                }
+                let text = if done < total { format!("Reading frame {} of {total}", done + 1) } else { "Finding sky…".into() };
+                ui.add(
+                    egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                        .desired_width(ui.available_width())
+                        .text(egui::RichText::new(text).small()),
+                );
+            });
+            return;
+        }
+        let idle = self.enabled_frame_count() > 0 && !self.is_batch_running && !self.is_previewing;
+        let button = egui::Button::new(label(ph::SPARKLE, "Find sky")).min_size(egui::vec2(ui.available_width(), 28.0));
+        if ui
+            .add_enabled(idle, button)
+            .on_hover_text(
+                "Find the sky from up to 12 frames of the sequence: the ground stays still, stars and clouds move. \
+                 Correct the result with the brush.",
+            )
+            .on_disabled_hover_text("Needs included frames and no running stack")
+            .clicked()
+        {
+            self.find_sky();
+        }
     }
 }

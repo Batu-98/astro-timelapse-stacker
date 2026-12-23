@@ -74,3 +74,11 @@ Reusable verification checklist for the end of each development phase and before
 - [ ] Output folder on a drive with too little space: *Process in parts* is disabled and says why
 - [ ] Queue the same folder twice plus a folder with one frame: two files are written and the one-frame folder is not added
 - [ ] Switch back to **Timelapse**: the earlier sequence, video and meteor settings are still there
+
+## 10. Find Sky
+
+- [ ] Load a tripod sequence, open **Freeze Ground & Sky Mask** and click **Find sky**: a progress bar shows the frames, then the tint covers the sky and follows ridge and trees
+- [ ] Click it again: "Replace the mask?" appears; *Keep my mask* changes nothing, *Replace* can be undone with `Ctrl+Z`
+- [ ] Cancel while frames are read: the mask stays. Preview, Run and Queue say that the search is still running
+- [ ] Turn the picture by 90° or 180° first: "ground" is still the bottom of the picture on screen
+- [ ] Include only one frame: the message asks you to check the mask

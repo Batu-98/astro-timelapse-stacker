@@ -42,6 +42,15 @@ pub(crate) enum WorkerMsg {
     },
     CatalogProgress(tlstack_core::catalog_download::DownloadProgress),
     CatalogDownloaded(Result<PathBuf, String>),
+    MaskProgress {
+        search: Arc<AtomicBool>,
+        done: usize,
+        total: usize,
+    },
+    MaskFound {
+        search: Arc<AtomicBool>,
+        result: Result<AutoMask, String>,
+    },
     Error(String),
 }
 
@@ -436,6 +445,8 @@ impl TlStackApp {
                 WorkerMsg::CatalogDownloaded(result) => {
                     self.handle_catalog_downloaded(result);
                 }
+                WorkerMsg::MaskProgress { search, done, total } => self.handle_mask_progress(&search, done, total),
+                WorkerMsg::MaskFound { search, result } => self.handle_mask_found(&search, result),
                 WorkerMsg::Error(e) => {
                     self.is_loading_frame = false;
                     self.notify(ToastKind::Error, e);
@@ -448,6 +459,7 @@ impl TlStackApp {
             || self.is_previewing
             || self.is_batch_running
             || self.catalog_busy()
+            || self.mask_search.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }

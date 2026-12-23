@@ -305,7 +305,7 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
 
 ### Scope (`Settings -> AI Models`)
 - Models are not bundled in the binary; managed as external SHA-256-verified `.onnx` files under the user config directory (`models/`). When absent, automatically falls back to classical deterministic algorithms (with a Toast notification).
-1. **AI Auto Sky & Foreground Segmentation (`ON/OFF`):** Automatic masking across complex trees/city/mountain horizons + temporal mask smoothing across consecutive frames (optional static-tripod lock).
+1. **AI Auto Sky & Foreground Segmentation (`ON/OFF`):** *(A first version without a model has shipped: "Find sky" uses what stays still over the sequence. A model is only worth adding for moving cameras or for sky between branches.)* Automatic masking across complex trees/city/mountain horizons + temporal mask smoothing across consecutive frames (optional static-tripod lock).
 2. **AI Denoise (`ON/OFF` + `Strength`):** Astro-tested model operating strictly under star-mask protection (cleans background without altering star cores).
 
 ---

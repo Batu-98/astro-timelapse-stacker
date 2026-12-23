@@ -79,6 +79,9 @@ pub(crate) struct TlStackApp {
     // Sky mask & editing tools (maintained at compact mask resolution <= 1200px for snappy painting)
     pub(crate) sky_mask: Option<SkyMask>,
     pub(crate) mask_undo_stack: Vec<SkyMask>,
+    pub(crate) mask_search: Option<crate::actions::MaskSearch>,
+    /// Found mask that waits for the user's yes to replace theirs.
+    pub(crate) found_mask: Option<AutoMask>,
     pub(crate) mask_stroke_active: bool,
     pub(crate) tool: CanvasTool,
     pub(crate) brush_radius_norm: f32,
@@ -273,6 +276,8 @@ impl TlStackApp {
             mask_tex_dirty: false,
             sky_mask: None,
             mask_undo_stack: Vec::new(),
+            mask_search: None,
+            found_mask: None,
             mask_stroke_active: false,
             tool: CanvasTool::Pan,
             brush_radius_norm: 0.05,

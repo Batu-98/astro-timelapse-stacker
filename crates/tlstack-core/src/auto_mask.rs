@@ -363,7 +363,7 @@ fn label_sky(picture: &Plane) -> Option<Labels> {
     let detail = picture.detail();
     let limit = DETAIL.max(DETAIL_NOISE * picture.upper_third(&detail));
     let detailed: Vec<bool> = detail.iter().map(|&d| d > limit).collect();
-    let on_side = |i: usize| i % w == 0 || i % w == w - 1;
+    let on_side = |i: usize| i.is_multiple_of(w) || (i + 1).is_multiple_of(w);
     let at_bottom = |i: &usize| i / w == h - 1 || (on_side(*i) && i / w >= 2 * h / 3);
     let at_top = |i: &usize| i / w == 0 || (on_side(*i) && i / w < h / 3);
 
