@@ -63,7 +63,7 @@ Reusable verification checklist for the end of each development phase and before
 - [x] Enable **Watermark** (`.png`/`.jpg`/`.webp`), test anchor/scale/opacity, save and reload a watermark preset
 - [x] Run **Meteor Layered TIFF** (`Lr16` / Tag 37724) and open the output `.tif` in Photoshop / Affinity Photo / GIMP / Krita (when available) to confirm layers, transparency, and labels load properly
 - [ ] Choose **FITS 32**: *Output gamma* and *Watermark* are greyed out, in both themes, and come back when *Video* is switched on (gamma also with *Meteor layers*)
-- [ ] Open a folder of FITS frames from a capture program (mono and colour camera): the picture is upright and not mirrored, colours are right, and plate solving works without a focal length
+- [ ] Open a folder of FITS frames from a capture program (mono and colour camera): the picture is upright and not mirrored and colours are right; with a field wider than 8°, plate solving works without a focal length
 
 ## 9. Single Image
 
