@@ -341,6 +341,9 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
    - `[` / `]` with the physical AltGr key on a Turkish Q keyboard, and star saturation in the GUI preview (both fixed and tested without the GUI).
    - The message and the output when no GPU is available, and *Find sky* (section 10 of the [manual checklist](docs/manual-test-checklist.md)).
    - The status bar showed the same text for a long time during runs in parts. Not reproduced; the GUI already asks for a repaint every 33 ms during a run.
+5. **FITS Files From Real Capture Programs (2026-12-23):**
+   - FITS input and output are tested with generated files and read back with astropy. Real files of an astro camera are still missing (N.I.N.A., SharpCap, ASIAIR, ...).
+   - They decide whether the row order assumed without `ROWORDER` is right: top row first for frames with `BAYERPAT`, bottom row first (the standard) for all others. A wrong guess mirrors the picture, and plate solving fails.
 
 ---
 

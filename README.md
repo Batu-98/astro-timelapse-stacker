@@ -35,7 +35,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 ### Core Stacking, Calibration & Alignment
 - **Sliding-Window & Block Stacking**: Configurable window size (`N >= 2`) and stride (`S >= 1`), with `FullWindowsOnly` or `KeepFrameCount` edge handling.
 - **Ring-Buffer Streaming Engine**: Each frame is decoded, calibrated, demosaiced, and star-detected **exactly once**, keeping peak RAM tightly bounded even on 500+ frame 24–60 MP RAW sequences.
-- **RAW + Standard Image Support**: Reads CR2, CR3, ARW, NEF, DNG, RAF, ORF, RW2, and 16-bit TIFF/PNG/JPEG (auto-deduplicating RAW+JPEG pairs); outputs 16-bit TIFF, 16-bit PNG, or 8-bit JPEG with selectable `sRGB`, `Rec.709`, or `Linear` transfer curve.
+- **RAW + Standard Image Support**: Reads CR2, CR3, ARW, NEF, DNG, RAF, ORF, RW2, FITS (mono, Bayer, RGB), and 16-bit TIFF/PNG/JPEG (auto-deduplicating RAW+JPEG pairs); outputs 16-bit TIFF, 16-bit PNG, or 8-bit JPEG with selectable `sRGB`, `Rec.709`, or `Linear` transfer curve, or linear 32-bit float FITS with a WCS header when plate solving is on.
 - **Pre-Demosaic Calibration**: Streaming Master Dark, channel-normalized Master Flat, and star-preserving Hot/Cold Pixel removal directly on Bayer CFA sensor data before Malvar-He-Cutler demosaicing.
 - **EXIF & Sensor Optics Resolver**: Reads camera/lens exposure metadata from RAW and TIFF/JPEG (`tlstack info` reports plate scale, FOV, and per-frame relative EV from the bundled camera sensor table, with manual overrides).
 - **Starless / Daytime Passthrough**: Automatically detects twilight, daytime, or cloudy frames below the star threshold and routes them through configurable `reference` or unaligned `blend` passthrough instead of failing.
