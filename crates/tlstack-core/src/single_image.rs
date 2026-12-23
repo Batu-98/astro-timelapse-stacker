@@ -58,7 +58,7 @@ pub fn fits_in_memory(required: u64, available: Option<u64>) -> bool {
 pub fn sanitize_stem(raw: &str) -> String {
     let name = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
     let lower = name.to_ascii_lowercase();
-    let base = [".tif", ".tiff", ".png", ".jpg", ".jpeg"]
+    let base = [".tif", ".tiff", ".png", ".jpg", ".jpeg", ".fits", ".fit", ".fts"]
         .iter()
         .find(|ext| lower.ends_with(**ext))
         .map_or(name, |ext| &name[..name.len() - ext.len()]);
@@ -105,6 +105,7 @@ mod tests {
     fn stem_is_cleaned() {
         assert_eq!(sanitize_stem("night.tif"), "night");
         assert_eq!(sanitize_stem("night.TIFF"), "night");
+        assert_eq!(sanitize_stem("night.fits"), "night");
         assert_eq!(sanitize_stem("m31.v2"), "m31.v2");
         assert_eq!(sanitize_stem("../a/b"), "b");
         assert_eq!(sanitize_stem("a\\b.png"), "b");

@@ -587,6 +587,72 @@ impl PlateSolution {
     }
 }
 
+/// FITS WCS cards (gnomonic projection, ICRS) of `sol` for the saved picture: a frame of
+/// `width` x `height` pixels turned by `orientation` and stored bottom row first.
+/// Radial distortion is not encoded. Conventions: Greisen & Calabretta 2002 (WCS Paper I),
+/// Calabretta & Greisen 2002 (Paper II).
+pub fn wcs_cards(
+    sol: &PlateSolution,
+    width: u32,
+    height: u32,
+    orientation: crate::transform::Orientation,
+) -> Vec<(String, crate::fits::FitsValue)> {
+    use crate::fits::FitsValue::{Float, Str};
+    let camera = SolveCamera {
+        width,
+        height,
+        focal_px: sol.focal_px,
+        k1: sol.k1,
+        pp_shift: sol.pp_shift_px,
+    };
+    let rot = sol.rotation_matrix();
+    let axis = rot * Vector3::new(0.0, 0.0, 1.0);
+    let (ra, dec) = vector_to_radec(axis.into());
+    // East and north at CRVAL. The plain formulas also hold at the pole, for the RA written.
+    let (sr, cr) = ra.to_radians().sin_cos();
+    let (sd, cd) = dec.to_radians().sin_cos();
+    let east = Vector3::new(-sr, cr, 0.0);
+    let north = Vector3::new(-sd * cr, -sd * sr, cd);
+
+    // Saved picture -> camera frame, from the images of the origin and its two neighbours.
+    let map = |x: u32, y: u32| {
+        let (sx, sy) = orientation.dst_to_src_px(x, y, width, height);
+        (sx as f64, sy as f64)
+    };
+    let origin = map(0, 0);
+    let (px, py) = (map(1, 0), map(0, 1));
+    let step_x = (px.0 - origin.0, px.1 - origin.1);
+    let step_y = (py.0 - origin.0, py.1 - origin.1);
+    let pp = camera.principal_point();
+    let rel = (pp.0 - origin.0, pp.1 - origin.1);
+    let out_h = orientation.output_dimensions(width, height).1 as f64;
+    let crpix1 = rel.0 * step_x.0 + rel.1 * step_x.1 + 1.0;
+    let crpix2 = out_h - (rel.0 * step_y.0 + rel.1 * step_y.1);
+
+    let k = (1.0 / sol.focal_px).to_degrees();
+    let along_x = rot * Vector3::new(step_x.0, step_x.1, 0.0) * k;
+    let along_y = rot * Vector3::new(step_y.0, step_y.1, 0.0) * -k; // FITS rows count upwards
+    let f = |key: &str, v: f64| (key.to_string(), Float(v));
+    let s = |key: &str, v: &str| (key.to_string(), Str(v.to_string()));
+    vec![
+        s("CTYPE1", "RA---TAN"),
+        s("CTYPE2", "DEC--TAN"),
+        s("CUNIT1", "deg"),
+        s("CUNIT2", "deg"),
+        f("CRPIX1", crpix1),
+        f("CRPIX2", crpix2),
+        f("CRVAL1", ra),
+        f("CRVAL2", dec),
+        f("CD1_1", along_x.dot(&east)),
+        f("CD1_2", along_y.dot(&east)),
+        f("CD2_1", along_x.dot(&north)),
+        f("CD2_2", along_y.dot(&north)),
+        s("RADESYS", "ICRS"),
+        f("EQUINOX", 2000.0),
+        s("COMMENT", "WCS is a plain TAN fit; radial lens distortion is not encoded."),
+    ]
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SolveFailure {
     pub reason: String,
@@ -2142,5 +2208,61 @@ mod tests {
             })
             .count();
         assert_eq!(accepted, 0);
+    }
+
+    /// Every saved pixel leads to the same sky position through the WCS cards as through the
+    /// camera model, for all rotations and flips, also next to the pole.
+    #[test]
+    fn wcs_cards_match_the_camera_in_every_orientation() {
+        use crate::transform::Orientation;
+        for (ra, dec) in [(280.0, 40.0), (10.0, -75.0), (30.0, 89.9995)] {
+            let rot = rotation_looking_at(ra, dec, 25.0);
+            let camera = SolveCamera { width: 120, height: 80, focal_px: 100.0, k1: 0.0, pp_shift: (3.5, -2.25) };
+            let sol = PlateSolution {
+                rotation: std::array::from_fn(|r| std::array::from_fn(|c| rot[(r, c)])),
+                focal_px: camera.focal_px,
+                k1: 0.0,
+                pp_shift_px: camera.pp_shift,
+                center_ra_deg: ra,
+                center_dec_deg: dec,
+                roll_deg: 25.0,
+                fov_deg: (60.0, 40.0),
+                matched: 0,
+                log_odds: 0.0,
+                fit_px: 0.0,
+                residual_p95_px: 0.0,
+                catalog_version: String::new(),
+                hinted: false,
+                tried: 0,
+                elapsed_ms: 0,
+            };
+            for turns in 0..4 {
+                for (flip_h, flip_v) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let o = Orientation { rotation_quarter_turns: turns, flip_h, flip_v };
+                    let cards = wcs_cards(&sol, 120, 80, o);
+                    let get = |k: &str| match cards.iter().find(|(n, _)| n == k).unwrap().1 {
+                        crate::fits::FitsValue::Float(v) => v,
+                        _ => panic!("{k} is not a number"),
+                    };
+                    let (w, h) = o.output_dimensions(120, 80);
+                    for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w / 2, h / 3)] {
+                        let (sx, sy) = o.dst_to_src_px(x, y, 120, 80);
+                        let want = rot * Vector3::from(camera.ray(sx as f64, sy as f64));
+                        // Inverse gnomonic projection from FITS pixel coordinates.
+                        let dx = x as f64 + 1.0 - get("CRPIX1");
+                        let dy = (h - y) as f64 - get("CRPIX2");
+                        let xi = (get("CD1_1") * dx + get("CD1_2") * dy).to_radians();
+                        let eta = (get("CD2_1") * dx + get("CD2_2") * dy).to_radians();
+                        let (a0, d0) = (get("CRVAL1").to_radians(), get("CRVAL2").to_radians());
+                        let den = d0.cos() - eta * d0.sin();
+                        let a = a0 + xi.atan2(den);
+                        let d = (d0.sin() + eta * d0.cos()).atan2(xi.hypot(den));
+                        let got = Vector3::from(radec_to_vector(a.to_degrees(), d.to_degrees()));
+                        let err_px = (got - want).norm() * camera.focal_px;
+                        assert!(err_px < 1e-3, "dec {dec} {o:?} ({x}, {y}): {err_px} px");
+                    }
+                }
+            }
+        }
     }
 }

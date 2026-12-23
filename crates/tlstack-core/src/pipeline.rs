@@ -13,6 +13,7 @@ use crate::calibration::{
 use crate::compute::{install_or_run, ComputeSettings};
 use crate::demosaic::demosaic_bayer;
 use crate::error::{Result, TlError};
+use crate::fits::write_fits;
 use crate::flicker::{apply_gain_in_place, deflicker_gains, measure_frame_luma, FlickerConfig};
 use crate::gpu::{
     apply_develop_and_masks_with_compute, should_attempt_gpu, stack_window_with_compute,
@@ -27,7 +28,7 @@ use crate::meteor::{
     build_clean_neighbor_bg, MeteorExportConfig, MeteorReport, MeteorTracker,
 };
 use crate::platesolve::{
-    detect_for_solve, focal_px, solve, FocalSweep, PlateSolution, SolveFailure, SolveInput,
+    detect_for_solve, focal_px, solve, wcs_cards, FocalSweep, PlateSolution, SolveFailure, SolveInput,
     SolveOptions,
 };
 use crate::single_image::{sanitize_stem, unique_output_path, SingleImageConfig};
@@ -1390,6 +1391,26 @@ pub fn process_sequence_with_masters(
                 }))
             };
             let export_img = oriented_owned.as_ref().unwrap_or(&stacked);
+            // FITS output carries the plate solution of this window.
+            let wcs = plate_solutions
+                .last()
+                .filter(|ws| cfg.output_format == OutputFormat::Fits32 && ws.output_index == out_idx)
+                .and_then(|ws| ws.result.as_ref().ok())
+                .map(|sol| wcs_cards(sol, stacked.width, stacked.height, cfg.orientation));
+            let save = |path: &Path| match &wcs {
+                Some(cards) => {
+                    std::fs::create_dir_all(output_dir)?;
+                    write_fits(path, export_img, 2f32.powf(cfg.exposure_stops), cards)
+                }
+                None => save_image_with_watermark(
+                    export_img,
+                    path,
+                    cfg.output_format,
+                    cfg.output_gamma,
+                    cfg.exposure_stops,
+                    wm_pair,
+                ),
+            };
             if let Some(single) = single {
                 if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     return Err(TlError::Cancelled);
@@ -1402,14 +1423,7 @@ pub fn process_sequence_with_masters(
                     cfg.output_format.extension(),
                 );
                 install_or_run(worker_pool.as_ref(), || {
-                    save_image_with_watermark(
-                        export_img,
-                        &out_path,
-                        cfg.output_format,
-                        cfg.output_gamma,
-                        cfg.exposure_stops,
-                        wm_pair,
-                    )
+                    save(&out_path)
                 })?;
                 output_paths.push(out_path);
             }
@@ -1422,14 +1436,7 @@ pub fn process_sequence_with_masters(
                 );
                 let out_path = output_dir.join(fname);
                 install_or_run(worker_pool.as_ref(), || {
-                    save_image_with_watermark(
-                        export_img,
-                        &out_path,
-                        cfg.output_format,
-                        cfg.output_gamma,
-                        cfg.exposure_stops,
-                        wm_pair,
-                    )
+                    save(&out_path)
                 })?;
                 output_paths.push(out_path);
             }

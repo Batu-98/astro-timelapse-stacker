@@ -2,10 +2,11 @@
 //! per-frame relative exposure.
 //!
 //! RAW files are read through `rawler`'s metadata path (no pixel decode); TIFF and JPEG go
-//! through the pure-Rust `kamadak-exif` reader. Nothing here writes to a source file.
+//! through the pure-Rust `kamadak-exif` reader, FITS headers through [`crate::fits`]. Nothing here writes to a source file.
 
 use crate::error::{Result, TlError};
-use crate::io::is_raw_path;
+use crate::fits::read_fits_header;
+use crate::io::{is_fits_path, is_raw_path};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -25,6 +26,9 @@ pub struct FrameMeta {
     pub datetime_original: Option<String>,
     /// Pixel pitch derived from `FocalPlaneXResolution`, when the file carries it.
     pub focal_plane_pitch_um: Option<f32>,
+    /// The file format has no ISO (FITS): exposure is compared by shutter time alone.
+    #[serde(default)]
+    pub no_iso: bool,
 }
 
 impl FrameMeta {
@@ -32,14 +36,18 @@ impl FrameMeta {
     /// A frame that gathered twice the light scores exactly one stop higher.
     pub fn exposure_ev(&self) -> Option<f32> {
         let t = self.exposure_time_s.filter(|v| *v > 0.0)?;
-        let iso = self.iso.filter(|v| *v > 0)? as f32;
+        let iso = match self.iso.filter(|v| *v > 0) {
+            Some(iso) => iso as f32,
+            None if self.no_iso => 100.0,
+            None => return None,
+        };
         let n = self.f_number.filter(|v| *v > 0.0).unwrap_or(1.0);
         Some((t * iso / 100.0 / (n * n)).log2())
     }
 }
 
 /// Exposure of every frame relative to the first frame that has usable metadata (`EV_meta`).
-/// `None` where a frame lacks shutter time or ISO.
+/// `None` where a frame lacks shutter time or ISO (FITS frames need the shutter time only).
 pub fn relative_ev(metas: &[FrameMeta]) -> Vec<Option<f32>> {
     let base = metas.iter().find_map(FrameMeta::exposure_ev);
     metas
@@ -182,10 +190,12 @@ fn clean(s: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
-/// Read capture metadata from a RAW, TIFF or JPEG file without decoding its pixels.
+/// Read capture metadata from a RAW, FITS, TIFF or JPEG file without decoding its pixels.
 pub fn read_frame_meta(path: &Path) -> Result<FrameMeta> {
     if is_raw_path(path) {
         read_raw_meta(path)
+    } else if is_fits_path(path) {
+        read_fits_meta(path)
     } else {
         read_container_meta(path)
     }
@@ -230,6 +240,28 @@ fn read_raw_meta(path: &Path) -> Result<FrameMeta> {
         f_number: exif.fnumber.and_then(|r| ratio(r.n, r.d)),
         datetime_original: exif.date_time_original.as_deref().and_then(clean),
         focal_plane_pitch_um: None,
+        no_iso: false,
+    })
+}
+
+fn read_fits_meta(path: &Path) -> Result<FrameMeta> {
+    let h = read_fits_header(path)?;
+    let text = |key: &str| h.get_str(key).and_then(clean);
+    // A value too large for f32 becomes infinite and counts as missing.
+    let number = |key: &str| h.get_f64(key).map(|v| v as f32).filter(|v| v.is_finite() && *v > 0.0);
+    Ok(FrameMeta {
+        model: text("INSTRUME"),
+        lens: text("TELESCOP"),
+        focal_length_mm: number("FOCALLEN"),
+        exposure_time_s: number("EXPTIME").or_else(|| number("EXPOSURE")),
+        // `2026-12-20T21:00:00.123` in the form EXIF uses.
+        datetime_original: text("DATE-OBS").and_then(|s| {
+            let (date, time) = s.split_once('T')?;
+            Some(format!("{} {}", date.replace('-', ":"), time.get(..8)?))
+        }),
+        focal_plane_pitch_um: number("XPIXSZ"),
+        no_iso: true,
+        ..Default::default()
     })
 }
 
@@ -283,6 +315,7 @@ fn meta_from_kexif(exif: &kexif::Exif) -> FrameMeta {
         f_number: number(Tag::FNumber).filter(|v| *v > 0.0),
         datetime_original: text(Tag::DateTimeOriginal),
         focal_plane_pitch_um,
+        no_iso: false,
     }
 }
 

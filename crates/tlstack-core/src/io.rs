@@ -70,6 +70,8 @@ pub const RAW_EXTENSIONS: &[&str] = &[
     "3fr", "iiq", "rwl",
 ];
 
+pub const FITS_EXTENSIONS: &[&str] = &["fits", "fit", "fts"];
+
 pub const IMAGE_EXTENSIONS: &[&str] = &["tif", "tiff", "png", "jpg", "jpeg"];
 
 pub fn is_raw_path(path: &Path) -> bool {
@@ -79,12 +81,20 @@ pub fn is_raw_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+pub fn is_fits_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| FITS_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
 pub fn is_supported_image_path(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|ext| {
             let low = ext.to_ascii_lowercase();
-            RAW_EXTENSIONS.contains(&low.as_str()) || IMAGE_EXTENSIONS.contains(&low.as_str())
+            [RAW_EXTENSIONS, FITS_EXTENSIONS, IMAGE_EXTENSIONS]
+                .iter()
+                .any(|list| list.contains(&low.as_str()))
         })
         .unwrap_or(false)
 }
@@ -96,6 +106,8 @@ fn format_priority(path: &Path) -> u8 {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     if RAW_EXTENSIONS.contains(&ext.as_str()) {
+        5
+    } else if FITS_EXTENSIONS.contains(&ext.as_str()) {
         4
     } else if matches!(ext.as_str(), "tif" | "tiff") {
         3
@@ -109,7 +121,7 @@ fn format_priority(path: &Path) -> u8 {
 /// Discover all supported image frames in a directory, sorted in natural filename order
 /// (so `IMG_9.ARW` precedes `IMG_10.ARW`). Automatically ignores saved sky-mask PNG files
 /// (e.g. `sky_mask.png`, `*_mask.png`) and deduplicates RAW+JPEG pairs by filename stem,
-/// keeping the highest-fidelity format (RAW > TIFF > PNG > JPEG).
+/// keeping the highest-fidelity format (RAW > FITS > TIFF > PNG > JPEG).
 pub fn discover_frames_in_dir(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut raw_files: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|entry| entry.path()))
@@ -233,9 +245,12 @@ pub enum InputColorSpace {
 }
 
 /// Decode any supported RAW or standard image file into a `DecodedFrame`.
+/// `input_color` applies to TIFF, PNG and JPEG only; FITS is always linear.
 pub fn decode_frame(path: &Path, input_color: InputColorSpace) -> Result<DecodedFrame> {
     if is_raw_path(path) {
         decode_raw(path)
+    } else if is_fits_path(path) {
+        crate::fits::decode_fits(path)
     } else {
         let ext = path
             .extension()
@@ -712,6 +727,9 @@ pub enum OutputFormat {
     Tiff16,
     Png16,
     Jpeg8,
+    /// Linear 32-bit float FITS. Output gamma and watermark do not apply. The pipeline works
+    /// in 16 bits, so the values carry 16-bit precision.
+    Fits32,
 }
 
 impl OutputFormat {
@@ -720,6 +738,7 @@ impl OutputFormat {
             OutputFormat::Tiff16 => "tif",
             OutputFormat::Png16 => "png",
             OutputFormat::Jpeg8 => "jpg",
+            OutputFormat::Fits32 => "fits",
         }
     }
 }
@@ -745,7 +764,7 @@ pub fn apply_output_transfer(linear_val: f32, gamma: OutputGamma, exposure_gain:
     }
 }
 
-/// Save a `LinearImage` to 16-bit TIFF, 16-bit PNG, or 8-bit JPEG with chosen gamma & exposure.
+/// Save a `LinearImage` to 16-bit TIFF, 16-bit PNG, 8-bit JPEG or 32-bit float FITS with chosen gamma & exposure.
 pub fn save_image(
     image: &LinearImage,
     path: &Path,
@@ -876,6 +895,7 @@ pub fn save_image_with_watermark(
                     message: e.to_string(),
                 })?;
         }
+        OutputFormat::Fits32 => crate::fits::write_fits(path, image, gain, &[])?,
         OutputFormat::Jpeg8 => {
             let lut = build_output_lut_u8(gamma, gain);
             let mut bytes: Vec<u8> = image.data.par_iter().map(|&v| lut[v as usize]).collect();

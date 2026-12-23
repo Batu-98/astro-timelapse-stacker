@@ -4102,3 +4102,191 @@ fn single_image_lens_progress_and_cancel() {
     assert_eq!(last, "Measuring the lens: frame 2/8");
     assert!(files_in(&out).is_empty());
 }
+
+fn fits_card(key: &str, value: f64) -> (String, tlstack_core::fits::FitsValue) {
+    (key.into(), tlstack_core::fits::FitsValue::Float(value))
+}
+
+fn fits_text(key: &str, value: &str) -> (String, tlstack_core::fits::FitsValue) {
+    (key.into(), tlstack_core::fits::FitsValue::Str(value.into()))
+}
+
+fn fits_test_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("tlstack_fits_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The synthetic sequence written as mono and as RGGB frames aligns and stacks.
+#[test]
+fn fits_sequence_stacks() {
+    use tlstack_core::fits::write_fits;
+    use tlstack_core::image_buf::CfaPattern;
+    let seq = generate_synthetic_sequence(&SyntheticSceneConfig::default());
+    for bayer in [false, true] {
+        let dir = fits_test_dir(if bayer { "rggb" } else { "mono" });
+        for (i, frame) in seq.frames.iter().enumerate() {
+            let mut img = frame.clone();
+            let w = img.width as usize;
+            for (n, px) in img.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let c = CfaPattern::Rggb.color_at((n % w) as u32, (n / w) as u32) as usize;
+                *px = [px[if bayer { c } else { 1 }]; 3];
+            }
+            let extra = if bayer { vec![fits_text("BAYERPAT", "RGGB")] } else { vec![] };
+            write_fits(&dir.join(format!("light_{i:03}.FIT")), &img, 1.0, &extra).unwrap();
+        }
+        let paths = tlstack_core::discover_frames_in_dir(&dir).unwrap();
+        assert_eq!(paths.len(), seq.frames.len());
+        let is_bayer = matches!(
+            tlstack_core::decode_frame(&paths[0], InputColorSpace::Srgb).unwrap(),
+            DecodedFrame::Bayer(_)
+        );
+        assert_eq!(is_bayer, bayer);
+        let mut rms = Vec::new();
+        let report = process_sequence(
+            &paths,
+            &dir.join("out"),
+            Some(&seq.ground_truth_mask),
+            &[],
+            &[],
+            &StackConfig::default(),
+            None,
+            |p| rms.push((p.rms_error_px, p.alignment_failures)),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(report.output_frames > 0);
+        assert!(rms.iter().all(|&(r, failed)| r < 0.5 && failed == 0), "bayer {bayer}: {rms:?}");
+    }
+}
+
+/// Frames of another size are refused like in any other sequence, whatever their format.
+#[test]
+fn fits_and_tiff_of_different_sizes_are_rejected() {
+    let dir = fits_test_dir("mixed");
+    let (a, b, c) = (dir.join("a.tif"), dir.join("b.fits"), dir.join("c.fits"));
+    save_image(&LinearImage::new_zeroed(160, 120), &c, OutputFormat::Fits32, OutputGamma::Linear, 0.0).unwrap();
+    save_image(&LinearImage::new_zeroed(160, 120), &a, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+    save_image(&LinearImage::new_zeroed(240, 180), &b, OutputFormat::Fits32, OutputGamma::Linear, 0.0).unwrap();
+    let result = process_sequence(&[a, b, c], &dir.join("out"), None, &[], &[], &StackConfig::default(), None, |_| {});
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(matches!(result, Err(tlstack_core::TlError::DimensionMismatch { .. })), "{result:?}");
+}
+
+#[test]
+fn fits_header_gives_optics_and_exposure() {
+    use tlstack_core::fits::write_fits;
+    use tlstack_core::{read_frame_meta, relative_ev, resolve_optics, OpticsOverride};
+    let dir = fits_test_dir("meta");
+    let metas: Vec<_> = [10.0, 40.0]
+        .iter()
+        .map(|&t| {
+            let p = dir.join(format!("{t}.fits"));
+            let extra = [
+                fits_text("DATE-OBS", "2026-12-19T21:00:05.250"),
+                fits_text("INSTRUME", "ZWO ASI2600MM"),
+                fits_card("EXPTIME", t),
+                fits_card("GAIN", 100.0),
+                fits_card("FOCALLEN", 24.0),
+                fits_card("XPIXSZ", 3.76),
+            ];
+            write_fits(&p, &LinearImage::new_zeroed(8, 8), 1.0, &extra).unwrap();
+            read_frame_meta(&p).unwrap()
+        })
+        .collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(metas[0].datetime_original.as_deref(), Some("2026:12:19 21:00:05"));
+    assert_eq!((metas[0].iso, metas[0].model.as_deref()), (None, Some("ZWO ASI2600MM")));
+    let o = resolve_optics(&metas[0], &OpticsOverride::default(), 6248, 4176).unwrap();
+    assert!((o.focal_length_mm - 24.0).abs() < 1e-4 && (o.pixel_pitch_um - 3.76).abs() < 1e-4);
+    let huge = dir.join("huge.fits");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_fits(&huge, &LinearImage::new_zeroed(8, 8), 1.0, &[fits_card("FOCALLEN", 1e40)]).unwrap();
+    assert_eq!(read_frame_meta(&huge).unwrap().focal_length_mm, None);
+    let _ = std::fs::remove_dir_all(&dir);
+    let ev = relative_ev(&metas);
+    assert!((ev[1].unwrap() - 2.0).abs() < 1e-5, "shutter time alone gives the ramp: {ev:?}");
+}
+
+/// Gamma and watermark do not touch FITS output; output EV does.
+#[test]
+fn fits_output_is_linear_without_watermark() {
+    use tlstack_core::{save_image_with_watermark, LoadedWatermark, WatermarkConfig};
+    let dir = fits_test_dir("linear");
+    let mut img = LinearImage::new_zeroed(64, 48);
+    img.data.iter_mut().enumerate().for_each(|(i, v)| *v = (i * 3) as u16);
+    let logo = dir.join("logo.png");
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255])).save(&logo).unwrap();
+    let wm = LoadedWatermark::load_from_path(&logo).unwrap();
+    let cfg = WatermarkConfig { enabled: true, image_path: Some(logo), ..Default::default() };
+    let p = dir.join("o.fits");
+    let read = |ev: f32| {
+        save_image_with_watermark(&img, &p, OutputFormat::Fits32, OutputGamma::Srgb, ev, Some((&wm, &cfg))).unwrap();
+        let DecodedFrame::LinearRgb(back) = tlstack_core::decode_frame(&p, InputColorSpace::Srgb).unwrap() else {
+            panic!("RGB expected")
+        };
+        back.data
+    };
+    assert_eq!(read(0.0), img.data);
+    assert!(read(1.0).iter().zip(&img.data).all(|(&a, &b)| a as u32 == (b as u32 * 2).min(65535)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A FITS sequence solves from its own header, and the output carries the solution.
+/// With `TLSTACK_KEEP_FITS=<folder>` one output stays there for a check with other software.
+#[test]
+fn fits_sequence_solves_and_writes_wcs() {
+    use tlstack_core::fits::{read_fits_header, write_fits};
+    use tlstack_core::platesolve::{vector_to_radec, SolveCamera};
+    let (dir, paths, _) = plate_solve_sequence("fits", &[], None);
+    let mut fits = Vec::new();
+    for (k, p) in paths.iter().take(4).enumerate() {
+        let DecodedFrame::LinearRgb(img) = tlstack_core::decode_frame(p, InputColorSpace::Linear).unwrap() else {
+            panic!("RGB expected")
+        };
+        let extra = [
+            fits_text("DATE-OBS", &format!("2026-12-19T21:{:02}:{:02}", k / 2, k % 2 * 30)),
+            fits_card("FOCALLEN", 5.0),
+            fits_card("XPIXSZ", 5.0),
+        ];
+        let out = dir.join(format!("light_{k}.fits"));
+        write_fits(&out, &img, 1.0, &extra).unwrap();
+        fits.push(out);
+    }
+    let mut cfg = plate_solve_test_config();
+    cfg.plate_solve.as_mut().unwrap().optics = Default::default();
+    cfg.output_format = OutputFormat::Fits32;
+    cfg.orientation = tlstack_core::Orientation::from_degrees_and_flips(90, false, false);
+    let report = process_sequence(&fits, &dir.join("out"), None, &[], &[], &cfg, None, |_| {}).unwrap();
+    assert_eq!(report.plate_solutions.len(), 2);
+    for (ws, out) in report.plate_solutions.iter().zip(&report.output_paths) {
+        let sol = ws.result.as_ref().expect("window solves from the header optics");
+        assert_eq!(sol.hinted, ws.output_index > 0, "DATE-OBS feeds the hint");
+        let h = read_fits_header(out).unwrap();
+        assert_eq!(h.get_str("CTYPE1"), Some("RA---TAN"));
+        assert_eq!((h.get_i64("NAXIS1"), h.get_i64("NAXIS2")), (Some(800), Some(1200)));
+        assert!((h.get_f64("CRVAL2").unwrap() - sol.center_dec_deg).abs() < 0.5);
+    }
+    if let Ok(keep) = std::env::var("TLSTACK_KEEP_FITS") {
+        let sol = report.plate_solutions[0].result.as_ref().unwrap();
+        let cam = SolveCamera { width: 1200, height: 800, focal_px: sol.focal_px, k1: 0.0, pp_shift: sol.pp_shift_px };
+        // Sky positions of saved pixels (x right, y down), straight from the camera model.
+        let truth: Vec<_> = [(0u32, 0u32), (799, 0), (0, 1199), (799, 1199), (200, 900)]
+            .iter()
+            .map(|&(x, y)| {
+                let (sx, sy) = cfg.orientation.dst_to_src_px(x, y, 1200, 800);
+                let v = sol.rotation_matrix() * nalgebra::Vector3::from(cam.ray(sx as f64, sy as f64));
+                let (ra, dec) = vector_to_radec(v.into());
+                (x, y, ra, dec)
+            })
+            .collect();
+        std::fs::copy(&report.output_paths[0], std::path::Path::new(&keep).join("wcs.fits")).unwrap();
+        std::fs::write(std::path::Path::new(&keep).join("wcs.json"), serde_json::to_string(&truth).unwrap()).unwrap();
+        cfg.output_format = OutputFormat::Tiff16;
+        cfg.output_gamma = OutputGamma::Linear;
+        let tif = process_sequence(&fits, &dir.join("tif"), None, &[], &[], &cfg, None, |_| {}).unwrap();
+        std::fs::copy(&tif.output_paths[0], std::path::Path::new(&keep).join("wcs.tif")).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

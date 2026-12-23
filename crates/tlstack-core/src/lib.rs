@@ -11,6 +11,7 @@ pub mod demosaic;
 pub mod error;
 pub mod develop;
 pub mod exif;
+pub mod fits;
 pub mod flicker;
 mod frame_store;
 pub mod gpu;
