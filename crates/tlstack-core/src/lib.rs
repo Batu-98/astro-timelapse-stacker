@@ -27,6 +27,7 @@ pub mod npy;
 pub mod pipeline;
 pub mod platesolve;
 pub mod preset;
+pub mod rc_astro;
 pub mod sidecar;
 pub mod single_image;
 mod single_stack;
@@ -97,6 +98,7 @@ pub use pipeline::{
     ProgressUpdate, RunReport, StackConfig, StageTimings, VideoExportConfig, WindowSolve, WindowStarColor,
 };
 pub use preset::{LoadedPresetFile, OutputMode, PresetStackMode, StackPreset};
+pub use rc_astro::{find_rc_astro, probe_rc_astro, RcAstro, RcAstroInfo, RcAstroSettings};
 pub use sidecar::{
     import_xmp_sequence, parse_xmp, read_xmp, sidecar_path_for_dir, xmp_sidecar_for, Sidecar,
     XmpImport, XmpSettings, SIDECAR_FILE_NAME,

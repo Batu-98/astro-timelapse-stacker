@@ -40,6 +40,10 @@ pub(crate) enum WorkerMsg {
         gen: u64,
         status: crate::actions::CatalogStatus,
     },
+    RcAstroChecked {
+        gen: u64,
+        status: crate::actions::RcAstroStatus,
+    },
     CatalogProgress(tlstack_core::catalog_download::DownloadProgress),
     CatalogDownloaded(Result<PathBuf, String>),
     MaskProgress {
@@ -162,6 +166,7 @@ impl TlStackApp {
                     self.current_image = Some(res.reference_image);
                     self.current_image_gen = self.current_image_gen.wrapping_add(1);
                     self.stacked_preview = Some(res.stacked_image);
+                    self.preview_rc_astro = self.preview_rc_astro_pending;
                     self.star_color_refs = res.star_color_refs;
                     self.stacked_preview_gen = self.stacked_preview_gen.wrapping_add(1);
                     self.preview_stars = res.reference_stars;
@@ -442,6 +447,7 @@ impl TlStackApp {
                 WorkerMsg::CatalogChecked { gen, status } => {
                     self.handle_catalog_checked(gen, status);
                 }
+                WorkerMsg::RcAstroChecked { gen, status } => self.handle_rc_astro_checked(gen, status),
                 WorkerMsg::CatalogProgress(progress) => {
                     self.handle_catalog_progress(progress);
                 }
@@ -462,6 +468,7 @@ impl TlStackApp {
             || self.is_previewing
             || self.is_batch_running
             || self.catalog_busy()
+            || matches!(self.rc_astro_status, crate::actions::RcAstroStatus::Checking)
             || self.mask_search.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));

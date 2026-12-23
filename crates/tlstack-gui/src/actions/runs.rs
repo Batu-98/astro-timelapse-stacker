@@ -222,6 +222,7 @@ impl TlStackApp {
         let session_id = self.session_id;
         let mask = self.sky_mask.clone();
         let cfg = self.build_effective_config();
+        self.preview_rc_astro_pending = self.rc_astro_in_use();
         let (dark_cached, flat_cached, darks, flats) = self.resolve_cached_masters(cfg.input_color);
         let tx = self.tx.clone();
 
@@ -512,6 +513,7 @@ impl TlStackApp {
                     let mut cfg = preset.to_stack_config(Some(&output_dir));
                     cfg.compute = self.compute;
                     cfg.plate_solve = self.star_color_solve_config();
+                    cfg.rc_astro_exe = self.rc_astro_program();
                     self.warn_about_missing_catalog(&cfg);
                     allow_parts_in_queue(&mut cfg);
                     // A folder with its own sidecar is developed with it; any other folder

@@ -1,6 +1,7 @@
 use crate::prelude::*;
 use crate::ui::icons::ph;
 use crate::ui::widgets::*;
+use tlstack_core::RcAstroSettings;
 
 impl TlStackApp {
     /// `Astro Settings` card: every option is an independent ON/OFF switch.
@@ -125,12 +126,74 @@ impl TlStackApp {
             );
         }
 
+        if self.rc_astro_on {
+            self.rc_astro_rows(ui);
+        }
+
         if self.cfg.astro != before {
             self.schedule_preview_refresh();
         }
         if self.cfg.astro.is_active() && self.stacked_preview.is_none() {
             ui.add_space(4.0);
             info_box(ui, ph::INFO, "Run Preview Window to see these on the stacked frame.");
+        }
+    }
+
+    /// The user's own BlurXTerminator and NoiseXTerminator; shown while they are allowed in
+    /// Program Settings.
+    fn rc_astro_rows(&mut self, ui: &mut egui::Ui) {
+        sub_header(ui, "RC Astro");
+        let (bxt_ok, nxt_ok) = self.rc_astro_status.licences();
+        let no_mask = self.astro_mask().is_none();
+        let rc = &mut self.cfg.rc_astro;
+        // A tool that is already on (from a preset) can always be turned off.
+        ui.add_enabled_ui(bxt_ok || rc.bxt_enabled, |ui| {
+            toggle_row(ui, "BlurXTerminator", &mut rc.bxt_enabled)
+                .on_hover_text("Makes stars small and round, also in the corners of the picture. Changes the sky only")
+                .on_disabled_hover_text("Not licensed on this computer");
+        });
+        if rc.bxt_enabled {
+            slider_row(
+                ui,
+                "Sharpen",
+                &mut rc.bxt_sharpen,
+                0.0..=RcAstroSettings::MAX_SHARPEN,
+                "",
+                Some("For stars and fine detail alike; 0 only corrects star shapes"),
+            );
+            if no_mask {
+                info_box(
+                    ui,
+                    ph::INFO,
+                    "Without a sky mask the ground is sharpened too, and a bright line can show along the ridge.",
+                );
+            }
+        }
+        ui.add_enabled_ui(nxt_ok || rc.nxt_enabled, |ui| {
+            toggle_row(ui, "NoiseXTerminator", &mut rc.nxt_enabled)
+                .on_hover_text("Removes noise from the whole picture, sky and ground")
+                .on_disabled_hover_text("Not licensed on this computer");
+        });
+        if rc.nxt_enabled {
+            slider_row(ui, "Denoise", &mut rc.nxt_denoise, 0.0..=1.0, "", Some("Brightness noise"));
+            slider_row(ui, "Colour denoise", &mut rc.nxt_color, 0.0..=1.0, "", Some("Colour noise"));
+        }
+        for (on, licensed, name) in
+            [(rc.bxt_enabled, bxt_ok, "BlurXTerminator"), (rc.nxt_enabled, nxt_ok, "NoiseXTerminator")]
+        {
+            if on && !licensed {
+                info_box(ui, ph::WARNING, format!("{name} is not licensed on this computer. A run would stop."));
+            }
+        }
+        if rc.is_active() {
+            info_box(
+                ui,
+                ph::INFO,
+                "Slow: 10 to 20 s for each tool per 24 MP frame on a fast GPU.",
+            );
+        }
+        if self.rc_astro_preview_outdated() {
+            info_box(ui, ph::INFO, "RC Astro settings changed: run Preview Window again to see them.");
         }
     }
 }

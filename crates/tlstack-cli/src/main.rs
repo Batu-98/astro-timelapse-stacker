@@ -14,16 +14,79 @@ use tlstack_core::platesolve::{
 };
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 use tlstack_core::{
-    count_exif_steps, decode_frame, discover_frames_in_dir, import_xmp_sequence,
+    count_exif_steps, decode_frame, discover_frames_in_dir, find_rc_astro, import_xmp_sequence,
     load_watermark_preset, process_sequence, read_frame_meta, read_sequence_meta, relative_ev,
     resolve_optics, save_image, ComputeMode, DecodedFrame, DevelopConfig, EdgeHandling, FrameMeta,
     GroundMode, InputColorSpace, LinearImage, MeteorCoordMode, MeteorExportConfig,
     MeteorSensitivity, OpticsOverride, Orientation, OutputFormat, OutputGamma, PassthroughMode,
-    PerformanceProfile, PlateSolveConfig, PresetStackMode, Sidecar, SkyMask, StackPreset,
+    PerformanceProfile, PlateSolveConfig, PresetStackMode, RcAstroSettings, Sidecar, SkyMask, StackPreset,
     StarColorMode, TlError,
     VideoAspect, VideoCodec, VideoExportConfig, VideoFitMode, VideoQuality, VideoResolution,
     WatermarkAnchor, WindowSolve, WindowStarColor,
 };
+
+/// RC Astro options of `stack`. Only these flags start the tools, never a preset alone.
+#[derive(clap::Args, Clone, Debug, Default)]
+struct RcAstroArgs {
+    /// Sharpen the sky of each stacked frame with your own BlurXTerminator, 0.0..0.7
+    /// (default: 0.25; 0 only corrects star shapes)
+    #[arg(long, value_name = "SHARPEN", num_args = 0..=1)]
+    bxt: Option<Option<f32>>,
+    /// Denoise each stacked frame with your own NoiseXTerminator, 0.0..1.0 (default: 0.6)
+    #[arg(long, value_name = "DENOISE", num_args = 0..=1)]
+    nxt: Option<Option<f32>>,
+    /// Colour denoise strength for --nxt, 0.0..1.0 (default: 0.9)
+    #[arg(long, value_name = "V", requires = "nxt")]
+    nxt_color: Option<f32>,
+    /// The rc-astro program, when it is neither on PATH nor in its default folder
+    #[arg(long, value_name = "PATH")]
+    rc_astro: Option<PathBuf>,
+}
+
+impl RcAstroArgs {
+    fn wanted(&self) -> bool {
+        self.bxt.is_some() || self.nxt.is_some()
+    }
+
+    /// Strengths missing on the command line come from the preset. Returns the tools that only
+    /// the preset asks for; they do not run.
+    fn apply_to(&self, s: &mut RcAstroSettings) -> Vec<&'static str> {
+        let mut left_out = Vec::new();
+        if s.bxt_enabled && self.bxt.is_none() {
+            left_out.push("BlurXTerminator (--bxt)");
+        }
+        if s.nxt_enabled && self.nxt.is_none() {
+            left_out.push("NoiseXTerminator (--nxt)");
+        }
+        if self.wanted() {
+            s.bxt_enabled = self.bxt.is_some();
+            s.nxt_enabled = self.nxt.is_some();
+        }
+        if let Some(v) = self.bxt.flatten() {
+            s.bxt_sharpen = v.clamp(0.0, RcAstroSettings::MAX_SHARPEN);
+        }
+        if let Some(v) = self.nxt.flatten() {
+            s.nxt_denoise = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.nxt_color {
+            s.nxt_color = v.clamp(0.0, 1.0);
+        }
+        left_out
+    }
+
+    fn program(&self) -> tlstack_core::Result<Option<PathBuf>> {
+        if !self.wanted() {
+            return Ok(None);
+        }
+        let found = match &self.rc_astro {
+            Some(path) => path.is_file().then(|| path.clone()),
+            None => find_rc_astro(None),
+        };
+        found.map(Some).ok_or_else(|| {
+            TlError::RcAstro("the rc-astro program was not found; give its path with --rc-astro".into())
+        })
+    }
+}
 
 /// Develop stage options of `stack`. Any `--dev-*` value switches the stage on.
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -390,6 +453,9 @@ enum Commands {
         /// Manual pixel pitch in micrometres for plate solving (cameras missing from the sensor table)
         #[arg(long)]
         pixel_pitch: Option<f32>,
+
+        #[command(flatten)]
+        rc: RcAstroArgs,
 
         #[command(flatten)]
         dev: DevelopArgs,
@@ -1132,6 +1198,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
             catalog,
             focal_length,
             pixel_pitch,
+            rc,
             dev,
         } => {
             let mut active_preset = match preset {
@@ -1369,6 +1436,9 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 active_preset.astro.chroma_denoise_enabled = true;
                 active_preset.astro.chroma_denoise_strength = v.clamp(0.0, 1.0);
             }
+            for tool in rc.apply_to(&mut active_preset.rc_astro) {
+                println!("RC Astro: the preset asks for {tool}; left out without its option");
+            }
 
             dev.apply_to(&mut active_preset.develop);
             if dev.holy_grail {
@@ -1497,6 +1567,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 };
                 println!("Saved sidecar to {}", side.save_for_dir(&input)?.display());
             }
+            cfg.rc_astro_exe = rc.program()?;
             let photometric = cfg.astro.wants_plate_solution();
             let solve_options = catalog.is_some() || focal_length.is_some() || pixel_pitch.is_some();
             check_solve_options(plate_solve || photometric, solve_options)?;
@@ -1616,6 +1687,9 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     t.flicker_measure_secs, t.astro_secs
                 );
             }
+            if t.rc_astro_secs > 0.0 {
+                println!("         RC Astro={:.2}s", t.rc_astro_secs);
+            }
             if t.develop_secs > 0.0 || t.masks_secs > 0.0 {
                 println!("         develop={:.2}s, masks={:.2}s", t.develop_secs, t.masks_secs);
             }
@@ -1694,6 +1768,41 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
 mod tests {
     use super::*;
     use tlstack_core::platesolve::SolveFailure;
+
+    fn rc_args(args: &[&str]) -> Result<RcAstroArgs, clap::Error> {
+        let base = ["tlstack", "stack", "-i", "in"];
+        let tail = ["-o", "out"];
+        match Cli::try_parse_from(base.iter().chain(args).chain(&tail))?.command {
+            Commands::Stack { rc, .. } => Ok(rc),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn rc_astro_flags_choose_the_tools() {
+        let resolve = |args: &[&str], mut s: RcAstroSettings| {
+            let left_out = rc_args(args).unwrap().apply_to(&mut s).len();
+            (s, left_out)
+        };
+        let off = RcAstroSettings::default();
+        assert_eq!(resolve(&[], off), (off, 0));
+        assert!(rc_args(&[]).unwrap().program().unwrap().is_none(), "nothing is looked for");
+
+        let (s, _) = resolve(&["--bxt"], off);
+        assert_eq!((s.bxt_enabled, s.bxt_sharpen, s.nxt_enabled), (true, 0.25, false));
+        let (s, _) = resolve(&["--bxt", "0", "--nxt", "0.5", "--nxt-color", "3"], off);
+        assert_eq!((s.bxt_enabled, s.bxt_sharpen), (true, 0.0));
+        assert_eq!((s.nxt_enabled, s.nxt_denoise, s.nxt_color), (true, 0.5, 1.0));
+        assert!(rc_args(&["--nxt-color", "0.5"]).is_err(), "needs --nxt");
+
+        let preset = RcAstroSettings { bxt_enabled: true, nxt_enabled: true, nxt_denoise: 0.3, ..off };
+        assert_eq!(resolve(&[], preset), (preset, 2), "a preset alone starts nothing");
+        let (s, left_out) = resolve(&["--nxt"], preset);
+        assert_eq!((s.bxt_enabled, s.nxt_enabled, s.nxt_denoise, left_out), (false, true, 0.3, 1));
+
+        let missing = rc_args(&["--nxt", "--rc-astro", "no/such/file"]).unwrap();
+        assert!(missing.program().is_err());
+    }
 
     #[test]
     fn cli_parses_catalog_solve_and_stack_plate_solve() {

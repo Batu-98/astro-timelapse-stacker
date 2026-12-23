@@ -70,7 +70,7 @@ impl TlStackApp {
     }
 
     /// The sky mask the astro stage sees (none in all-sky mode), as in the export.
-    pub(super) fn astro_mask(&self) -> Option<&SkyMask> {
+    pub(crate) fn astro_mask(&self) -> Option<&SkyMask> {
         self.sky_mask
             .as_ref()
             .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky)

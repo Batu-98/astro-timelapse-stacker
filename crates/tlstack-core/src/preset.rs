@@ -1,5 +1,6 @@
 use crate::align::AlignConfig;
 use crate::astro::AstroConfig;
+use crate::rc_astro::RcAstroSettings;
 use crate::develop::DevelopConfig;
 use crate::keyframes::KeyframeConfig;
 use crate::flicker::FlickerConfig;
@@ -96,6 +97,8 @@ pub struct StackPreset {
     pub flicker: FlickerConfig,
     pub astro: AstroConfig,
     pub develop: DevelopConfig,
+    /// The program itself is a setting of the computer and not part of a preset.
+    pub rc_astro: RcAstroSettings,
     /// Spread metadata exposure steps into ramps (Holy Grail). Keyframes themselves belong
     /// to one sequence and live in its `.tlstack.xml` sidecar, not in a preset.
     pub exif_compensation: bool,
@@ -235,6 +238,7 @@ impl StackPreset {
             passthrough: cfg.passthrough,
             flicker: cfg.flicker,
             astro: cfg.astro,
+            rc_astro: cfg.rc_astro,
             develop: cfg.develop.clone(),
             exif_compensation: cfg.keyframes.exif_compensation,
             video_resolution,
@@ -363,6 +367,8 @@ impl StackPreset {
             // Mask layers belong to a sequence and live in its sidecar.
             masks: crate::masks::MaskStack::default(),
             plate_solve: None,
+            rc_astro: self.rc_astro,
+            rc_astro_exe: None,
         }
     }
 
@@ -486,6 +492,7 @@ mod tests {
         assert_eq!(old.output_mode, OutputMode::Timelapse);
         assert_eq!(old.single_image_filename, "stack_single");
         assert!(old.to_stack_config(None).single_image.is_none());
+        assert!(!old.rc_astro.is_active() && old.to_stack_config(None).rc_astro_exe.is_none());
     }
 
     #[test]
@@ -495,6 +502,7 @@ mod tests {
             single_image_filename: "milky way.tif".into(),
             enable_video: true,
             video_resolution: VideoResolution::Custom { width: 640, height: 480 },
+            rc_astro: RcAstroSettings { nxt_enabled: true, nxt_denoise: 0.4, ..Default::default() },
             ..Default::default()
         };
         let toml = preset.to_toml_string().unwrap();

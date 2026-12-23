@@ -4,6 +4,7 @@
 mod auto_mask;
 mod catalog;
 mod preview;
+mod rc_astro;
 mod runs;
 mod sidecar;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod tests;
 
 pub(crate) use auto_mask::MaskSearch;
 pub(crate) use catalog::CatalogStatus;
+pub(crate) use rc_astro::RcAstroStatus;
 
 use crate::prelude::*;
 
@@ -34,6 +36,7 @@ impl TlStackApp {
         cfg.keyframes = self.cfg.keyframes.clone();
         cfg.masks = self.cfg.masks.clone();
         cfg.plate_solve = self.star_color_solve_config();
+        cfg.rc_astro_exe = self.rc_astro_program();
         if let Some(single) = &mut cfg.single_image {
             single.ref_index = self.reference_enabled_pos();
         }
@@ -146,6 +149,7 @@ impl TlStackApp {
     /// only when those fields were explicitly present in the file.
     pub(crate) fn apply_loaded_preset_file(&mut self, loaded: &LoadedPresetFile) {
         self.apply_stack_preset(&loaded.preset);
+        self.note_rc_astro_left_out();
         if loaded.has_orientation {
             self.cfg.orientation = loaded.preset.orientation;
             self.mask_tex_dirty = true;
@@ -340,6 +344,8 @@ impl TlStackApp {
             watermark: self.cfg.watermark.clone(),
             catalog_path: self.catalog_path.clone(),
             catalog_licence_accepted: self.catalog_licence_accepted,
+            rc_astro_on: self.rc_astro_on,
+            rc_astro_path: self.rc_astro_path.clone(),
         }
     }
 

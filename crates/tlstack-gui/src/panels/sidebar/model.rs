@@ -96,6 +96,7 @@ impl TlStackApp {
             },
             Section::Astro => {
                 let a = &self.cfg.astro;
+                let rc = self.rc_astro_in_use();
                 let parts: Vec<&str> = [
                     (self.cfg.flicker.is_active(), "Anti-flicker"),
                     (a.star_saturation_enabled, "Saturation"),
@@ -103,6 +104,8 @@ impl TlStackApp {
                     (a.star_reduction_enabled, "Reduction"),
                     (a.color_calibration_enabled, "Colour"),
                     (a.chroma_denoise_enabled, "Denoise"),
+                    (rc.bxt_enabled, "BXT"),
+                    (rc.nxt_enabled, "NXT"),
                 ]
                 .into_iter()
                 .filter_map(|(on, name)| on.then_some(name))

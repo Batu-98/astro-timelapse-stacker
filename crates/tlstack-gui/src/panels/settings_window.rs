@@ -2,7 +2,7 @@
 //! Controls Compute Backend (CPU / GPU / Auto), CPU performance profile, manual thread override,
 //! and Proxy StageCache limits.
 
-use crate::actions::CatalogStatus;
+use crate::actions::{CatalogStatus, RcAstroStatus};
 use crate::prelude::*;
 use crate::ui::icons::ph;
 use crate::ui::theme::palette;
@@ -37,12 +37,19 @@ impl TlStackApp {
         let mut recheck_catalog = false;
         let mut request_download = false;
         let mut cancel_download = false;
+        let mut pick_rc_astro = false;
+        let mut recheck_rc_astro = false;
         let total_cores = ComputeSettings::available_cores();
+        let max_height = (ctx.screen_rect().height() - 80.0).max(200.0);
         egui::Window::new(format!("{}  Program Settings", ph::GEAR))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(380.0)
+            // Taller than a small screen: scroll, so that Close stays in reach.
+            .default_height(max_height)
+            .max_height(max_height)
+            .vscroll(true)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 let p = palette(ui.visuals());
@@ -298,12 +305,56 @@ impl TlStackApp {
                     }
                 });
 
+                ui.add_space(6.0);
+                sub_header(ui, "RC Astro");
+                if toggle_row(ui, "Use RC Astro", &mut self.rc_astro_on)
+                    .on_hover_text(
+                        "Shows BlurXTerminator and NoiseXTerminator in Astro Settings. They run through RC Astro's own command line tool, which you install and license yourself. RC Astro is a separate commercial product",
+                    )
+                    .changed()
+                {
+                    recheck_rc_astro = true;
+                }
+                if self.rc_astro_on {
+                    let (text, color) = match &self.rc_astro_status {
+                        RcAstroStatus::Unknown | RcAstroStatus::Checking => ("Checking…".to_string(), p.faint),
+                        RcAstroStatus::Ready(info) => {
+                            let state = |ok: bool| if ok { "licensed" } else { "not licensed" };
+                            (
+                                format!(
+                                    "Version {} · BlurXTerminator {} · NoiseXTerminator {}",
+                                    info.version,
+                                    state(info.bxt),
+                                    state(info.nxt)
+                                ),
+                                if info.bxt || info.nxt { p.muted } else { p.warn },
+                            )
+                        }
+                        RcAstroStatus::Failed(e) => (e.clone(), p.warn),
+                    };
+                    ui.label(RichText::new(text).small().color(color));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Browse…").clicked() {
+                            pick_rc_astro = true;
+                        }
+                        if self.rc_astro_path.is_some() && ui.button("Find automatically").clicked() {
+                            self.rc_astro_path = None;
+                            recheck_rc_astro = true;
+                        }
+                        if ui.button("Check again").clicked() {
+                            recheck_rc_astro = true;
+                        }
+                    });
+                }
+
                 ui.add_space(8.0);
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Reset to Defaults").clicked() {
                         self.compute = ComputeSettings::default();
                         self.mask_overlay = MaskOverlayStyle::default();
+                        self.rc_astro_on = false;
+                        recheck_rc_astro = true;
                         self.mask_tex_dirty = true;
                         self.stage_cache.set_budget_mb(self.compute.effective_cache_budget_mb());
                         self.stage_cache.clear();
@@ -322,6 +373,19 @@ impl TlStackApp {
                 self.catalog_path = Some(dir);
                 self.start_catalog_check();
             }
+        }
+        if pick_rc_astro {
+            let mut dialog = rfd::FileDialog::new();
+            if cfg!(windows) {
+                dialog = dialog.add_filter("rc-astro", &["exe"]);
+            }
+            if let Some(path) = dialog.pick_file() {
+                self.rc_astro_path = Some(path);
+                recheck_rc_astro = true;
+            }
+        }
+        if recheck_rc_astro {
+            self.start_rc_astro_check();
         }
         if use_default_catalog {
             self.catalog_path = None;

@@ -48,6 +48,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 
 ### Astro Processing, Develop, Holy Grail & Masks
 - **Astro Settings**: Independent ON/OFF toggles for ramp-preserving **Anti-Flicker**, **Star Masking & Saturation**, classical PSF **Star Shape Correction** (rounds elongated corner stars without hallucinating stars), halo-preserving **Star Reduction**, **Star Color Calibration** (catalog-free, or photometric against Gaia star colours), and star-protected **Chroma Denoise**.
+- **RC Astro (optional)**: Runs your own licensed **BlurXTerminator** and **NoiseXTerminator** on every stacked frame. Off by default; see [RC Astro](#rc-astro-optional).
 - **Standalone Develop & Tone Curves**: Global adjustments (`Temp`, `Tint`, `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, `Blacks`, `Texture`, `Clarity`, `Deblur`, `Vibrance`, `Saturation`) plus RGB/channel Tone Curves (monotone cubic Hermite spline + 16-bit LUT).
 - **Holy Grail Keyframes & Sidecars**: Automatic EXIF exposure-step compensation (`ISO` / shutter / aperture jumps) + cubic keyframe interpolation, persisted in non-destructive `sequence.tlstack.xml` sidecars alongside **read-only** Lightroom/ACR `.xmp` import (`--import-xmp`, never modifies source files).
 - **Streamlined Layered Masks**: Non-destructive local adjustments (`Exposure`, `Contrast`, `WB / Tint`, `Saturation`, `Opacity`, proportional `Feather`, `Invert`) across 4 mask types — `Radial Gradient` (interactive canvas handles), `Brush Mask` (with eraser and undo/redo), `Auto Sky`, and `Foreground` — saved in `.tlstack.xml`.
@@ -215,6 +216,20 @@ tlstack stack --input ./raw_night --output ./night_out --window 5 --star-color p
 ```
 
 In the GUI this is **Astro Settings ▸ Star colour calibration ▸ Gaia catalog**. Only star light changes; sky and ground stay as they are. The expected colours are black-body colours, not the spectral response of your camera, so this corrects the overall cast and does not calibrate each star.
+
+### RC Astro (optional)
+
+If you own RC Astro's [BlurXTerminator or NoiseXTerminator](https://www.rc-astro.com/), they can run on every stacked frame. Install RC Astro's command line tool, activate your licence there, then switch on **Settings ▸ RC Astro** and choose the tools in **Astro Settings**. On the command line:
+
+```bash
+tlstack stack --input ./raw_night --output ./night_out --window 5 --mask sky.png --bxt 0.25 --nxt 0.6
+```
+
+- BlurXTerminator makes stars small and round and changes only the sky, so use a sky mask. Without one it also sharpens the ground and can draw a bright line along the ridge. It can turn some noise into very faint points, mostly in the Milky Way.
+- NoiseXTerminator cleans the whole frame.
+- Both together took about 25 s per 24 MP frame on an RTX 4070, so 500 frames need about 3.5 hours.
+
+RC Astro is a separate commercial product. Nothing of it is included or downloaded here, and this project is not affiliated with RC Astro.
 
 ### GUI Keyboard Shortcuts
 

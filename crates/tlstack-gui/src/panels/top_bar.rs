@@ -57,6 +57,7 @@ impl TlStackApp {
                     });
                 if let Some(preset) = picked {
                     self.apply_stack_preset(&preset);
+                    self.note_rc_astro_left_out();
                     self.notify(ToastKind::Success, format!("Applied preset: {}", preset.name));
                 }
                 if self.preset_is_modified() {

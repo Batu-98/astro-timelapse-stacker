@@ -80,6 +80,12 @@ pub(crate) struct PersistedGuiState {
     /// Whether the user accepted the star catalog data licence dialog.
     #[serde(default)]
     pub(crate) catalog_licence_accepted: bool,
+    /// Allow the user's own RC Astro tools. Off by default, also when they are installed.
+    #[serde(default)]
+    pub(crate) rc_astro_on: bool,
+    /// User-chosen `rc-astro` program (`None` = automatic lookup).
+    #[serde(default)]
+    pub(crate) rc_astro_path: Option<PathBuf>,
 }
 
 impl Default for PersistedGuiState {
@@ -109,6 +115,8 @@ impl Default for PersistedGuiState {
             watermark: WatermarkConfig::default(),
             catalog_path: None,
             catalog_licence_accepted: false,
+            rc_astro_on: false,
+            rc_astro_path: None,
         }
     }
 }

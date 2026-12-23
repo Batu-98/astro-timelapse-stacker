@@ -29,3 +29,8 @@ ureq = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 bytemuck = { workspace = true, optional = true }
+
+# Its own main: the test program also plays the part of the `rc-astro` tool.
+[[test]]
+name = "rc_astro"
+harness = false

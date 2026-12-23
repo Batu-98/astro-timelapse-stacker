@@ -32,6 +32,7 @@ use crate::platesolve::{
     detect_for_solve, focal_px, solve, wcs_cards, FocalSweep, PlateSolution, SolveFailure, SolveInput,
     SolveOptions,
 };
+use crate::rc_astro::{RcAstro, RcAstroSettings};
 use crate::single_image::{sanitize_stem, unique_output_path, SingleImageConfig};
 use crate::single_stack::{SingleStack, SingleStep};
 use crate::stack::{GroundMode, StackMode, StackParams};
@@ -433,6 +434,12 @@ pub struct StackConfig {
     /// Optional plate solving of each stacked window before the astro stage.
     #[serde(skip)]
     pub plate_solve: Option<PlateSolveConfig>,
+    /// BlurXTerminator and NoiseXTerminator on each stacked window, before the astro stage.
+    #[serde(default)]
+    pub rc_astro: RcAstroSettings,
+    /// The `rc-astro` program. Without it the tools stay off, whatever `rc_astro` says.
+    #[serde(skip)]
+    pub rc_astro_exe: Option<PathBuf>,
 }
 
 impl Default for StackConfig {
@@ -465,6 +472,8 @@ impl Default for StackConfig {
             keyframes: KeyframeConfig::default(),
             masks: MaskStack::default(),
             plate_solve: None,
+            rc_astro: RcAstroSettings::default(),
+            rc_astro_exe: None,
         }
     }
 }
@@ -476,6 +485,14 @@ impl StackConfig {
             || self.write_sequence
             || self.video_export.is_some()
             || self.meteor_export.is_some()
+    }
+
+    /// Check the RC Astro program and licences. `None` when no tool is to run.
+    fn open_rc_astro(&self) -> Result<Option<RcAstro>> {
+        match &self.rc_astro_exe {
+            Some(exe) if self.rc_astro.is_active() => RcAstro::open(exe, self.rc_astro).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// The settings a run over `frames` input frames really uses. A single image stack is one
@@ -527,6 +544,8 @@ pub struct StageTimings {
     /// Anti-flicker first pass (brightness measurement of every input frame).
     pub flicker_measure_secs: f64,
     pub plate_solve_secs: f64,
+    /// BlurXTerminator and NoiseXTerminator together.
+    pub rc_astro_secs: f64,
     pub astro_secs: f64,
     pub develop_secs: f64,
     /// Layered local adjustments (included separately from `develop_secs`).
@@ -841,6 +860,8 @@ pub fn process_sequence_with_masters(
     } else {
         cfg.windows(input_frames.len())?
     };
+
+    let rc_astro = if is_meteor_only { None } else { cfg.open_rc_astro()? };
 
     if cfg.write_sequence {
         std::fs::create_dir_all(output_dir)?;
@@ -1346,6 +1367,20 @@ pub fn process_sequence_with_masters(
                 }
                 plate_solutions.push(solved);
                 timings.plate_solve_secs += t_ps.elapsed().as_secs_f64();
+            }
+
+            // RC Astro: on linear data, and before the star tools so that they measure the
+            // cleaned picture. Meteor scan and plate solving have used the plain stack.
+            if let Some(rc) = &rc_astro {
+                let t_rc = Instant::now();
+                install_or_run(worker_pool.as_ref(), || {
+                    rc.apply(&mut stacked, prepared_mask.as_ref(), passthrough, cancel.as_deref())
+                })
+                .map_err(|e| match e {
+                    TlError::RcAstro(m) => TlError::RcAstro(format!("{cur_name}: {m}")),
+                    other => other,
+                })?;
+                timings.rc_astro_secs += t_rc.elapsed().as_secs_f64();
             }
 
             // Astro stage: after the meteor scan (which compares against the plain stack),
@@ -1925,6 +1960,7 @@ fn preview_single_window_in_current_pool(
     let end = (start + cfg.window_size).min(input_frames.len());
     let start = end.saturating_sub(cfg.window_size);
     let ref_rel = center - start;
+    let rc_astro = cfg.open_rc_astro()?;
 
     // Same Holy Grail step compensation as the export, so the preview shows export brightness.
     let exif_gains = cfg
@@ -2019,7 +2055,7 @@ fn preview_single_window_in_current_pool(
         }
     }
 
-    let (stacked, stack_info) = stack_window_with_compute(
+    let (mut stacked, stack_info) = stack_window_with_compute(
         &aligned_imgs,
         &aligned_transforms,
         aligned_ref_rel,
@@ -2038,6 +2074,9 @@ fn preview_single_window_in_current_pool(
             .map(|sol| Arc::new(StarColorRefs::new(&sol, &ps.catalog, w, h)))
             .map_err(|e| e.reason)
     });
+    if let Some(rc) = &rc_astro {
+        rc.apply(&mut stacked, prepared_mask.as_ref(), passthrough, None)?;
+    }
 
     Ok(PreviewResult {
         reference_image,

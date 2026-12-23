@@ -53,6 +53,9 @@ pub enum TlError {
 
     #[error("FFmpeg error: {0}")]
     Ffmpeg(String),
+
+    #[error("RC Astro: {0}")]
+    RcAstro(String),
 }
 
 pub type Result<T> = std::result::Result<T, TlError>;

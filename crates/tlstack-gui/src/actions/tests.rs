@@ -1482,3 +1482,92 @@ fn gamma_and_watermark_are_off_only_when_everything_is_fits() {
     app.enable_video = true;
     assert!(!app.fits_only_output(), "video still uses both");
 }
+
+/// A program that cannot exist, so that no test starts an installed RC Astro.
+fn no_rc_astro() -> PathBuf {
+    std::env::temp_dir().join("tlstack_no_such_rc_astro")
+}
+
+#[test]
+fn rc_astro_is_off_until_the_switch_is_on() {
+    let old: PersistedGuiState = serde_json::from_str(r#"{"show_mask_overlay":true}"#).unwrap();
+    assert!(!old.rc_astro_on && old.rc_astro_path.is_none() && !old.preset.rc_astro.is_active());
+
+    let mut app = TlStackApp::new_for_test();
+    app.rc_astro_path = Some(no_rc_astro());
+    app.start_rc_astro_check();
+    assert!(matches!(app.rc_astro_status, RcAstroStatus::Unknown), "nothing is looked for");
+    app.cfg.rc_astro.nxt_enabled = true;
+    assert!(app.build_effective_config().rc_astro_exe.is_none());
+    assert_eq!(app.section_summary(crate::panels::sidebar::Section::Astro), "Off");
+
+    app.rc_astro_on = true;
+    let cfg = app.build_effective_config();
+    assert!(cfg.rc_astro_exe.is_some(), "a missing program must stop the run, not be skipped");
+    assert!(cfg.rc_astro.nxt_enabled);
+    assert_eq!(app.section_summary(crate::panels::sidebar::Section::Astro), "NXT");
+
+    let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+    let mut restored = TlStackApp::new_for_test();
+    restored.restore_persisted(serde_json::from_str(&json).unwrap());
+    assert!(restored.rc_astro_on);
+    assert_eq!(restored.rc_astro_path, app.rc_astro_path);
+    assert_eq!(restored.cfg.rc_astro, app.cfg.rc_astro);
+}
+
+#[test]
+fn rc_astro_reaches_queued_folders() {
+    let dir = temp_frames_dir("rc_queue", &["a.png", "b.png", "c.png"]);
+    let mut app = TlStackApp::new_for_test();
+    app.cfg.rc_astro.bxt_enabled = true;
+    app.add_folders_to_queue(vec![dir.clone()]);
+    app.rc_astro_on = true;
+    app.rc_astro_path = Some(no_rc_astro());
+    app.add_folders_to_queue(vec![dir.clone()]);
+    let exe: Vec<bool> = app.batch_queue.iter().map(|j| j.cfg.rc_astro_exe.is_some()).collect();
+    assert_eq!(exe, [false, true]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn rc_astro_changes_make_the_preview_outdated() {
+    let mut app = TlStackApp::new_for_test();
+    app.rc_astro_on = true;
+    app.cfg.rc_astro.nxt_enabled = true;
+    assert!(!app.rc_astro_preview_outdated(), "there is no preview yet");
+    app.stacked_preview = Some(flat_image(10));
+    assert!(app.rc_astro_preview_outdated());
+    app.preview_rc_astro = app.rc_astro_in_use();
+    assert!(!app.rc_astro_preview_outdated());
+    app.cfg.rc_astro.bxt_sharpen = 0.5;
+    assert!(!app.rc_astro_preview_outdated(), "BXT is off, so its slider does not count");
+    app.cfg.rc_astro.nxt_denoise = 0.3;
+    assert!(app.rc_astro_preview_outdated());
+}
+
+#[test]
+fn a_preset_with_rc_astro_says_when_it_is_left_out() {
+    let mut preset = StackPreset::default();
+    preset.rc_astro.nxt_enabled = true;
+    let mut app = TlStackApp::new_for_test();
+    app.apply_stack_preset(&preset);
+    app.note_rc_astro_left_out();
+    assert!(app.toasts.visible().iter().any(|t| t.text.contains("RC Astro")));
+
+    let mut app = TlStackApp::new_for_test();
+    app.rc_astro_on = true;
+    app.apply_stack_preset(&preset);
+    app.note_rc_astro_left_out();
+    assert!(app.toasts.visible().is_empty());
+}
+
+#[test]
+fn only_the_latest_rc_astro_check_counts() {
+    let mut app = TlStackApp::new_for_test();
+    app.rc_astro_check_gen = 5;
+    app.handle_rc_astro_checked(4, RcAstroStatus::Failed("old".into()));
+    assert!(matches!(app.rc_astro_status, RcAstroStatus::Unknown));
+    let info = tlstack_core::RcAstroInfo { version: "2.7.0".into(), schema: 6, bxt: true, nxt: false };
+    app.handle_rc_astro_checked(5, RcAstroStatus::Ready(info));
+    assert_eq!(app.rc_astro_status.licences(), (true, false));
+}

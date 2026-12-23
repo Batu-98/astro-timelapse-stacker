@@ -15,7 +15,7 @@
 | Phase 4 | `v0.4.5` | Streamlined layered masks & classical PSF star shape correction | **Done** |
 | Phase 5 | `v0.5.0` | Profile-guided `wgpu` GPU acceleration | **Done** |
 | Phase 6 | `v0.6.0` | Bundled Gaia catalog, ray-based plate solving & photometric star color | **Done** |
-| Phase 7 | `v0.7.0` | Optional downloadable ONNX AI modules | **Planned** |
+| Phase 7 | `v0.7.0` | Optional RC Astro tools (NoiseXTerminator, BlurXTerminator) | **In progress** |
 
 ---
 
@@ -38,14 +38,14 @@ What sets **Astro Timelapse Stacker** apart:
 | **XMP Strategy** | First implement **read-only `.XMP` import** (`WB`, `Tint`, `Exposure`, `ToneCurve`) alongside our non-destructive `.tlstack.xml` format. Defer `.XMP` writing to a later stage. | Adobe `crs:*2012` sliders are image-adaptive and `.xmp` sidecars belong to raw files; writing directly over stack outputs causes mismatches. |
 | **Local Mask Simplicity** | Each local mask layer exposes only **4–5 core controls** (`Exposure`, `Contrast`, `WB/Tint`, `Saturation`) + `Feather`/`Invert`/`Opacity`. | Keeps both the UI and the develop engine clean, fast, and consistent. |
 | **Measurement-Driven GPU** | Validate GPU migration against a real 24 MP NEF profile first; move single-frame **`develop` / preview** to GPU first, and add tiled stacking only if profiling proves it is a bottleneck. GPU → CPU fallback notifies the user via a **warning Toast**. | If RAW decode/disk is the bottleneck, a stack shader helps little; 15 frames of 24 MP `f32` would need ~5–6 GB VRAM without tiling. |
-| **AI Modules** | `AI Star Shape` is out of scope (classical deterministic PSF only). `AI Auto Sky` and star-protected `AI Denoise` are added in the final phase as **external downloadable ONNX plugins** (`ort` feature flag). | Eliminates the risk of hallucinated stars and keeps the core binary compact. |
+| **AI Modules** | `AI Star Shape` is out of scope (classical deterministic PSF only). `AI Auto Sky` was dropped on 2026-12-23 because *Find sky* does the job without a model. Denoise and star sharpening run through the **RC Astro command line tool that the user installs and licenses**; no own model and no ONNX runtime. | Eliminates the risk of hallucinated stars and keeps the core binary compact. |
 
 ---
 
 ## 2. Target UI and Pipeline Architecture
 
 ### UI Layout (`crates/tlstack-gui`)
-- **Top Menu Bar (`panels/top_bar.rs`):** `File` · `View` · **`Settings`** *(Program Settings modal window: Performance profile `Eco/Balanced/Max`, RAM/Thread limits, Proxy resolution; Phase 5+ Compute mode / GPU selection; Phase 7+ AI models)* · `Help`
+- **Top Menu Bar (`panels/top_bar.rs`):** `File` · `View` · **`Settings`** *(Program Settings modal window: Performance profile `Eco/Balanced/Max`, RAM/Thread limits, Proxy resolution; Phase 5+ Compute mode / GPU selection; Phase 7+ RC Astro switch)* · `Help`
 - **Viewport Toolbar (`panels/viewport_toolbar.rs`):** `Auto` (debounced proxy toggle) · `Refresh` (full-resolution instant refresh) · `90° CCW` · `90° CW` · `Flip H` · `Flip V`
 - **Left Sidebar Accordion Cards (`panels/sidebar/model.rs`):**
   1. `Sequence & Calibration` *(existing)*
@@ -299,14 +299,16 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
 
 ---
 
-## 10. Phase 7 (`v0.7.0`) — Optional Downloadable ONNX AI Modules (Planned)
+## 10. Phase 7 (`v0.7.0`) — Optional RC Astro Tools (In Progress)
 
-**Focus:** Optional ONNX Runtime (`ort` feature) strictly for two high-value modules without bloating the core binary.
+**Focus:** NoiseXTerminator and BlurXTerminator on every stacked frame, without a new dependency. Design: `docs/superpowers/specs/2026-12-23-rc-astro-design.md`.
 
-### Scope (`Settings -> AI Models`)
-- Models are not bundled in the binary; managed as external SHA-256-verified `.onnx` files under the user config directory (`models/`). When absent, automatically falls back to classical deterministic algorithms (with a Toast notification).
-1. **AI Auto Sky & Foreground Segmentation (`ON/OFF`):** *(A first version without a model has shipped: "Find sky" uses what stays still over the sequence. A model is only worth adding for moving cameras or for sky between branches.)* Automatic masking across complex trees/city/mountain horizons + temporal mask smoothing across consecutive frames (optional static-tripod lock).
-2. **AI Denoise (`ON/OFF` + `Strength`):** Astro-tested model operating strictly under star-mask protection (cleans background without altering star cores).
+### Scope (`Settings -> RC Astro`, off by default)
+- The program calls the user's own `rc-astro` command line tool; nothing of it is bundled or downloaded. A missing program or licence stops the run with a message instead of silently leaving the tools out.
+1. ~~**AI Auto Sky & Foreground Segmentation**~~ — **dropped (2026-12-23):** *Find sky* (`v0.6.0`) finds the mask without a model and is good enough.
+2. **NoiseXTerminator (`ON/OFF`, denoise, colour denoise):** the whole frame.
+3. **BlurXTerminator (`ON/OFF`, sharpen):** the sky only, through the sky mask; skipped on starless frames.
+4. Tried and rejected: GraXpert (71-78 s per frame, smears rock texture) and DeepSNR (made for mono or drizzled data).
 
 ---
 
@@ -321,7 +323,7 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
 | Phase 3 | `quick-xml` | `.tlstack.xml` read/write + `.XMP` read | Lightweight, pure Rust |
 | Phase 5 | `wgpu` + `pollster` + `bytemuck` | Compute shaders (Vulkan/DX12/Metal) | Default-on `gpu` feature |
 | Phase 6 | `catalog/` (Gaia DR4 `G < 10` + Hipparcos supplement; AstroMosaic R8 builder) | Bundled wide-field star catalog + quad pattern index | ~12.5 MB separately licensed data component (CC BY-NC 3.0 IGO), manifest + SHA-256 |
-| Phase 7 | `ort` (ONNX Runtime) | Optional `AI Auto Sky` & `AI Denoise` | Optional `ai-onnx` feature + external `.onnx` |
+| Phase 7 | none | RC Astro runs as an external program | Installed and licensed by the user |
 
 ---
 
@@ -361,7 +363,7 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
 4. `[v0.4.5] Streamlined Layered Masks (4–5 local controls, Radial/Brush/Sky/Foreground) & Classical PSF Star Shape Correction`
 5. `[v0.5.0] Profile-Guided wgpu GPU Acceleration (Develop/Preview first, tiled stack if bottleneck) with Toast Fallback`
 6. `[v0.6.0] Bundled Gaia DR4 Catalog, Ray-Based Wide-Field Plate Solving (port of AstroMosaic R8) + WCS Propagation & Photometric Star Color`
-7. `[v0.7.0] Optional Downloadable ONNX AI Modules (AI Auto Sky & Star-Protected AI Denoise)`
+7. `[v0.7.0] Optional RC Astro Tools (NoiseXTerminator & BlurXTerminator)`
 
 ---
 
@@ -370,7 +372,7 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
 - **Zero Source File Mutation:** No preview, orientation, mask, sidecar, or watermark operation ever modifies original RAW/TIFF files on disk.
 - **Bounded RAM and VRAM Guarantee:** Batch export always stays in streaming mode; `StageCache` is strictly for proxy previews. GPU paths run tiled; every buffer is sized against the adapter's `max_buffer_size` / `max_storage_buffer_binding_size` limits before allocation, shrinking strips or falling back to CPU up front if exceeded.
 - **Backwards Compatibility (Reading and Behavior):** Existing `.toml` presets and saved GUI states (`#[serde(default)]`) must not break. Any change to default behavior (such as a new default compute backend) ships with a state migration and release note. CPU output remains bit-identical across versions; any intentional change documents the delta and reason in release notes.
-- **CPU Reference Path and Safe Fallback:** The CPU path is the canonical reference. Every alternative backend (GPU, future ONNX) maintains parity tests against CPU within defined tolerances. Fallback always runs on untouched input: an alternative backend writes its result only after all error checks pass cleanly.
+- **CPU Reference Path and Safe Fallback:** The CPU path is the canonical reference. Every alternative backend (GPU) maintains parity tests against CPU within defined tolerances. Fallback always runs on untouched input: an alternative backend writes its result only after all error checks pass cleanly.
 - **Graceful Degradation for Optional Components:** If GPU, star catalog, ASTAP, FFmpeg, or AI models are missing or corrupt, the user sees a clear warning (Toast / CLI message) and the workflow continues without crashing.
 - **Never Block the UI Thread:** GPU initialization, catalog loading, folder scanning, and similar work run on background threads; the UI never stalls beyond one frame.
 - **Acceptance on Real Data:** Synthetic tests verify correctness rules; real data (e.g., `tests/TL01`) proves acceptance. Matchers and solvers (plate solving, star matching) must also pass false-positive tests on randomized/shuffled inputs.
