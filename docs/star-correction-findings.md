@@ -53,7 +53,7 @@ Pieces of a star's wings repeat in every stack, so the check of new points canno
 6. Weakly corrected clipped stars changed too much: on the f/3.2 night the light of two stars fell by a third when their correction started, on 8 Aug others became 40% brighter in the centre. A correction of a given strength is now exactly that mix of the old and the fully corrected picture.
 7. The Moon or a lamp in the smeared part of the frame is left alone.
 
-**Speed** (Core i5-14600K, RTX 4070): 3.0 s more per frame (31 frames of TL02, 13,959 corrected stars each) and 43 s before the first frame. The whole run took 183 s against 40 s without the correction. The limit was 5 s per frame.
+**Speed** (Core i5-14600K, RTX 4070): 3.3 s more per frame (31 frames of TL02, 13,959 corrected stars each) and 43 s before the first frame. The whole run took 189 s against 41 s without the correction. The limit was 5 s per frame.
 
 **Limits**
 
