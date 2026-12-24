@@ -13,6 +13,10 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - The rotate and flip buttons are now in a pop-up under the *Tools* button (toolbox) of the viewport toolbar. The button is highlighted while the picture is turned.
 - **Number of preview frames:** a field next to *Preview* sets how many frames the preview stacks. For a single image it starts with all included frames, up to 20, instead of the size of the timelapse window. Double-click it for the default. The output is not affected.
 - The Settings window scrolls when it is taller than the screen, and its scroll bar is always visible.
+- **Undo after *Reset all* and *Clear all*:** an *Undo* button brings the adjustments or keyframes back, until you change something.
+- **Double-click a slider** in Photo Adjustments & Masks to set it back to its default.
+- **Esc closes the open window or dialog**, one at a time and always with the safe answer (*Cancel*, *Keep my mask*, *Not now*). In a text field it only leaves the field.
+- Easier to read and use: more contrast for small grey text, a warning icon instead of an amber dot on closed cards, a dark edge around the brush circle, a background behind *ORIGINAL* / *STACKED*, a red *Replace* button, and a hand cursor on clickable items.
 - **Star catalog:** when no catalog is found, the program offers the download once at the start. In Settings the catalog is now the first section, and it is highlighted until it is installed. Nothing is downloaded before you accept the data licence.
 - **Old previews say so:** when an astro setting needs a new preview (or *Auto* is off), a note with *Update preview* appears over the picture.
 - **Star shape correction is a new tool.** The old one only squeezed the bright core of a star. The new one learns from your own sequence how the lens smears stars in each part of the frame, takes that smear out and puts its light back into the star as a round point. It uses no AI, no catalog and no plate solving. On four nights (24 mm f/1.4 on a Nikon Z6 II, three nights; 14 mm f/4 on a Nikon D5300) the light in the wings of clearly smeared stars fell from 0.44-0.61 to 0.08-0.30 of the star's light, with the same total light and colour, no more flicker than before and no change to the ground. Each star is followed through the sequence, so faint stars are corrected too and do not pulse.
@@ -27,7 +31,9 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - **Bottom bar outside the screen:** after a start with a maximized window, leaving the maximized state gave a window as large as the screen, with the bottom bar behind the taskbar or off the screen. It now goes back to a normal size.
 - The frames panel can be made narrower and wider again; its filter row used to hold it at the widest size.
 - In a narrow window the viewport toolbar gets a second row and the bottom bar shortens its texts, so no buttons disappear.
-- The program name and the captions in the top bars can no longer be selected like text.
+- Captions can no longer be selected like text. Paths, messages and versions still can.
+- Double-clicking the *View EV* slider resets it, as its tooltip says.
+- The shortcuts window scrolls on a small screen, and long queue and layer names no longer push the buttons out.
 - The line between *Original* and *Stacked* can be grabbed reliably, also with a fast drag.
 - **Frames of other stars are no longer stacked.** Any four star pairs used to count as an alignment, so a frame with unrelated stars (gaps in clouds, or far apart in time) could be warped to the wrong place and stacked without a word. A frame now needs more matches than chance gives; otherwise it is skipped and counted. This also applies to the preview and the meteor layers.
 - **A satellite or aircraft trail in the reference frame** no longer spoils the alignment of its window. The false stars along the trail could move the neighbour frames by up to 100 px.

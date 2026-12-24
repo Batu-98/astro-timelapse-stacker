@@ -28,7 +28,7 @@ pub(crate) fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
             painter.rect_stroke(rect, CornerRadius::same(9), Stroke::new(1.0_f32, p.accent), StrokeKind::Outside);
         }
     }
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -59,7 +59,7 @@ pub(crate) fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options
     let w = inner.width() / n;
     for (i, (opt, text)) in options.iter().enumerate() {
         let seg = Rect::from_min_size(egui::pos2(inner.left() + w * i as f32, inner.top()), egui::vec2(w, inner.height()));
-        let seg_resp = ui.interact(seg, resp.id.with(i), Sense::click());
+        let seg_resp = ui.interact(seg, resp.id.with(i), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let selected = *value == *opt;
         if seg_resp.clicked() && !selected {
             *value = *opt;
@@ -93,6 +93,49 @@ pub(crate) fn slider_row<N: egui::emath::Numeric>(
     suffix: &str,
     hint_text: Option<&str>,
 ) -> Response {
+    slider_row_impl(ui, label, value, range, suffix, hint_text, None)
+}
+
+/// [`slider_row`] whose slider goes back to `default` on a double-click.
+pub(crate) fn slider_row_reset<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut N,
+    range: RangeInclusive<N>,
+    suffix: &str,
+    hint_text: Option<&str>,
+    default: N,
+) -> Response {
+    slider_row_impl(ui, label, value, range, suffix, hint_text, Some(default))
+}
+
+/// Slider without a value box that goes back to `default` on a double-click.
+pub(crate) fn reset_slider<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    value: &mut N,
+    range: RangeInclusive<N>,
+    default: N,
+) -> Response {
+    let slider = ui.add(egui::Slider::new(value, range).show_value(false));
+    // egui's slider only senses drags, so it never reports a double-click by itself.
+    let mut resp = slider.interact(Sense::click()) | slider;
+    if resp.double_clicked() {
+        // The clicks themselves moved the value to the pointer; this has the last word.
+        *value = default;
+        resp.mark_changed();
+    }
+    resp
+}
+
+fn slider_row_impl<N: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut N,
+    range: RangeInclusive<N>,
+    suffix: &str,
+    hint_text: Option<&str>,
+    default: Option<N>,
+) -> Response {
     let span = range.end().to_f64() - range.start().to_f64();
     let mut resp = ui
         .horizontal(|ui| {
@@ -114,7 +157,10 @@ pub(crate) fn slider_row<N: egui::emath::Numeric>(
     let slider = ui
         .scope(|ui| {
             ui.spacing_mut().slider_width = ui.available_width();
-            ui.add(egui::Slider::new(value, range).show_value(false))
+            match default {
+                Some(default) => reset_slider(ui, value, range, default),
+                None => ui.add(egui::Slider::new(value, range).show_value(false)),
+            }
         })
         .inner;
     if slider.changed() {
@@ -190,7 +236,7 @@ pub(crate) fn path_chip(
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| match path {
                         Some(path) => {
-                            ui.add(egui::Label::new(short_path_display(path)).truncate())
+                            ui.add(egui::Label::new(short_path_display(path)).truncate().selectable(true))
                                 .on_hover_text(path.display().to_string());
                         }
                         None => {
@@ -234,5 +280,14 @@ pub(crate) fn primary_button(ui: &mut Ui, icon: &str, text: &str, enabled: bool)
         egui::Button::new(RichText::new(icons::label(icon, text)).strong().color(Color32::WHITE))
             .fill(p.accent)
             .min_size(egui::vec2(0.0, 32.0)),
+    )
+}
+
+/// Destructive action button: error-coloured strong text and a 1 px error stroke.
+pub(crate) fn danger_button(ui: &mut Ui, text: &str) -> Response {
+    let p = palette(ui.visuals());
+    ui.add(
+        egui::Button::new(RichText::new(text).strong().color(p.error))
+            .stroke(Stroke::new(1.0_f32, p.error)),
     )
 }

@@ -1,3 +1,4 @@
+use crate::actions::sidecar::ResetKind;
 use crate::prelude::*;
 use crate::ui::curve_editor::curve_editor;
 use crate::ui::icons::ph;
@@ -21,14 +22,25 @@ impl TlStackApp {
 
         toggle_row(ui, "Enable adjustments", &mut self.cfg.develop.enabled)
             .on_hover_text("Master switch: off leaves every frame exactly as stacked, whatever the values below");
-        if ui
-            .button(crate::ui::icons::label(ph::ARROW_COUNTER_CLOCKWISE, "Reset all"))
-            .on_hover_text(
-                "Set every adjustment and curve back to neutral. Keyframes are kept: values they control stay as keyed, use Clear all below to drop them",
-            )
-            .clicked()
-        {
+        let mut undone = false;
+        let reset = ui.horizontal(|ui| {
+            let reset = ui
+                .button(crate::ui::icons::label(ph::ARROW_COUNTER_CLOCKWISE, "Reset all"))
+                .on_hover_text(
+                    "Set every adjustment and curve back to neutral. Keyframes are kept: values they control stay as keyed, use Clear all below to drop them",
+                )
+                .clicked();
+            if self.can_undo_reset(ResetKind::Adjustments) {
+                undone = ui.button("Undo").on_hover_text("Bring back the adjustments from before Reset all").clicked();
+            }
+            reset
+        });
+        if reset.inner {
             self.reset_develop();
+            return;
+        }
+        if undone {
+            self.undo_reset();
             return;
         }
 
@@ -36,7 +48,7 @@ impl TlStackApp {
         let d = &mut self.cfg.develop;
         ui.add_enabled_ui(d.enabled, |ui| {
             let slider = |ui: &mut egui::Ui, name: &str, v: &mut f32, lo: f32, hi: f32, tip: &str| {
-                slider_row(ui, name, v, lo..=hi, "", Some(tip));
+                slider_row_reset(ui, name, v, lo..=hi, "", Some(tip), 0.0);
             };
             sub_header(ui, "White balance");
             slider(
@@ -50,7 +62,7 @@ impl TlStackApp {
             slider(ui, "Tint", &mut d.tint, -100.0, 100.0, "Green to magenta");
 
             sub_header(ui, "Tone");
-            slider_row(ui, "Exposure", &mut d.exposure, -5.0..=5.0, " EV", Some("Overall brightness in stops"));
+            slider_row_reset(ui, "Exposure", &mut d.exposure, -5.0..=5.0, " EV", Some("Overall brightness in stops"), 0.0);
             slider(ui, "Contrast", &mut d.contrast, -100.0, 100.0, "Difference between dark and bright tones");
             slider(ui, "Highlights", &mut d.highlights, -100.0, 100.0, "Brightness of the bright tones only");
             slider(ui, "Shadows", &mut d.shadows, -100.0, 100.0, "Brightness of the dark tones only");
@@ -172,8 +184,12 @@ impl TlStackApp {
                 }
             }
             if count > 0 && ui.button("Clear all").on_hover_text("Remove every keyframe").clicked() {
-                self.cfg.keyframes.keyframes.clear();
-                self.textures_dirty = true;
+                self.clear_keyframes();
+            }
+            if self.can_undo_reset(ResetKind::Keyframes)
+                && ui.button("Undo").on_hover_text("Bring back the keyframes from before Clear all").clicked()
+            {
+                self.undo_reset();
             }
         });
         if count > 0 {

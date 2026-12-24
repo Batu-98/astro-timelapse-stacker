@@ -19,12 +19,15 @@ impl TlStackApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(ph::FOLDER).color(p.muted));
-                        ui.label(&job.label);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if !self.is_batch_running && icon_button(ui, ph::X, "Remove from queue", false).clicked() {
                                 remove_idx = Some(i);
                             }
                             ui.label(egui::RichText::new(format!("{} frames", job.input_frames.len())).small().color(p.faint));
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(&job.label).truncate())
+                                    .on_hover_text(&job.label);
+                            });
                         });
                     });
                 });

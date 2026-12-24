@@ -1,4 +1,5 @@
 use crate::prelude::*;
+use tlstack_core::masks::{RADIAL_FEATHER, RASTER_FEATHER};
 use crate::ui::icons::ph;
 use crate::ui::widgets::*;
 use tlstack_core::masks::MAX_FEATHER;
@@ -146,8 +147,13 @@ impl TlStackApp {
         for (i, layer) in self.cfg.masks.layers.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 toggle(ui, &mut layer.enabled).on_hover_text("Layer on / off");
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 let label = format!("{}  ·  {}", layer.name, layer.shape.label());
-                if ui.selectable_label(self.selected_layer == Some(i), label).clicked() {
+                if ui
+                    .selectable_label(self.selected_layer == Some(i), &label)
+                    .on_hover_text(&label)
+                    .clicked()
+                {
                     select = Some(i);
                 }
             });
@@ -168,9 +174,14 @@ impl TlStackApp {
         let count = self.cfg.masks.layers.len();
         let mut op = None;
         ui.horizontal(|ui| {
+            // What the four icon buttons and the margin of the text field leave. A row wider than
+            // the panel would make the panel grow with every frame.
+            let button_w = (16.0 + 2.0 * ui.spacing().button_padding.x).max(28.0);
+            let buttons = 4.0 * (button_w + ui.spacing().item_spacing.x);
+            let name_w = (ui.available_width() - buttons - 8.0).clamp(60.0, 200.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.cfg.masks.layers[idx].name)
-                    .desired_width(110.0)
+                    .desired_width(name_w)
                     .hint_text("Layer name"),
             )
             .on_hover_text("Rename the layer");
@@ -221,39 +232,42 @@ impl TlStackApp {
         let layer = &mut self.cfg.masks.layers[idx];
         let radial = matches!(layer.shape, MaskShape::Radial(_));
         toggle_row(ui, "Invert", &mut layer.invert).on_hover_text("Act on everything outside the mask instead");
-        slider_row(
+        slider_row_reset(
             ui,
             "Opacity",
             &mut layer.opacity,
             0.0..=1.0,
             "",
             Some("How strongly this layer's adjustments are applied"),
+            1.0,
         );
         if radial {
-            slider_row(
+            slider_row_reset(
                 ui,
                 "Feather",
                 &mut layer.feather,
                 0.0..=100.0,
                 "%",
                 Some("How much of the radius fades out: 0 is a hard edge, 100 fades from the centre"),
+                RADIAL_FEATHER,
             );
         } else {
-            slider_row(
+            slider_row_reset(
                 ui,
                 "Feather",
                 &mut layer.feather,
                 0.0..=MAX_FEATHER,
                 "",
                 Some("Softness of the mask edge, proportional to image size (pixels at a 1600 px short edge), so preview and export match"),
+                RASTER_FEATHER,
             );
         }
         let a = &mut layer.adjust;
-        slider_row(ui, "Exposure", &mut a.exposure, -5.0..=5.0, " EV", Some("Brightness inside the mask, in stops"));
-        slider_row(ui, "Contrast", &mut a.contrast, -100.0..=100.0, "", Some("Contrast inside the mask"));
-        slider_row(ui, "Temperature", &mut a.temperature, -100.0..=100.0, "", Some("Cooler to warmer inside the mask"));
-        slider_row(ui, "Tint", &mut a.tint, -100.0..=100.0, "", Some("Green to magenta inside the mask"));
-        slider_row(ui, "Saturation", &mut a.saturation, -100.0..=100.0, "", Some("Colour strength inside the mask"));
+        slider_row_reset(ui, "Exposure", &mut a.exposure, -5.0..=5.0, " EV", Some("Brightness inside the mask, in stops"), 0.0);
+        slider_row_reset(ui, "Contrast", &mut a.contrast, -100.0..=100.0, "", Some("Contrast inside the mask"), 0.0);
+        slider_row_reset(ui, "Temperature", &mut a.temperature, -100.0..=100.0, "", Some("Cooler to warmer inside the mask"), 0.0);
+        slider_row_reset(ui, "Tint", &mut a.tint, -100.0..=100.0, "", Some("Green to magenta inside the mask"), 0.0);
+        slider_row_reset(ui, "Saturation", &mut a.saturation, -100.0..=100.0, "", Some("Colour strength inside the mask"), 0.0);
 
         let shape_kind = match &layer.shape {
             MaskShape::Radial(_) => LayerKind::Radial,

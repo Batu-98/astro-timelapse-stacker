@@ -59,6 +59,7 @@ pub(crate) fn scrubber(
     if n == 0 || !ui.is_rect_visible(rect) {
         return None;
     }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let pad = 6.0;
     let left = rect.left() + pad;
     let width = (rect.width() - 2.0 * pad).max(1.0);

@@ -2280,3 +2280,218 @@ fn a_single_image_never_asks() {
     }
     assert_eq!(std::fs::read_dir(app.output_dir.as_ref().unwrap()).unwrap().count(), 2);
 }
+
+/// Runs one frame of `ui` with the given events, 50 ms after the previous one.
+fn ui_frame(ctx: &egui::Context, t: &mut f64, events: Vec<egui::Event>, ui: impl FnMut(&egui::Context)) {
+    *t += 0.05;
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+        time: Some(*t),
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(input, ui);
+}
+
+fn mouse(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+}
+
+fn esc(pressed: bool) -> egui::Event {
+    egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() }
+}
+
+#[test]
+fn a_double_click_resets_a_slider_and_a_drag_still_moves_it() {
+    let ctx = egui::Context::default();
+    let (mut t, mut v, mut rect, mut changed) = (0.0, 40.0_f32, egui::Rect::NOTHING, false);
+    let mut frame = |events: Vec<egui::Event>, v: &mut f32| {
+        ui_frame(&ctx, &mut t, events, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let r = crate::ui::widgets::reset_slider(ui, v, -100.0..=100.0, 7.0);
+                (rect, changed) = (r.rect, r.changed());
+            });
+        });
+        (rect, changed)
+    };
+    let (r, _) = frame(vec![], &mut v);
+    frame(vec![], &mut v);
+
+    let at = r.left_center() + egui::vec2(r.width() * 0.25, 0.0);
+    frame(vec![egui::Event::PointerMoved(at)], &mut v);
+    frame(vec![mouse(at, true)], &mut v);
+    assert!(v < 0.0, "a press moves the slider at once: {v}");
+    let to = r.left_center() + egui::vec2(r.width() * 0.9, 0.0);
+    frame(vec![egui::Event::PointerMoved(to)], &mut v);
+    frame(vec![mouse(to, false)], &mut v);
+    assert!(v > 50.0, "{v}");
+    // Far enough in time from the drag.
+    for _ in 0..20 {
+        frame(vec![], &mut v);
+    }
+
+    frame(vec![egui::Event::PointerMoved(at)], &mut v);
+    frame(vec![mouse(at, true)], &mut v);
+    frame(vec![mouse(at, false)], &mut v);
+    assert_ne!(v, 7.0, "one click is not a reset");
+    frame(vec![mouse(at, true)], &mut v);
+    let (_, changed) = frame(vec![mouse(at, false)], &mut v);
+    assert!(v == 7.0 && changed, "{v}");
+    frame(vec![], &mut v);
+    assert_eq!(v, 7.0);
+}
+
+#[test]
+fn esc_closes_one_dialog_at_a_time_and_only_with_the_safe_answer() {
+    use crate::shortcuts::Dialog;
+    let ctx = egui::Context::default();
+    let (mut t, mut app) = (0.0, TlStackApp::new_for_test());
+    app.show_about = true;
+    app.show_settings = true;
+    app.show_catalog_licence = true;
+    let mask = SkyMask::full_sky(8, 8);
+    app.sky_mask = Some(mask.clone());
+    let mut found = mask;
+    found.alpha.fill(0.5);
+    app.found_mask = Some(AutoMask { mask: found, note: None });
+    for next in [Some(Dialog::CatalogLicence), Some(Dialog::Settings), Some(Dialog::About), None] {
+        ui_frame(&ctx, &mut t, vec![esc(true), esc(false)], |ctx| app.handle_keyboard_shortcuts(ctx));
+        assert_eq!(app.top_dialog(), next);
+    }
+    assert!(app.sky_mask.as_ref().unwrap().alpha.iter().all(|a| *a == 1.0), "Esc keeps the user's mask");
+}
+
+#[test]
+fn esc_in_a_text_field_or_an_open_list_keeps_the_window() {
+    let ctx = egui::Context::default();
+    let (mut t, mut app, mut text) = (0.0, TlStackApp::new_for_test(), String::new());
+    app.show_settings = true;
+    let id = egui::Id::new("field");
+    let mut frame = |app: &mut TlStackApp, events: Vec<egui::Event>| {
+        ui_frame(&ctx, &mut t, events, |ctx| {
+            app.handle_keyboard_shortcuts(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text).id(id));
+            });
+        });
+    };
+    ctx.memory_mut(|m| m.request_focus(id));
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![esc(true), esc(false)]);
+    assert!(app.show_settings, "the first Esc leaves the text field");
+    ctx.memory_mut(|m| m.open_popup(id));
+    frame(&mut app, vec![esc(true), esc(false)]);
+    assert!(app.show_settings, "Esc closes an open list first");
+    ctx.memory_mut(|m| m.close_popup());
+    frame(&mut app, vec![esc(true), esc(false)]);
+    assert!(!app.show_settings);
+}
+
+#[test]
+fn reset_all_and_clear_all_can_be_undone_until_the_next_edit() {
+    use crate::actions::sidecar::ResetKind::{Adjustments, Keyframes};
+    let mut app = TlStackApp::new_for_test();
+    app.input_frames = ["a.png", "b.png", "c.png"].iter().map(PathBuf::from).collect();
+    app.frame_enabled = vec![true; 3];
+    app.cfg.develop.exposure = 1.5;
+    app.cfg.develop.contrast = 20.0;
+    let edited = app.cfg.develop.clone();
+
+    app.reset_develop();
+    app.reset_develop();
+    assert!(app.can_undo_reset(Adjustments) && !app.can_undo_reset(Keyframes));
+    app.undo_reset();
+    assert!(app.cfg.develop == edited && !app.can_undo_reset(Adjustments));
+
+    // An edit after the reset withdraws the offer.
+    app.reset_develop();
+    app.cfg.develop.clarity = 5.0;
+    assert!(!app.can_undo_reset(Adjustments));
+
+    // Keyframes: undo brings them back, and with them the values of the current frame.
+    app.cfg.develop = edited;
+    app.set_keyframe_here();
+    app.current_frame_idx = 2;
+    app.cfg.develop.exposure = -1.0;
+    app.set_keyframe_here();
+    let keys = app.cfg.keyframes.keyframes.clone();
+    app.clear_keyframes();
+    app.current_frame_idx = 0;
+    assert!(app.cfg.keyframes.keyframes.is_empty() && app.can_undo_reset(Keyframes));
+    app.undo_reset();
+    assert_eq!(app.cfg.keyframes.keyframes, keys);
+    assert_eq!(app.cfg.develop.exposure, 1.5);
+
+    // With keyframes, scrubbing changes the shown values but is not an edit.
+    app.reset_develop();
+    assert_eq!(app.cfg.develop.contrast, 0.0);
+    app.current_frame_idx = 2;
+    app.sync_develop_to_frame();
+    assert!(app.can_undo_reset(Adjustments));
+    // Another folder: nothing of the old one comes back.
+    app.input_dir = Some(PathBuf::from("other"));
+    assert!(!app.can_undo_reset(Adjustments));
+    // Coming back later, or starting over, does not revive it.
+    let dir = temp_frames_dir("reset_undo", &[]);
+    for start_over in [false, true] {
+        let mut app = TlStackApp::new_for_test();
+        app.cfg.develop.contrast = 20.0;
+        app.reset_develop();
+        assert!(app.can_undo_reset(Adjustments));
+        if start_over {
+            app.new_session();
+        } else {
+            app.load_sidecar_for(&dir, true);
+        }
+        assert!(app.reset_undo.is_none());
+    }
+}
+
+#[test]
+fn long_names_do_not_widen_the_sidebar() {
+    use crate::panels::sidebar::Section;
+    let ctx = egui::Context::default();
+    crate::ui::icons::install_fonts(&ctx);
+    let (mut t, mut app) = (0.0, TlStackApp::new_for_test());
+    crate::ui::theme::install(&ctx, app.theme);
+    let long = "a very long name that cannot fit into the panel ".repeat(4);
+    app.add_layer(LayerKind::Brush);
+    app.cfg.masks.layers[0].name = long.clone();
+    app.input_dir = Some(PathBuf::from("frames"));
+    app.input_frames = vec![PathBuf::from("frames/a.png")];
+    app.frame_enabled = vec![true];
+    app.output_dir = Some(PathBuf::from("out"));
+    app.add_current_to_queue();
+    app.batch_queue[0].label = long;
+    for section in [Section::Develop, Section::Queue] {
+        app.open_section = Some(section);
+        for _ in 0..30 {
+            ui_frame(&ctx, &mut t, vec![], |ctx| app.show_sidebar(ctx));
+        }
+        let state = egui::containers::panel::PanelState::load(&ctx, egui::Id::new("controls_panel")).unwrap();
+        assert!(state.rect.width() <= 341.0, "{section:?}: {}", state.rect.width());
+    }
+}
+
+#[test]
+fn the_mask_toolbar_hides_while_a_dialog_is_open() {
+    use crate::panels::sidebar::Section;
+    let mut app = TlStackApp::new_for_test();
+    app.open_section = Some(Section::Mask);
+    app.cfg.stack.ground_mode = GroundMode::WindowStack;
+    for dialog in [false, true] {
+        let (ctx, mut t) = (egui::Context::default(), 0.0);
+        app.show_catalog_offer = dialog;
+        for _ in 0..3 {
+            ui_frame(&ctx, &mut t, vec![], |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.max_rect();
+                    app.show_mask_toolbar(ui, rect);
+                });
+            });
+        }
+        let shown = ctx.memory(|m| m.area_rect(egui::Id::new("mask_toolbar"))).is_some();
+        assert_eq!(shown, !dialog);
+    }
+}

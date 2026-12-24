@@ -103,7 +103,11 @@ impl TlStackApp {
                                 egui::FontId::proportional(12.0),
                                 if missing { p.warn } else { muted },
                             );
-                            if resp.on_hover_text(f.path.display().to_string()).clicked() {
+                            if resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(f.path.display().to_string())
+                                .clicked()
+                            {
                                 open_recent = Some(f.path.clone());
                             }
                         }
@@ -307,20 +311,29 @@ impl TlStackApp {
                         egui::Color32::from_rgb(250, 204, 21),
                     );
 
-                    painter.text(
-                        egui::pos2((split_x - 10.0).max(rect.left() + 65.0), rect.top() + 14.0),
-                        egui::Align2::RIGHT_TOP,
-                        "ORIGINAL",
-                        egui::FontId::proportional(12.0),
-                        egui::Color32::from_rgb(255, 220, 140),
-                    );
-                    painter.text(
-                        egui::pos2((split_x + 10.0).min(rect.right() - 75.0), rect.top() + 14.0),
-                        egui::Align2::LEFT_TOP,
-                        "STACKED",
-                        egui::FontId::proportional(12.0),
-                        egui::Color32::from_rgb(120, 240, 180),
-                    );
+                    for (pos, align, text, color) in [
+                        (
+                            egui::pos2((split_x - 10.0).max(rect.left() + 65.0), rect.top() + 14.0),
+                            egui::Align2::RIGHT_TOP,
+                            "ORIGINAL",
+                            egui::Color32::from_rgb(255, 220, 140),
+                        ),
+                        (
+                            egui::pos2((split_x + 10.0).min(rect.right() - 75.0), rect.top() + 14.0),
+                            egui::Align2::LEFT_TOP,
+                            "STACKED",
+                            egui::Color32::from_rgb(120, 240, 180),
+                        ),
+                    ] {
+                        let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(12.0), color);
+                        let text_rect = align.anchor_size(pos, galley.size());
+                        painter.rect_filled(
+                            text_rect.expand2(egui::vec2(6.0, 3.0)),
+                            egui::CornerRadius::same(4),
+                            egui::Color32::from_black_alpha(150),
+                        );
+                        painter.galley(text_rect.min, galley, color);
+                    }
                 }
                 (PreviewViewMode::Stacked, Some(stk_tex)) => {
                     painter.image(stk_tex.id(), img_rect, full_uv, egui::Color32::WHITE);
@@ -451,7 +464,7 @@ impl TlStackApp {
                         } else {
                             egui::Color32::from_rgb(248, 113, 113)
                         };
-                        painter.circle_stroke(hover, r_screen, egui::Stroke::new(1.5_f32, col));
+                        paint_brush_outline(&painter, hover, r_screen, col);
                     }
                 }
                 if let (Some((x0, y0)), Some((x1, y1))) =
@@ -493,7 +506,8 @@ impl TlStackApp {
                 };
                 egui::Area::new(egui::Id::new("viewport_busy_pill"))
                     .interactable(false)
-                    .fixed_pos(egui::pos2(rect.center().x - 95.0, rect.top() + pill_y))
+                    .pivot(egui::Align2::CENTER_TOP)
+                    .fixed_pos(egui::pos2(rect.center().x, rect.top() + pill_y))
                     .show(ctx, |ui| {
                         egui::Frame::NONE
                             .fill(egui::Color32::from_rgba_unmultiplied(15, 20, 32, 225))
@@ -542,6 +556,12 @@ impl TlStackApp {
 
 /// How far from the split line, in points, it can still be grabbed; a little wider than its handle.
 const SPLIT_GRAB: f32 = 14.0;
+
+pub(crate) fn paint_brush_outline(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: egui::Color32) {
+    painter.circle_stroke(center, radius, egui::Stroke::new(3.5_f32, egui::Color32::from_black_alpha(170)));
+    painter.circle_stroke(center, radius, egui::Stroke::new(1.5_f32, color));
+    painter.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+}
 
 impl TlStackApp {
     /// Note over the picture while it does not show the current astro settings.

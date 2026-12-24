@@ -151,7 +151,7 @@ pub(crate) fn show_toasts(ui: &mut Ui, queue: &mut ToastQueue, rect: Rect) -> Op
                             ui.label(egui::RichText::new(icon).color(color).size(16.0));
                             ui.vertical(|ui| {
                                 ui.set_width(width - 56.0);
-                                ui.add(egui::Label::new(egui::RichText::new(&t.text).color(p.text)).wrap());
+                                ui.add(egui::Label::new(egui::RichText::new(&t.text).color(p.text)).wrap().selectable(true));
                                 if !t.actions.is_empty() {
                                     ui.horizontal(|ui| {
                                         for a in &t.actions {

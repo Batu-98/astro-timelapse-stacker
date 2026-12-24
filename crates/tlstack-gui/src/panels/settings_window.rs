@@ -105,7 +105,7 @@ impl TlStackApp {
                                 p.warn,
                             ),
                         };
-                        ui.label(RichText::new(gpu_status).small().color(gpu_color));
+                        ui.add(egui::Label::new(RichText::new(gpu_status).small().color(gpu_color)).selectable(true));
                         ui.label(
                             RichText::new(
                                 "Auto keeps interactive proxies (<= 2 MP) on CPU for instant slider response and accelerates full-res Refresh & Batch Export on GPU.",
@@ -257,7 +257,7 @@ impl TlStackApp {
                                 }
                                 RcAstroStatus::Failed(e) => (e.clone(), p.warn),
                             };
-                            ui.label(RichText::new(text).small().color(color));
+                            ui.add(egui::Label::new(RichText::new(text).small().color(color)).selectable(true));
                             ui.horizontal_wrapped(|ui| {
                                 if ui.button("Browse…").clicked() {
                                     pick_rc_astro = true;
@@ -346,18 +346,19 @@ impl TlStackApp {
                 );
             }
             CatalogStatus::Ready { version, path, .. } => {
-                ui.label(
-                    RichText::new(format!("Installed: {version}"))
-                        .small()
-                        .color(p.muted),
+                ui.add(
+                    egui::Label::new(RichText::new(format!("Installed: {version}")).small().color(p.muted))
+                        .selectable(true),
                 );
-                ui.label(RichText::new(path.display().to_string()).small().color(p.faint));
+                ui.add(
+                    egui::Label::new(RichText::new(path.display().to_string()).small().color(p.faint))
+                        .selectable(true),
+                );
             }
             CatalogStatus::Corrupt(e) => {
-                ui.label(
-                    RichText::new(format!("Catalog is damaged: {e}"))
-                        .small()
-                        .color(p.warn),
+                ui.add(
+                    egui::Label::new(RichText::new(format!("Catalog is damaged: {e}")).small().color(p.warn))
+                        .selectable(true),
                 );
             }
             CatalogStatus::Downloading(prog) => {
@@ -380,10 +381,9 @@ impl TlStackApp {
                 }
             }
             CatalogStatus::Failed(e) => {
-                ui.label(
-                    RichText::new(format!("Download failed: {e}"))
-                        .small()
-                        .color(p.warn),
+                ui.add(
+                    egui::Label::new(RichText::new(format!("Download failed: {e}")).small().color(p.warn))
+                        .selectable(true),
                 );
             }
         }
@@ -394,7 +394,7 @@ impl TlStackApp {
                 .as_ref()
                 .map(|d| d.display().to_string())
                 .unwrap_or_else(|| "Automatic (default location)".to_string());
-            ui.label(RichText::new(folder_text).small().color(p.faint));
+            ui.add(egui::Label::new(RichText::new(folder_text).small().color(p.faint)).selectable(true));
         });
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(!downloading, egui::Button::new("Choose…")).clicked() {

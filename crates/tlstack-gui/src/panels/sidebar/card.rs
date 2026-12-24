@@ -27,6 +27,7 @@ pub(crate) fn card(
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), HEADER_H), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             clicked = resp.clicked();
             let painter = ui.painter_at(rect);
             if resp.hovered() {
@@ -62,19 +63,18 @@ pub(crate) fn card(
             );
 
             if !open {
-                // Status dot
+                // Status indicator
                 let dot_c = egui::pos2(rect.right() - 32.0, rect.center().y);
-                let dot_color = match status {
-                    Status::Ok => Some(p.ok),
-                    Status::Warn(_) => Some(p.warn),
-                    Status::Neutral => None,
-                };
-                if let Some(c) = dot_color {
-                    painter.circle_filled(dot_c, 3.5, c);
-                }
-                if let Status::Warn(msg) = status {
-                    let dot_rect = Rect::from_center_size(dot_c, egui::vec2(14.0, 14.0));
-                    ui.interact(dot_rect, resp.id.with("dot"), Sense::hover()).on_hover_text(msg);
+                match status {
+                    Status::Ok => {
+                        painter.circle_filled(dot_c, 3.5, p.ok);
+                    }
+                    Status::Warn(msg) => {
+                        painter.text(dot_c, Align2::CENTER_CENTER, ph::WARNING, FontId::proportional(14.0), p.warn);
+                        let dot_rect = Rect::from_center_size(dot_c, egui::vec2(14.0, 14.0));
+                        ui.interact(dot_rect, resp.id.with("dot"), Sense::hover()).on_hover_text(msg);
+                    }
+                    Status::Neutral => {}
                 }
 
                 // Summary, right-aligned before the dot, ellipsised to the space left after the title

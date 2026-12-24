@@ -1,6 +1,7 @@
 //! "Replace existing files?" dialog: shown before a run that would write over files.
 
 use crate::prelude::*;
+use crate::ui::widgets::danger_button;
 
 impl TlStackApp {
     pub(crate) fn show_overwrite_dialog(&mut self, ctx: &egui::Context) {
@@ -30,7 +31,7 @@ impl TlStackApp {
                 ui.add_space(6.0);
                 const SHOWN: usize = 4;
                 for path in ask.files.iter().take(SHOWN) {
-                    ui.label(egui::RichText::new(path.display().to_string()).small());
+                    ui.add(egui::Label::new(egui::RichText::new(path.display().to_string()).small()).selectable(true));
                 }
                 if ask.files.len() > SHOWN {
                     ui.label(egui::RichText::new(format!("and {} more", ask.files.len() - SHOWN)).small());
@@ -39,7 +40,7 @@ impl TlStackApp {
                 ui.label("To keep them, cancel and choose another output folder or file name.");
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    replace = ui.button("Replace").clicked();
+                    replace = danger_button(ui, "Replace").clicked();
                     cancel = ui.button("Cancel").clicked();
                 });
             });

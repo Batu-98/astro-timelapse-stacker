@@ -56,13 +56,12 @@ impl TlStackApp {
                             ui.label(egui::RichText::new(ph::SUN).size(16.0))
                                 .on_hover_text("View EV: preview-only brightness (does not affect saved output). Double-click the slider to reset.");
                             ui.spacing_mut().slider_width = 110.0;
-                            ui.add(egui::Slider::new(&mut self.preview_exposure, -2.0..=4.0).fixed_decimals(1))
+                            let ev = &mut self.preview_exposure;
+                            reset_slider(ui, ev, -2.0..=4.0, 0.0)
+                                | ui.add(egui::DragValue::new(ev).range(-2.0..=4.0).speed(0.02).fixed_decimals(1))
                         })
                         .inner;
-                    if r.double_clicked() {
-                        self.preview_exposure = 0.0;
-                    }
-                    if r.changed() || r.double_clicked() {
+                    if r.changed() {
                         self.schedule_preview_refresh();
                     }
                     ui.separator();
@@ -176,9 +175,8 @@ impl TlStackApp {
     /// Floating mask tools over the canvas, shown while the Freeze Ground card is open.
     pub(crate) fn show_mask_toolbar(&mut self, ui: &mut egui::Ui, canvas_rect: egui::Rect) {
         // The toolbar sits on the foreground layer, above every window, so it is hidden while a
-        // window (Settings, Shortcuts, About) is open instead of drawing over it.
-        let window_open = self.show_settings || self.show_shortcuts || self.show_about;
-        if window_open || self.open_section != Some(Section::Mask) || self.cfg.stack.ground_mode == GroundMode::AllSky {
+        // window or dialog is open instead of drawing over it.
+        if self.top_dialog().is_some() || self.open_section != Some(Section::Mask) || self.cfg.stack.ground_mode == GroundMode::AllSky {
             return;
         }
         let p = palette(ui.visuals());

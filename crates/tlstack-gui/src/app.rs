@@ -187,6 +187,11 @@ pub(crate) struct TlStackApp {
     pub(crate) curve_channel: crate::panels::sidebar::develop::CurveChannel,
     /// Develop settings and keyframes as last loaded from / saved to the sidecar.
     pub(crate) sidecar_baseline: Sidecar,
+    /// Takes back the last `Reset all` / `Clear all` of the Photo Adjustments card.
+    pub(crate) reset_undo: Option<crate::actions::sidecar::ResetUndo>,
+    /// A widget had the keyboard in the previous frame. egui drops the focus on Esc before the
+    /// shortcuts run, so this tells "leave the text field" from "close the window".
+    pub(crate) had_keyboard_focus: bool,
     /// Mask layer being edited in the Photo Adjustments card.
     pub(crate) selected_layer: Option<usize>,
     /// Alpha planes of the mask layers for the preview, with the key they were built for.
@@ -371,6 +376,8 @@ impl TlStackApp {
             develop_bases: [None, None],
             curve_channel: Default::default(),
             sidecar_baseline: Sidecar::default(),
+            reset_undo: None,
+            had_keyboard_focus: false,
             selected_layer: None,
             layer_planes: None,
             layer_undo: Vec::new(),

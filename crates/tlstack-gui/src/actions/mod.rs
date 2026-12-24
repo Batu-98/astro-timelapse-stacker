@@ -6,7 +6,7 @@ mod catalog;
 mod preview;
 mod rc_astro;
 mod runs;
-mod sidecar;
+pub(crate) mod sidecar;
 #[cfg(test)]
 mod tests;
 
@@ -361,6 +361,7 @@ impl TlStackApp {
         if let Ok(mut guard) = lock.lock() {
             guard.pending = None;
         }
+        self.reset_undo = None;
         self.input_dir = None;
         self.input_frames.clear();
         self.frame_enabled.clear();

@@ -27,6 +27,10 @@ use std::sync::Arc;
 pub const BRUSH_MAX_DIM: u32 = 768;
 /// Long edge of the feathered alpha planes built for raster layers.
 const PLANE_MAX_DIM: u32 = 2048;
+/// Feather a new radial layer starts with, in percent of the radius.
+pub const RADIAL_FEATHER: f32 = 50.0;
+/// Feather a new raster layer starts with, in pixels at a 1600 px short edge.
+pub const RASTER_FEATHER: f32 = 20.0;
 /// Largest feather of a raster layer, in pixels at a 1600 px short edge.
 pub const MAX_FEATHER: f32 = 200.0;
 
@@ -350,8 +354,8 @@ impl MaskStack {
         let label = shape.label();
         let n = 1 + self.layers.iter().filter(|l| l.shape.label() == label).count();
         let feather = match shape {
-            MaskShape::Radial(_) => 50.0,
-            _ => 20.0,
+            MaskShape::Radial(_) => RADIAL_FEATHER,
+            _ => RASTER_FEATHER,
         };
         self.layers.push(MaskLayer {
             name: format!("{label} {n}"),

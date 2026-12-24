@@ -49,7 +49,7 @@ const DARK: Palette = Palette {
     error: Color32::from_rgb(0xEF, 0x5B, 0x5B),
     text: Color32::from_rgb(0xDD, 0xE2, 0xEE),
     muted: Color32::from_rgb(0x8A, 0x92, 0xA8),
-    faint: Color32::from_rgb(0x5E, 0x66, 0x7C),
+    faint: Color32::from_rgb(0x7D, 0x86, 0xA0),
     field: Color32::from_rgb(0x0E, 0x10, 0x16),
     card: Color32::from_rgb(0x1B, 0x1F, 0x2A),
     line: Color32::from_rgb(0x27, 0x2C, 0x39),
@@ -63,7 +63,7 @@ const LIGHT: Palette = Palette {
     error: Color32::from_rgb(0xD9, 0x3D, 0x3D),
     text: Color32::from_rgb(0x1D, 0x22, 0x30),
     muted: Color32::from_rgb(0x5D, 0x65, 0x79),
-    faint: Color32::from_rgb(0x9A, 0xA1, 0xB2),
+    faint: Color32::from_rgb(0x65, 0x6D, 0x82),
     field: Color32::from_rgb(0xEE, 0xF0, 0xF5),
     card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     line: Color32::from_rgb(0xDC, 0xDF, 0xE7),
@@ -165,6 +165,7 @@ fn style_tweaks(style: &mut egui::Style) {
     s.interact_size.y = 26.0;
     s.slider_width = 220.0;
     s.menu_margin = egui::Margin::same(6);
+    style.interaction.selectable_labels = false;
 }
 
 /// Installs both palettes and the typography, then selects `choice`.
@@ -183,5 +184,29 @@ mod tests {
     fn palettes_differ_by_mode() {
         assert!(dark_visuals().dark_mode && !light_visuals().dark_mode);
         assert_ne!(palette(&dark_visuals()).accent, palette(&light_visuals()).accent);
+    }
+
+    fn relative_luminance(c: Color32) -> f64 {
+        let lin = |ch: u8| {
+            let s = ch as f64 / 255.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    fn contrast_ratio(a: Color32, b: Color32) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn faint_text_meets_wcag_aa_contrast() {
+        for (name, v) in [("dark", dark_visuals()), ("light", light_visuals())] {
+            let p = palette(&v);
+            for (bg_name, bg) in [("card", p.card), ("field", p.field), ("panel_fill", v.panel_fill)] {
+                let ratio = contrast_ratio(p.faint, bg);
+                assert!(ratio >= 4.5, "{name}: faint on {bg_name} contrast is {ratio:.2} (< 4.5)");
+            }
+        }
     }
 }

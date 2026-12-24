@@ -172,7 +172,7 @@ impl TlStackApp {
                         } else {
                             accent
                         };
-                        painter.circle_stroke(hover, r, egui::Stroke::new(1.5_f32, col));
+                        crate::panels::canvas::paint_brush_outline(&painter, hover, r, col);
                     }
                 } else {
                     self.layer_stroke_last = None;

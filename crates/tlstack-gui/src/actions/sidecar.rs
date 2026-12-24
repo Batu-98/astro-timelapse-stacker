@@ -2,6 +2,41 @@
 
 use crate::prelude::*;
 
+/// What was reset by one click and can be brought back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResetKind {
+    Adjustments,
+    Keyframes,
+}
+
+/// Adjustments and keyframes before and after `Reset all` / `Clear all`. Undo is offered only
+/// while the current state is still the one after the reset, so it never drops later edits.
+#[derive(Clone, Debug)]
+pub(crate) struct ResetUndo {
+    kind: ResetKind,
+    dir: Option<PathBuf>,
+    before: (DevelopConfig, Vec<Keyframe>),
+    after: (DevelopConfig, Vec<Keyframe>),
+}
+
+/// Neutralise the values that follow the scrubber while there are keyframes.
+fn blank_keyed(d: &mut DevelopConfig) {
+    d.exposure = 0.0;
+    d.temperature = 0.0;
+    d.tint = 0.0;
+    d.curves.rgb = CurvePoints::default();
+}
+
+/// Same adjustments and keyframes, apart from values that only follow the scrubber.
+fn same_develop(a: &(DevelopConfig, Vec<Keyframe>), b: &(DevelopConfig, Vec<Keyframe>)) -> bool {
+    let (mut da, mut db) = (a.0.clone(), b.0.clone());
+    if !a.1.is_empty() {
+        blank_keyed(&mut da);
+        blank_keyed(&mut db);
+    }
+    a.1 == b.1 && da == db
+}
+
 impl TlStackApp {
     /// File name of the frame under the scrubber, as keyframes address it.
     pub(crate) fn current_frame_key(&self) -> Option<String> {
@@ -57,7 +92,47 @@ impl TlStackApp {
     /// `Reset all`: neutral adjustments and curves. Keyframes are kept and not touched, so
     /// the values they control are re-read from them.
     pub(crate) fn reset_develop(&mut self) {
+        let before = self.develop_state();
         self.cfg.develop.reset();
+        self.sync_develop_to_frame();
+        self.remember_reset(ResetKind::Adjustments, before);
+        self.preview_full_res = false;
+        self.textures_dirty = true;
+    }
+
+    /// `Clear all`: remove every keyframe.
+    pub(crate) fn clear_keyframes(&mut self) {
+        let before = self.develop_state();
+        self.cfg.keyframes.keyframes.clear();
+        self.remember_reset(ResetKind::Keyframes, before);
+        self.textures_dirty = true;
+    }
+
+    fn develop_state(&self) -> (DevelopConfig, Vec<Keyframe>) {
+        (self.cfg.develop.clone(), self.cfg.keyframes.keyframes.clone())
+    }
+
+    fn remember_reset(&mut self, kind: ResetKind, before: (DevelopConfig, Vec<Keyframe>)) {
+        let after = self.develop_state();
+        // A second click changes nothing and must not replace the state worth going back to.
+        if !same_develop(&before, &after) {
+            self.reset_undo = Some(ResetUndo { kind, dir: self.input_dir.clone(), before, after });
+        }
+    }
+
+    /// The last reset was of this kind and nothing was changed since.
+    pub(crate) fn can_undo_reset(&self, kind: ResetKind) -> bool {
+        self.reset_undo
+            .as_ref()
+            .is_some_and(|u| u.kind == kind && u.dir == self.input_dir && same_develop(&u.after, &self.develop_state()))
+    }
+
+    /// Bring back what the last `Reset all` / `Clear all` removed.
+    pub(crate) fn undo_reset(&mut self) {
+        let Some(undo) = self.reset_undo.take() else {
+            return;
+        };
+        (self.cfg.develop, self.cfg.keyframes.keyframes) = undo.before;
         self.sync_develop_to_frame();
         self.preview_full_res = false;
         self.textures_dirty = true;
@@ -100,12 +175,8 @@ impl TlStackApp {
         let mut now = self.current_sidecar();
         let mut saved = self.sidecar_baseline.clone();
         if !now.keyframes.keyframes.is_empty() {
-            for d in [&mut now.develop, &mut saved.develop] {
-                d.exposure = 0.0;
-                d.temperature = 0.0;
-                d.tint = 0.0;
-                d.curves.rgb = CurvePoints::default();
-            }
+            blank_keyed(&mut now.develop);
+            blank_keyed(&mut saved.develop);
         }
         now != saved
     }
@@ -113,6 +184,9 @@ impl TlStackApp {
     /// Load `sequence.tlstack.xml` from `dir` if it exists. A sidecar wins over whatever is
     /// set at the moment; without one, a newly opened folder starts with no keyframes.
     pub(crate) fn load_sidecar_for(&mut self, dir: &Path, new_folder: bool) {
+        if new_folder {
+            self.reset_undo = None;
+        }
         match Sidecar::load_for_dir(dir) {
             Ok(Some(side)) => {
                 if new_folder || side != self.sidecar_baseline {

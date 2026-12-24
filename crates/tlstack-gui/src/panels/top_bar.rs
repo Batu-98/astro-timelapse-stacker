@@ -24,8 +24,6 @@ fn menu_item(ui: &mut egui::Ui, icon: &str, text: &str, shortcut: &str, enabled:
 impl TlStackApp {
     pub(crate) fn show_top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_bar").exact_height(38.0).show(ctx, |ui| {
-            // Captions, not text to copy: a drag over them must not select them.
-            ui.style_mut().interaction.selectable_labels = false;
             egui::menu::bar(ui, |ui| {
                 let p = palette(ui.visuals());
                 ui.label(RichText::new(ph::SHOOTING_STAR).size(18.0).color(p.accent));
@@ -192,7 +190,7 @@ impl TlStackApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.heading("Astro Timelapse Stacker");
-                ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                ui.add(egui::Label::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).selectable(true));
                 ui.label("Sliding-window night-sky timelapse stacker.");
                 ui.label(format!("License: {}", env!("CARGO_PKG_LICENSE")));
                 ui.hyperlink(REPO_URL);

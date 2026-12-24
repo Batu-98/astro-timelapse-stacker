@@ -10,17 +10,20 @@ pub(crate) const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Navigation", "L", "Show / hide frames panel"),
     ("Navigation", "S", "Show / hide alignment stars"),
     ("Navigation", "M", "Show / hide sky mask overlay"),
+    ("Navigation", "Double-click", "Fit image / 100% (Pan tool)"),
+    ("Navigation", "Middle-drag / Right-drag", "Pan with any tool"),
     ("Mask", "P", "Pan"),
     ("Mask", "B", "Paint sky"),
     ("Mask", "E", "Erase ground"),
     ("Mask", "H", "Horizon line"),
     ("Mask", "[ / ]", "Smaller / larger brush"),
     ("Mask", "Ctrl+Z", "Undo mask edit (sky mask, or the mask layer being edited)"),
-    ("Mask", "Ctrl+Y", "Redo mask layer edit"),
+    ("Mask", "Ctrl+Y / Ctrl+Shift+Z", "Redo mask layer edit"),
     ("File", "Ctrl+N", "New session"),
     ("File", "Ctrl+O", "Open input folder"),
     ("File", "Ctrl+S", "Save preset as…"),
     ("File", "?", "This list"),
+    ("Sliders", "Double-click", "Reset an adjustment or mask slider"),
 ];
 
 pub(crate) fn next_view(m: PreviewViewMode) -> PreviewViewMode {
@@ -31,8 +34,53 @@ pub(crate) fn next_view(m: PreviewViewMode) -> PreviewViewMode {
     }
 }
 
+/// Windows and dialogs that Esc closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dialog {
+    Overwrite,
+    Memory,
+    FoundMask,
+    CatalogLicence,
+    Settings,
+    CatalogOffer,
+    Shortcuts,
+    About,
+}
+
 impl TlStackApp {
+    /// The open window or dialog that Esc closes next: questions first, then plain windows.
+    pub(crate) fn top_dialog(&self) -> Option<Dialog> {
+        [
+            (self.overwrite_dialog.is_some(), Dialog::Overwrite),
+            (self.memory_dialog.is_some(), Dialog::Memory),
+            (self.found_mask.is_some(), Dialog::FoundMask),
+            (self.show_settings && self.show_catalog_licence, Dialog::CatalogLicence),
+            (self.show_settings, Dialog::Settings),
+            (self.show_catalog_offer, Dialog::CatalogOffer),
+            (self.show_shortcuts, Dialog::Shortcuts),
+            (self.show_about, Dialog::About),
+        ]
+        .into_iter()
+        .find_map(|(open, dialog)| open.then_some(dialog))
+    }
+
+    /// Closes the topmost dialog the way its Cancel button does.
+    fn close_top_dialog(&mut self) {
+        match self.top_dialog() {
+            Some(Dialog::Overwrite) => self.overwrite_dialog = None,
+            Some(Dialog::Memory) => self.memory_dialog = None,
+            Some(Dialog::FoundMask) => self.found_mask = None,
+            Some(Dialog::CatalogLicence) => self.show_catalog_licence = false,
+            Some(Dialog::Settings) => self.show_settings = false,
+            Some(Dialog::CatalogOffer) => self.answer_catalog_offer(false),
+            Some(Dialog::Shortcuts) => self.show_shortcuts = false,
+            Some(Dialog::About) => self.show_about = false,
+            None => {}
+        }
+    }
+
     pub(crate) fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        let left_text_field = std::mem::replace(&mut self.had_keyboard_focus, ctx.wants_keyboard_input());
         if ctx.wants_keyboard_input() {
             return;
         }
@@ -150,8 +198,9 @@ impl TlStackApp {
         if do_help {
             self.show_shortcuts = !self.show_shortcuts;
         }
-        if do_esc {
-            self.show_shortcuts = false;
+        // Esc in a text field or an open list only leaves that.
+        if do_esc && !left_text_field && !ctx.memory(|m| m.any_popup_open()) {
+            self.close_top_dialog();
         }
         if do_frames && !self.input_frames.is_empty() {
             self.show_frames_panel = !self.show_frames_panel;
@@ -215,8 +264,8 @@ mod tests {
     #[test]
     fn shortcut_table_has_no_duplicate_keys() {
         let mut seen = std::collections::HashSet::new();
-        for (_, keys, _) in SHORTCUTS {
-            assert!(seen.insert(*keys), "duplicate {keys}");
+        for (group, keys, _) in SHORTCUTS {
+            assert!(seen.insert((*group, *keys)), "duplicate {group} / {keys}");
         }
     }
 
