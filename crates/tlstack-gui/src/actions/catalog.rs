@@ -164,6 +164,29 @@ impl TlStackApp {
     pub(crate) fn handle_catalog_checked(&mut self, gen: u64, status: CatalogStatus) {
         if gen == self.catalog_check_gen && !self.is_catalog_downloading() {
             self.catalog_status = status;
+            // Settings shows the download itself.
+            self.show_catalog_offer = matches!(self.catalog_status, CatalogStatus::Missing)
+                && !self.catalog_offer_answered
+                && !self.show_settings;
+        }
+    }
+
+    /// No usable catalog, and none on its way.
+    pub(crate) fn catalog_needs_install(&self) -> bool {
+        matches!(
+            self.catalog_status,
+            CatalogStatus::Missing | CatalogStatus::Corrupt(_) | CatalogStatus::Failed(_)
+        )
+    }
+
+    /// The user's answer to the one-time offer. A download goes on in Settings, which shows the
+    /// data licence and the progress.
+    pub(crate) fn answer_catalog_offer(&mut self, download: bool) {
+        self.show_catalog_offer = false;
+        self.catalog_offer_answered = true;
+        if download {
+            self.show_settings = true;
+            self.request_catalog_download();
         }
     }
 

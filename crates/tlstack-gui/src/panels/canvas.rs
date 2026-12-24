@@ -207,20 +207,21 @@ impl TlStackApp {
             let split_active =
                 self.view_mode == PreviewViewMode::Split && self.stacked_tex.is_some();
             let split_x = img_rect.left() + img_rect.width() * self.split_pos;
-            let near_split = split_active
-                && resp
-                    .hover_pos()
-                    .or_else(|| resp.interact_pointer_pos())
-                    .is_some_and(|p| {
-                        (p.x - split_x).abs() <= 10.0
-                            && p.y >= img_rect.top()
-                            && p.y <= img_rect.bottom()
-                    });
+            let on_split = |p: egui::Pos2| {
+                split_active
+                    && (p.x - split_x).abs() <= SPLIT_GRAB
+                    && p.y >= img_rect.top()
+                    && p.y <= img_rect.bottom()
+            };
+            let near_split = resp.hover_pos().or_else(|| resp.interact_pointer_pos()).is_some_and(on_split);
+            // A drag is reported only after the pointer has moved, so where it began counts, not
+            // where the pointer is by now.
+            let press = ui.input(|i| i.pointer.press_origin());
             if near_split || self.dragging_split {
                 ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::ResizeHorizontal);
             }
             let primary_down = ui.input(|i| i.pointer.primary_down());
-            if split_active && resp.drag_started() && near_split && primary_down {
+            if resp.drag_started() && primary_down && press.is_some_and(on_split) {
                 self.dragging_split = true;
             }
             if self.dragging_split {
@@ -374,18 +375,37 @@ impl TlStackApp {
                                 self.push_mask_undo();
                                 self.mask_stroke_active = true;
                             }
-                            if resp.clicked() || resp.dragged() {
+                            if resp.drag_started() {
+                                self.mask_stroke_last = press.map(|p| {
+                                    let nx = ((p.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
+                                    let ny = ((p.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
+                                    self.cfg.orientation.unmap_norm_point(nx, ny)
+                                });
+                            }
+                            let stroke_ends = resp.drag_stopped() && self.mask_stroke_active;
+                            if resp.clicked() || resp.dragged() || stroke_ends {
                                 if let Some(mask) = &mut self.sky_mask {
-                                    let mx = src_nx * (mask.width - 1) as f32;
-                                    let my = src_ny * (mask.height - 1) as f32;
+                                    let size = ((mask.width - 1) as f32, (mask.height - 1) as f32);
+                                    let to_px = |(x, y): (f32, f32)| (x * size.0, y * size.1);
                                     let r =
                                         self.brush_radius_norm * mask.width.max(mask.height) as f32;
-                                    mask.paint_circle(mx, my, r, 0.65, paint_sky);
-                                    self.mask_tex_dirty = true;
+                                    let to = (src_nx, src_ny);
+                                    let from = self.mask_stroke_last.replace(to).unwrap_or(to);
+                                    let new = mask.paint_stroke(to_px(from), to_px(to), r, 0.65, paint_sky);
+                                    let old = self.mask_painted.unwrap_or(new);
+                                    self.mask_painted = Some([
+                                        old[0].min(new[0]),
+                                        old[1].min(new[1]),
+                                        old[2].max(new[2]),
+                                        old[3].max(new[3]),
+                                    ]);
+                                    // The tint is drawn at the start of the next frame.
+                                    ctx.request_repaint();
                                 }
                             }
                             if !resp.dragged() {
                                 self.mask_stroke_active = false;
+                                self.mask_stroke_last = None;
                             }
                         }
                         CanvasTool::HorizonLine => {
@@ -417,6 +437,7 @@ impl TlStackApp {
                     }
                 } else {
                     self.mask_stroke_active = false;
+                    self.mask_stroke_last = None;
                 }
 
                 // Visual cursor preview for brush / horizon line
@@ -492,6 +513,8 @@ impl TlStackApp {
                     });
             }
 
+            self.show_outdated_preview_note(ctx, rect);
+
             // Active drag-and-drop overlay
             if is_hovering_files {
                 painter.rect_filled(
@@ -514,6 +537,44 @@ impl TlStackApp {
                 );
             }
         });
+    }
+}
+
+/// How far from the split line, in points, it can still be grabbed; a little wider than its handle.
+const SPLIT_GRAB: f32 = 14.0;
+
+impl TlStackApp {
+    /// Note over the picture while it does not show the current astro settings.
+    fn show_outdated_preview_note(&mut self, ctx: &egui::Context, canvas: egui::Rect) {
+        let Some((text, new_stack)) = self.astro_preview_outdated() else {
+            return;
+        };
+        let mut update = false;
+        egui::Area::new(egui::Id::new("outdated_preview_note"))
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(egui::pos2(canvas.center().x, canvas.bottom() - 16.0))
+            .show(ctx, |ui| {
+                let p = palette(ui.visuals());
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(egui::Stroke::new(1.5_f32, p.warn))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .shadow(ui.visuals().popup_shadow)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(ph::WARNING).color(p.warn));
+                            ui.label(egui::RichText::new(text).color(p.text));
+                            let idle = !self.is_batch_running;
+                            update = primary_button(ui, ph::ARROWS_CLOCKWISE, "Update preview", idle).clicked();
+                        });
+                    });
+            });
+        if update && new_stack {
+            self.request_preview_stack();
+        } else if update {
+            self.refresh_preview_now();
+        }
     }
 }
 

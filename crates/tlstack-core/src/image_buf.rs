@@ -1,4 +1,5 @@
 use crate::error::{Result, TlError};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -321,33 +322,58 @@ impl SkyMask {
 
     /// Paint a circular brush stroke (set `paint_sky = true` for sky, `false` to erase to ground).
     pub fn paint_circle(&mut self, cx: f32, cy: f32, radius: f32, hardness: f32, paint_sky: bool) {
+        self.paint_stroke((cx, cy), (cx, cy), radius, hardness, paint_sky);
+    }
+
+    /// Paint one straight piece of a brush stroke, without gaps however long it is. Returns the
+    /// pixels that may have changed as `[x0, y0, x1, y1]`, ends included.
+    pub fn paint_stroke(
+        &mut self,
+        from: (f32, f32),
+        to: (f32, f32),
+        radius: f32,
+        hardness: f32,
+        paint_sky: bool,
+    ) -> [u32; 4] {
         let r = radius.max(1.0);
         let hard = hardness.clamp(0.0, 1.0);
-        let x0 = ((cx - r).floor().max(0.0)) as u32;
-        let x1 = ((cx + r).ceil().min((self.width.saturating_sub(1)) as f32)) as u32;
-        let y0 = ((cy - r).floor().max(0.0)) as u32;
-        let y1 = ((cy + r).ceil().min((self.height.saturating_sub(1)) as f32)) as u32;
+        let (right, bottom) = (self.width.saturating_sub(1) as f32, self.height.saturating_sub(1) as f32);
+        let x0 = (from.0.min(to.0) - r).floor().clamp(0.0, right) as u32;
+        let x1 = (from.0.max(to.0) + r).ceil().clamp(0.0, right) as u32;
+        let y0 = (from.1.min(to.1) - r).floor().clamp(0.0, bottom) as u32;
+        let y1 = (from.1.max(to.1) + r).ceil().clamp(0.0, bottom) as u32;
         let target = if paint_sky { 1.0 } else { 0.0 };
-
-        for y in y0..=y1 {
-            let dy = y as f32 - cy;
-            let row_off = (y as usize) * (self.width as usize);
-            for x in x0..=x1 {
-                let dx = x as f32 - cx;
-                let d = (dx * dx + dy * dy).sqrt() / r;
-                if d <= 1.0 {
-                    let strength = if d <= hard {
-                        1.0
-                    } else {
-                        let u = (1.0 - d) / (1.0 - hard).max(1e-4);
-                        u * u * (3.0 - 2.0 * u)
-                    };
-                    let idx = row_off + x as usize;
-                    let cur = self.alpha[idx];
-                    self.alpha[idx] = cur + (target - cur) * strength;
-                }
-            }
+        let (vx, vy) = (to.0 - from.0, to.1 - from.1);
+        let len2 = vx * vx + vy * vy;
+        let w = self.width as usize;
+        if w == 0 || self.height == 0 {
+            return [0; 4];
         }
+
+        self.alpha[y0 as usize * w..(y1 as usize + 1) * w]
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(row, line)| {
+                let py = (y0 as usize + row) as f32 - from.1;
+                for x in x0..=x1 {
+                    let px = x as f32 - from.0;
+                    // Nearest point of the piece.
+                    let t = if len2 > 0.0 { ((px * vx + py * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+                    let (dx, dy) = (px - t * vx, py - t * vy);
+                    let d = (dx * dx + dy * dy).sqrt() / r;
+                    if d <= 1.0 {
+                        let strength = if d <= hard {
+                            1.0
+                        } else {
+                            let u = (1.0 - d) / (1.0 - hard).max(1e-4);
+                            u * u * (3.0 - 2.0 * u)
+                        };
+                        let cur = line[x as usize];
+                        line[x as usize] = cur + (target - cur) * strength;
+                    }
+                }
+            });
+        [x0, y0, x1, y1]
     }
 
     /// Return a feathered (Gaussian-like 3-pass separable box blur) copy of the mask.

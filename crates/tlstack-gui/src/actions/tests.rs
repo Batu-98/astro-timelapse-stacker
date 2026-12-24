@@ -1228,6 +1228,79 @@ fn catalog_licence_dialog_shows_once() {
     assert!(app.catalog_cancel.is_none());
 }
 
+#[test]
+fn a_missing_catalog_is_offered_once() {
+    let mut app = TlStackApp::new_for_test();
+    app.handle_catalog_checked(app.catalog_check_gen, CatalogStatus::Corrupt("bad".into()));
+    assert!(!app.show_catalog_offer, "a damaged catalog is not a first start");
+    app.handle_catalog_checked(app.catalog_check_gen, CatalogStatus::Missing);
+    assert!(app.show_catalog_offer);
+    app.answer_catalog_offer(false);
+    assert!(!app.show_catalog_offer && !app.show_settings);
+
+    let mut next = TlStackApp::new_for_test();
+    next.restore_persisted(app.to_persisted_state());
+    next.handle_catalog_checked(next.catalog_check_gen, CatalogStatus::Missing);
+    assert!(!next.show_catalog_offer, "asked before");
+
+    // Nothing is downloaded before the data licence is accepted.
+    let mut app = TlStackApp::new_for_test();
+    app.handle_catalog_checked(app.catalog_check_gen, CatalogStatus::Missing);
+    app.answer_catalog_offer(true);
+    assert!(app.show_settings && app.show_catalog_licence && !app.is_catalog_downloading());
+
+    let mut app = TlStackApp::new_for_test();
+    app.show_settings = true;
+    app.handle_catalog_checked(app.catalog_check_gen, CatalogStatus::Missing);
+    assert!(!app.show_catalog_offer, "Settings shows the download already");
+}
+
+type Texts = Vec<(String, egui::Pos2)>;
+type Rects = Vec<(egui::Rect, egui::Color32)>;
+
+/// Texts and filled rectangles of the settings window after it has settled.
+fn draw_settings(app: &mut TlStackApp, height: f32) -> (Texts, Rects) {
+    fn walk(shape: &egui::Shape, texts: &mut Texts, rects: &mut Rects) {
+        match shape {
+            egui::Shape::Vec(list) => list.iter().for_each(|s| walk(s, texts, rects)),
+            egui::Shape::Text(t) => texts.push((t.galley.text().to_string(), t.pos)),
+            egui::Shape::Rect(r) => rects.push((r.rect, r.fill)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    crate::ui::icons::install_fonts(&ctx);
+    crate::ui::theme::install(&ctx, app.theme);
+    app.show_settings = true;
+    app.gpu_probe_started = true;
+    let mut out = None;
+    for i in 0..8 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, height))),
+            time: Some(i as f64 * 0.1),
+            ..Default::default()
+        };
+        out = Some(ctx.run(input, |ctx| app.show_settings_window(ctx)));
+    }
+    let (mut texts, mut rects) = (Vec::new(), Vec::new());
+    for s in &out.unwrap().shapes {
+        walk(&s.shape, &mut texts, &mut rects);
+    }
+    (texts, rects)
+}
+
+#[test]
+fn settings_start_with_the_catalog_and_show_the_scroll_bar() {
+    let mut app = TlStackApp::new_for_test();
+    app.catalog_status = CatalogStatus::Missing;
+    // The pointer is nowhere near the window.
+    let (texts, rects) = draw_settings(&mut app, 600.0);
+    let y = |part: &str| texts.iter().find(|(t, _)| t.to_lowercase().contains(part)).unwrap_or_else(|| panic!("{part}: {texts:?}")).1.y;
+    assert!(y("star catalog") < y("compute backend"));
+    let handle = rects.iter().any(|(r, fill)| r.width() > 3.0 && r.width() < 14.0 && r.height() > 100.0 && fill.a() > 60);
+    assert!(handle, "no visible scroll bar: {rects:?}");
+}
+
 fn ready_catalog(tag: &str) -> CatalogStatus {
     let dir = temp_frames_dir(tag, &[]);
     write_test_catalog(&dir, "gui-test-1");
@@ -1702,4 +1775,99 @@ fn only_the_latest_rc_astro_check_counts() {
     let info = tlstack_core::RcAstroInfo { version: "2.7.0".into(), schema: 6, bxt: true, nxt: false };
     app.handle_rc_astro_checked(5, RcAstroStatus::Ready(info));
     assert_eq!(app.rc_astro_status.licences(), (true, false));
+}
+
+/// Run the canvas with these pointer events, one step per frame.
+fn drive_canvas(app: &mut TlStackApp, steps: &[&[egui::Event]]) {
+    let ctx = egui::Context::default();
+    crate::ui::icons::install_fonts(&ctx);
+    crate::ui::theme::install(&ctx, app.theme);
+    let idle: &[egui::Event] = &[];
+    let warm_up = [idle, idle, idle];
+    for (i, events) in warm_up.iter().chain(steps).enumerate() {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))),
+            time: Some(i as f64 * 0.016),
+            events: events.to_vec(),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.rebuild_textures_if_needed(ctx);
+            app.show_canvas(ctx);
+        });
+    }
+}
+
+fn button(x: f32, y: f32, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos: egui::pos2(x, y),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    }
+}
+
+fn canvas_app() -> TlStackApp {
+    let mut app = TlStackApp::new_for_test();
+    app.input_frames = vec![PathBuf::from("a.png")];
+    app.current_image = Some(LinearImage::new_zeroed(900, 600));
+    app.textures_dirty = true;
+    app
+}
+
+#[test]
+fn a_fast_drag_moves_the_split_line() {
+    let mut app = canvas_app();
+    app.stacked_preview = Some(LinearImage::new_zeroed(900, 600));
+    app.view_mode = PreviewViewMode::Split;
+    app.split_pos = 0.5;
+    app.zoom = 3.0;
+    let to = |x| egui::Event::PointerMoved(egui::pos2(x, 300.0));
+    drive_canvas(&mut app, &[&[to(445.0)], &[button(445.0, 300.0, true)], &[to(600.0)], &[to(700.0)], &[button(700.0, 300.0, false)]]);
+    assert!(app.split_pos > 0.55, "split at {}", app.split_pos);
+    assert_eq!(app.pan, egui::Vec2::ZERO, "the picture must not move instead");
+}
+
+#[test]
+fn a_fast_brush_stroke_has_no_gaps() {
+    let mut app = canvas_app();
+    app.cfg.stack.ground_mode = GroundMode::ReferenceOnly;
+    app.sky_mask = Some(SkyMask { width: 900, height: 600, alpha: vec![0.0; 900 * 600] });
+    app.tool = CanvasTool::PaintSky;
+    app.brush_radius_norm = 0.02;
+    let to = |x| egui::Event::PointerMoved(egui::pos2(x, 300.0));
+    drive_canvas(&mut app, &[&[to(100.0)], &[button(100.0, 300.0, true)], &[to(400.0)], &[to(800.0)], &[button(800.0, 300.0, false)], &[]]);
+    let mask = app.sky_mask.as_ref().unwrap();
+    let gaps = (110..790).filter(|x| mask.get(*x, 300) < 0.99).count();
+    assert_eq!(gaps, 0);
+    assert_eq!(app.mask_undo_stack.len(), 1, "one stroke is one undo step");
+    assert!(app.mask_painted.is_none() && !app.mask_stroke_active);
+}
+
+#[test]
+fn an_old_preview_is_marked_when_astro_settings_change() {
+    let mut app = TlStackApp::new_for_test();
+    app.cfg.astro.star_shape_enabled = true;
+    assert!(app.astro_preview_outdated().is_none(), "there is no preview yet");
+    app.cfg.astro.star_shape_enabled = false;
+    send_star_preview(&mut app, 10, None, None);
+    assert!(app.astro_preview_outdated().is_none());
+    app.cfg.astro.star_shape_enabled = true;
+    assert!(app.astro_preview_outdated().is_some_and(|(_, new_stack)| new_stack));
+    app.cfg.astro.star_shape_enabled = false;
+
+    // RC Astro switched off in Settings: the processed picture is still on screen.
+    app.rc_astro_on = true;
+    app.cfg.rc_astro.nxt_enabled = true;
+    app.preview_rc_astro = app.rc_astro_in_use();
+    assert!(app.astro_preview_outdated().is_none());
+    app.rc_astro_on = false;
+    assert!(app.astro_preview_outdated().is_some_and(|(_, new_stack)| new_stack));
+    app.preview_rc_astro = app.rc_astro_in_use();
+
+    // Other options redraw by themselves, unless Auto is off.
+    app.schedule_preview_refresh();
+    assert!(app.astro_preview_outdated().is_none());
+    app.auto_preview = false;
+    assert!(app.astro_preview_outdated().is_some_and(|(_, new_stack)| !new_stack));
 }

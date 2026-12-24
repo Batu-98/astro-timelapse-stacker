@@ -1,5 +1,6 @@
 mod bottom_bar;
 mod canvas;
+mod catalog_dialog;
 mod frames;
 pub(crate) mod layer_canvas;
 mod memory_dialog;

@@ -9,7 +9,9 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - CLI: `--bxt [SHARPEN]`, `--nxt [DENOISE]`, `--nxt-color` and `--rc-astro <PATH>`. A preset alone does not start the tools.
 
 ### Changed
-- The Settings window scrolls when it is taller than the screen.
+- The Settings window scrolls when it is taller than the screen, and its scroll bar is always visible.
+- **Star catalog:** when no catalog is found, the program offers the download once at the start. In Settings the catalog is now the first section, and it is highlighted until it is installed. Nothing is downloaded before you accept the data licence.
+- **Old previews say so:** when an astro setting needs a new preview (or *Auto* is off), a note with *Update preview* appears over the picture.
 - **Star shape correction is a new tool.** The old one only squeezed the bright core of a star. The new one learns from your own sequence how the lens smears stars in each part of the frame, takes that smear out and puts its light back into the star as a round point. It uses no AI, no catalog and no plate solving. On four nights (24 mm f/1.4 on a Nikon Z6 II, three nights; 14 mm f/4 on a Nikon D5300) the light in the wings of clearly smeared stars fell from 0.44-0.61 to 0.08-0.30 of the star's light, with the same total light and colour, no more flicker than before and no change to the ground. Each star is followed through the sequence, so faint stars are corrected too and do not pulse.
   - It takes about 3 s more per 24 MP frame and up to a minute before the first frame, for learning (measured on a Core i5-14600K).
   - Trails that are the same over the whole frame, as from a tracking error or a long exposure, are **no longer** taken out. Where a region is a little worse than the sharpest one, its brighter stars can become round while faint ones keep their trail.
@@ -18,6 +20,8 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
   - The preview has only one stack, so it corrects fewer faint stars than the export.
 
 ### Fixed
+- **Sky mask brush:** a fast stroke is one line instead of separate dots, and painting on large photos no longer lags.
+- The line between *Original* and *Stacked* can be grabbed reliably, also with a fast drag.
 - **Frames of other stars are no longer stacked.** Any four star pairs used to count as an alignment, so a frame with unrelated stars (gaps in clouds, or far apart in time) could be warped to the wrong place and stacked without a word. A frame now needs more matches than chance gives; otherwise it is skipped and counted. This also applies to the preview and the meteor layers.
 - **A satellite or aircraft trail in the reference frame** no longer spoils the alignment of its window. The false stars along the trail could move the neighbour frames by up to 100 px.
 - **Lightroom `.xmp` import** no longer takes the settings stored inside a profile (`crs:Look`) for the photo's own exposure, white balance and tone curve.

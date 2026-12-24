@@ -21,6 +21,8 @@ Reusable verification checklist for the end of each development phase and before
 - [x] Run **Preview Window** (`Space`): verify `Original` / `Split` (draggable divider) / `Stacked` (`V`), `F` (Fit), and `1` (true 1:1 pixel zoom)
 - [ ] Open **Freeze Ground & Sky Mask** (`B` / `E` / `H`): paint sky, erase ground, draw horizon line, adjust brush size (`[` / `]`), and undo (`Ctrl+Z`)
 - [x] Verify Dark, Light, and System themes (`View ▸ Theme` and top-right switch) keep the preview canvas dark and readable
+- [ ] On a 24 MP frame, hold the sky brush and drag fast: one line without gaps or lag, also when the picture is turned; one `Ctrl+Z` removes the whole stroke
+- [ ] In *Split* view, zoomed in, press on the line between *Original* and *Stacked* and drag at once, slowly and fast: the line moves, never the picture
 
 ## 3. Layered Masks (`Photo Adjustments & Masks`)
 
@@ -53,8 +55,9 @@ Reusable verification checklist for the end of each development phase and before
 - [ ] Star Shape Correction: a sequence it cannot learn from (for example 3 frames with few stars) finishes, and a message says why the stars were left alone
 - [ ] Test **Anti-Flicker**, **Star Reduction**, **Star Saturation**, **Star Color Calibration**, and **Chroma Denoise** in both proxy preview and full-resolution export
 - [ ] Switch **Star colour calibration** to **Gaia catalog**, in both themes: without the catalog a note points to Settings; with it, *Run Preview Window* shows the catalog colours, and the export summary counts the frames. Preview and export look the same
-- [ ] **Settings ▸ RC Astro** is off after a fresh start, and *Astro Settings* shows nothing of it. Switch it on, in both themes: version and licences appear, and *Astro Settings* gets the RC Astro group. A wrong program under *Browse…* gives a clear message
+- [x] **Settings ▸ RC Astro** is off after a fresh start, and *Astro Settings* shows nothing of it. Switch it on, in both themes: version and licences appear, and *Astro Settings* gets the RC Astro group. A wrong program under *Browse…* gives a clear message
 - [ ] With a painted sky mask, turn on both tools and click *Run Preview Window*: small round stars, less noise, ground not sharpened, no bright line along the ridge. Moving a slider shows the note that the preview is outdated
+- [ ] After *Run Preview Window*, change an astro setting that needs a new preview (for example BlurXTerminator), or switch RC Astro off in Settings: a note under the picture says that you see the old preview, and *Update preview* makes a new one. With *Auto* off the note also appears for the other astro settings
 - [ ] Run a short export with both tools, watch the video for flickering stars, and cancel once in the middle: it stops at once, no `tlstack_rc_*` folder stays in the temporary folder, and no `rc-astro` process is left
 
 ## 7. Compute Backend & Program Settings
@@ -62,6 +65,7 @@ Reusable verification checklist for the end of each development phase and before
 - [x] Open **Settings** (`Program Settings` modal) and confirm the UI does not freeze while GPU adapter info shows `"Detecting GPU…"` and resolves asynchronously
 - [x] Switch between `CPU`, `GPU`, and `Auto (Fastest)` and run `Refresh` + batch export
 - [ ] Trigger GPU-unavailable / fallback path (or verify on a CPU-only machine) and confirm `"GPU unavailable — running on CPU"` (or partial-fallback report) displays clearly via Toast without corrupting output
+- [ ] Start without a star catalog: the download is offered once and, after *Not now*, not again. *Download* opens **Settings** with the data licence; the catalog section is on top and highlighted until it is installed. The scroll bar is always visible, in both themes
 - [x] Test CPU performance profiles (`Eco` / `Balanced` / `Max`), manual thread limit, proxy resolution slider, and `Clear Cache`
 
 ## 8. Output, Video Export, Watermark & Meteor TIFF

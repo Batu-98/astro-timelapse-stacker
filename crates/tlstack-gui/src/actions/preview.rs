@@ -20,6 +20,20 @@ impl TlStackApp {
         self.mask_tex_dirty = true;
     }
 
+    /// Why the stacked picture on screen does not match the astro settings, and whether it takes
+    /// a new stack (otherwise Refresh is enough). `None` when it is up to date.
+    pub(crate) fn astro_preview_outdated(&self) -> Option<(&'static str, bool)> {
+        if self.stacked_preview.is_none() || self.is_previewing || self.view_mode == PreviewViewMode::Original {
+            return None;
+        }
+        let colours_missing = self.star_color_refs.is_none() && self.star_color_solve_config().is_some();
+        if self.rc_astro_preview_outdated() || self.star_shape_preview_outdated() || colours_missing {
+            return Some(("Settings changed: you see the old preview.", true));
+        }
+        (!self.auto_preview && self.pending_preview_since.is_some())
+            .then_some(("Settings changed: you see the old preview (Auto is off).", false))
+    }
+
     pub(super) fn resolve_loaded_watermark(&mut self) -> Option<Arc<LoadedWatermark>> {
         if !self.cfg.watermark.is_active() {
             return None;
@@ -400,8 +414,9 @@ impl TlStackApp {
             }
         }
 
-        if self.mask_tex_dirty {
-            self.mask_tex_dirty = false;
+        let painted = self.mask_painted.take();
+        if self.mask_tex_dirty || painted.is_some() {
+            let redraw_all = std::mem::take(&mut self.mask_tex_dirty);
             self.astro_mask_key = None;
             // The astro stage only works on the sky, so an edited mask changes the stacked
             // preview too: redraw it (debounced, so a brush stroke stays smooth).
@@ -412,35 +427,74 @@ impl TlStackApp {
             if (self.cfg.astro.is_active() && self.stacked_preview.is_some() && !stacked_redrawn) || layers_follow_sky {
                 self.schedule_preview_refresh();
             }
-            if let Some(mask) = &self.sky_mask {
-                let mut rgba = vec![0u8; (mask.width as usize) * (mask.height as usize) * 4];
-                let style = self.mask_overlay;
-                let max_alpha = style.max_alpha();
-                for (i, &a) in mask.alpha.iter().enumerate() {
-                    let base = i * 4;
-                    // Soft tint over the highlighted region (sky, or ground when swapped).
-                    let weight = style.highlighted(a).clamp(0.0, 1.0);
-                    if weight > 0.02 {
-                        rgba[base] = style.color[0];
-                        rgba[base + 1] = style.color[1];
-                        rgba[base + 2] = style.color[2];
-                        rgba[base + 3] = (weight * max_alpha) as u8;
-                    }
-                }
-                let (oriented_rgba, ow, oh) =
-                    self.cfg.orientation.apply_to_rgba8(&rgba, mask.width, mask.height);
-                let ci = egui::ColorImage::from_rgba_unmultiplied(
-                    [ow as usize, oh as usize],
-                    &oriented_rgba,
-                );
-                self.mask_tex = Some(ctx.load_texture(
-                    "sky_mask",
-                    ci,
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
+            let painted = painted.filter(|_| !redraw_all);
+            self.draw_mask_tint(ctx, painted);
         }
     }
+
+    /// Draw the tint of the sky mask, or only the part under `painted` when the rest is up to date.
+    fn draw_mask_tint(&mut self, ctx: &egui::Context, painted: Option<[u32; 4]>) {
+        let Some(mask) = &self.sky_mask else {
+            return;
+        };
+        let (tw, th) = tint_size(mask);
+        let turned = self.cfg.orientation;
+        let part = |area: [u32; 4]| {
+            let rgba = tint_part(mask, &self.mask_overlay, area);
+            let (rgba, w, h) = turned.apply_to_rgba8(&rgba, area[2] - area[0], area[3] - area[1]);
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
+        };
+        let full_size = if turned.rotation_quarter_turns % 2 == 1 { [th, tw] } else { [tw, th] };
+        let full_size = full_size.map(|v| v as usize);
+        if let (Some(px), Some(tex)) = (painted, self.mask_tex.as_mut().filter(|t| t.size() == full_size)) {
+            // One texel more on every side, for rounding.
+            let scale = |v: u32, tint: u32, size: u32| (v as u64 * tint as u64 / size.max(1) as u64) as u32;
+            let area = [
+                scale(px[0], tw, mask.width).saturating_sub(1),
+                scale(px[1], th, mask.height).saturating_sub(1),
+                (scale(px[2], tw, mask.width) + 2).min(tw),
+                (scale(px[3], th, mask.height) + 2).min(th),
+            ];
+            let corner = |x: u32, y: u32| turned.map_norm_point(x as f32 / tw as f32, y as f32 / th as f32);
+            let (a, b) = (corner(area[0], area[1]), corner(area[2], area[3]));
+            let at = [
+                (a.0.min(b.0) * full_size[0] as f32).round() as usize,
+                (a.1.min(b.1) * full_size[1] as f32).round() as usize,
+            ];
+            tex.set_partial(at, part(area), egui::TextureOptions::LINEAR);
+        } else {
+            self.mask_tex = Some(ctx.load_texture("sky_mask", part([0, 0, tw, th]), egui::TextureOptions::LINEAR));
+        }
+    }
+}
+
+/// Size of the mask tint. A mask has the size of the photo; its soft tint needs less.
+fn tint_size(mask: &SkyMask) -> (u32, u32) {
+    const LONG_SIDE: u32 = 2048;
+    let long = mask.width.max(mask.height).max(1);
+    if long <= LONG_SIDE {
+        return (mask.width, mask.height);
+    }
+    let fit = |v: u32| ((v as f32 * LONG_SIDE as f32 / long as f32).round() as u32).max(1);
+    (fit(mask.width), fit(mask.height))
+}
+
+/// RGBA of the tint texels `[x0, y0, x1, y1]` (ends left out), not turned yet.
+fn tint_part(mask: &SkyMask, style: &MaskOverlayStyle, area: [u32; 4]) -> Vec<u8> {
+    let (tw, th) = tint_size(mask);
+    let source = |t: u32, tint: u32, size: u32| ((2 * t as u64 + 1) * size as u64 / (2 * tint as u64)) as usize;
+    let max_alpha = style.max_alpha();
+    let mut rgba = Vec::with_capacity(((area[2] - area[0]) * (area[3] - area[1])) as usize * 4);
+    for y in area[1]..area[3] {
+        let row = source(y, th, mask.height) * mask.width as usize;
+        for x in area[0]..area[2] {
+            // Soft tint over the highlighted region (sky, or ground when swapped).
+            let weight = style.highlighted(mask.alpha[row + source(x, tw, mask.width)]).clamp(0.0, 1.0);
+            let [r, g, b] = style.color;
+            rgba.extend(if weight > 0.02 { [r, g, b, (weight * max_alpha) as u8] } else { [0; 4] });
+        }
+    }
+    rgba
 }
 
 /// What the stacked preview shows before the astro stage.
@@ -569,4 +623,50 @@ pub(super) fn astro_oriented_proxy(
     let oriented = Arc::new(orient.apply_to_image(&processed));
     cache.insert(StageId::OrientedProxy, oriented_key, Arc::clone(&oriented));
     oriented
+}
+
+#[cfg(test)]
+mod tint_tests {
+    use super::*;
+
+    /// The tint drawn in parts while painting equals the tint drawn at once.
+    #[test]
+    fn painted_parts_match_the_whole_tint() {
+        for q in 0..4u8 {
+            for flip_h in [false, true] {
+                let ctx = egui::Context::default();
+                let mut app = TlStackApp::new_for_test();
+                app.cfg.orientation = Orientation { rotation_quarter_turns: q, flip_h, flip_v: false };
+                app.sky_mask = Some(SkyMask { width: 5000, height: 3001, alpha: vec![0.0; 5000 * 3001] });
+                let mut drawn: Option<egui::ColorImage> = None;
+                let mut frame = |app: &mut TlStackApp, full: bool| {
+                    app.mask_tex_dirty = full;
+                    let out = ctx.run(Default::default(), |ctx| app.rebuild_textures_if_needed(ctx));
+                    let id = app.mask_tex.as_ref().unwrap().id();
+                    for (_, delta) in out.textures_delta.set.iter().filter(|(i, _)| *i == id) {
+                        let egui::ImageData::Color(img) = &delta.image else { panic!("a colour picture") };
+                        match delta.pos {
+                            None => drawn = Some(img.as_ref().clone()),
+                            Some([x, y]) => {
+                                let all = drawn.as_mut().unwrap();
+                                assert!(!full && img.size[0] < all.size[0] / 2, "only a part");
+                                for (r, line) in img.pixels.chunks(img.size[0]).enumerate() {
+                                    let at = (y + r) * all.size[0] + x;
+                                    all.pixels[at..at + line.len()].copy_from_slice(line);
+                                }
+                            }
+                        }
+                    }
+                    drawn.clone().unwrap()
+                };
+                frame(&mut app, true);
+                let area = app.sky_mask.as_mut().unwrap().paint_stroke((400.0, 700.0), (1200.0, 1500.0), 150.0, 0.65, true);
+                app.mask_painted = Some(area);
+                let parts = frame(&mut app, false);
+                let whole = frame(&mut app, true);
+                assert!(parts.pixels == whole.pixels, "turned {q}, mirrored {flip_h}");
+                assert!(whole.pixels.iter().any(|p| p.a() > 0));
+            }
+        }
+    }
 }

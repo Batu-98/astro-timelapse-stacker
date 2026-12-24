@@ -80,6 +80,9 @@ pub(crate) struct PersistedGuiState {
     /// Whether the user accepted the star catalog data licence dialog.
     #[serde(default)]
     pub(crate) catalog_licence_accepted: bool,
+    /// The user answered the offer to download the star catalog; it is made only once.
+    #[serde(default)]
+    pub(crate) catalog_offer_answered: bool,
     /// Allow the user's own RC Astro tools. Off by default, also when they are installed.
     #[serde(default)]
     pub(crate) rc_astro_on: bool,
@@ -115,6 +118,7 @@ impl Default for PersistedGuiState {
             watermark: WatermarkConfig::default(),
             catalog_path: None,
             catalog_licence_accepted: false,
+            catalog_offer_answered: false,
             rc_astro_on: false,
             rc_astro_path: None,
         }

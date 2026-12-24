@@ -83,6 +83,10 @@ pub(crate) struct TlStackApp {
     pub(crate) mask_tex: Option<egui::TextureHandle>,
     pub(crate) textures_dirty: bool,
     pub(crate) mask_tex_dirty: bool,
+    /// Mask pixels changed by the brush since the tint was drawn (`[x0, y0, x1, y1]`, ends included).
+    pub(crate) mask_painted: Option<[u32; 4]>,
+    /// Last point of the sky mask stroke in progress (sensor-normalised).
+    pub(crate) mask_stroke_last: Option<(f32, f32)>,
 
     // Sky mask & editing tools (maintained at compact mask resolution <= 1200px for snappy painting)
     pub(crate) sky_mask: Option<SkyMask>,
@@ -197,6 +201,9 @@ pub(crate) struct TlStackApp {
     pub(crate) gpu_probe_started: bool,
     pub(crate) catalog_path: Option<PathBuf>,
     pub(crate) catalog_licence_accepted: bool,
+    pub(crate) catalog_offer_answered: bool,
+    /// Open "Download the star catalog?" dialog.
+    pub(crate) show_catalog_offer: bool,
     pub(crate) catalog_status: crate::actions::CatalogStatus,
     pub(crate) catalog_check_gen: u64,
     pub(crate) catalog_cancel: Option<Arc<AtomicBool>>,
@@ -293,6 +300,8 @@ impl TlStackApp {
             mask_tex: None,
             textures_dirty: false,
             mask_tex_dirty: false,
+            mask_painted: None,
+            mask_stroke_last: None,
             sky_mask: None,
             mask_undo_stack: Vec::new(),
             mask_search: None,
@@ -363,6 +372,8 @@ impl TlStackApp {
             gpu_probe_started: false,
             catalog_path: None,
             catalog_licence_accepted: false,
+            catalog_offer_answered: false,
+            show_catalog_offer: false,
             catalog_status: crate::actions::CatalogStatus::Missing,
             catalog_check_gen: 0,
             catalog_cancel: None,
@@ -499,6 +510,7 @@ impl TlStackApp {
         }
         self.catalog_path = saved.catalog_path;
         self.catalog_licence_accepted = saved.catalog_licence_accepted;
+        self.catalog_offer_answered = saved.catalog_offer_answered;
         self.rc_astro_on = saved.rc_astro_on;
         self.rc_astro_path = saved.rc_astro_path;
     }
@@ -538,7 +550,9 @@ impl eframe::App for TlStackApp {
         // Debounced (~180 ms) automatic proxy preview refresh when Auto mode is enabled
         if self.auto_preview {
             self.redraw_when_star_shape_switches();
-            if let Some(since) = self.pending_preview_since {
+            // Not in the middle of a brush stroke: that would stop the brush for a moment.
+            let painting = self.mask_stroke_active && ctx.input(|i| i.pointer.primary_down());
+            if let Some(since) = self.pending_preview_since.filter(|_| !painting) {
                 let elapsed = self.now - since;
                 if elapsed >= 0.18 {
                     self.pending_preview_since = None;

@@ -184,7 +184,7 @@ tlstack stack \
 
 ### Star Catalog and Plate Solving
 
-Plate solving needs the star catalog, which is not bundled. It is derived from ESA Gaia DR4 and the Hipparcos new reduction and licensed separately under **CC BY-NC 3.0 IGO** (credit: ESA, Gaia DPAC; commercial use needs permission from ESA). The program shows the licence and asks before downloading; it never downloads on its own.
+Plate solving needs the star catalog, which is not bundled. It is derived from ESA Gaia DR4 and the Hipparcos new reduction and licensed separately under **CC BY-NC 3.0 IGO** (credit: ESA, Gaia DPAC; commercial use needs permission from ESA). The program shows the licence and asks before downloading; it never downloads on its own. When no catalog is found, the GUI offers the download once at the start.
 
 Install it from the GUI (**Settings ▸ Star catalog ▸ Download**) or the CLI:
 

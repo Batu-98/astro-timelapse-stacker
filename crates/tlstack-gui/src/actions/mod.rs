@@ -344,6 +344,7 @@ impl TlStackApp {
             watermark: self.cfg.watermark.clone(),
             catalog_path: self.catalog_path.clone(),
             catalog_licence_accepted: self.catalog_licence_accepted,
+            catalog_offer_answered: self.catalog_offer_answered,
             rc_astro_on: self.rc_astro_on,
             rc_astro_path: self.rc_astro_path.clone(),
         }

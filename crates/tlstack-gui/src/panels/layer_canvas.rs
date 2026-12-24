@@ -148,7 +148,9 @@ impl TlStackApp {
                     }
                     if let (true, Some(ptr)) = (resp.clicked() || resp.dragged(), pointer) {
                         let p = to_sensor(ptr);
-                        let from = self.layer_stroke_last.unwrap_or(p);
+                        // A drag is reported a little after the press: start where it began.
+                        let press = painter.ctx().input(|i| i.pointer.press_origin()).filter(|_| resp.drag_started());
+                        let from = self.layer_stroke_last.or(press.map(to_sensor)).unwrap_or(p);
                         let (radius, flow, erase) = (self.layer_brush_radius, self.layer_brush_flow, self.layer_brush_erase);
                         if let MaskShape::Brush(brush) = &mut self.cfg.masks.layers[idx].shape {
                             if from == p {
