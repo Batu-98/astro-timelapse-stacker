@@ -11,6 +11,8 @@ const MODE: &str = "TL_FAKE_RC";
 /// File that gets one line per call of the fake tool.
 const LOG: &str = "TL_FAKE_RC_LOG";
 const SECRET: &str = "someone@example.com on user@COMPUTER";
+/// Name of this computer in the tests.
+const HOST: &str = "TestBox-7";
 
 // ---------------------------------------------------------------- the fake tool
 
@@ -42,6 +44,10 @@ fn fake_tool(mode: &str) -> i32 {
     };
     match mode {
         "error" => return fail(),
+        "error-host" => {
+            println!(r#"{{"event":"error","message":"No seat for {} (\\\\{HOST}\\me) left"}}"#, HOST.to_uppercase());
+            return 1;
+        }
         "error-later" if earlier_runs >= 1 => return fail(),
         "silent-error" => return 5,
         "unlicensed" => return 77,
@@ -93,6 +99,7 @@ impl Case {
         std::fs::create_dir_all(&dir).unwrap();
         std::env::set_var(MODE, mode);
         std::env::set_var(LOG, dir.join("calls.txt"));
+        std::env::set_var("COMPUTERNAME", HOST);
         Self {
             dir,
             exe: std::env::current_exe().unwrap(),
@@ -153,7 +160,7 @@ fn picture() -> LinearImage {
 
 fn message<T: std::fmt::Debug>(r: Result<T>) -> String {
     let text = r.expect_err("must fail").to_string();
-    for part in ["@", "example", "COMPUTER"] {
+    for part in ["@", "example", "COMPUTER", HOST, "TESTBOX"] {
         assert!(!text.contains(part), "leaks private data: {text}");
     }
     text
@@ -302,6 +309,7 @@ fn bxt_changes_the_sky_only() {
 fn failures_have_a_clear_message() {
     for (mode, text) in [
         ("error", "NoiseXTerminator failed: GPU lost for on today"),
+        ("error-host", "NoiseXTerminator failed: No seat for this computer this computer left"),
         ("silent-error", "NoiseXTerminator failed: exit code 5"),
         ("unlicensed", "NoiseXTerminator is not licensed"),
         ("no-output", "wrote no picture"),
@@ -397,6 +405,47 @@ fn preview_and_single_image_use_the_tools() {
     assert_eq!(c.runs(), before + 1, "a single image needs one run");
 }
 
+/// BlurXTerminator corrects star shapes itself, so the star shape correction must not even start.
+fn bxt_replaces_the_star_shape_correction() {
+    let c = Case::new("star_shape", "ok");
+    let list = frames(&c.dir);
+    let config = |settings| {
+        let mut cfg = run_config(&c, settings);
+        cfg.astro.star_shape_enabled = true;
+        cfg
+    };
+    let single = |allow_parts| {
+        Some(SingleImageConfig { ref_index: None, file_stem: "single".into(), allow_parts })
+    };
+    let by_bxt = |report: Option<StarCorrectionReport>| {
+        let why = report.expect("the correction was asked for").skipped;
+        why.is_some_and(|why| why.contains("BlurXTerminator"))
+    };
+    // Sequence, single image in RAM, single image in parts.
+    for (name, single_image) in [("sequence", None), ("ram", single(false)), ("parts", single(true))] {
+        let run = |tool: &str, settings| {
+            let mut cfg = config(settings);
+            cfg.single_image = single_image.clone();
+            let (out, mut stages) = (c.dir.join(format!("{name}_{tool}")), Vec::new());
+            let mut go = || {
+                process_sequence(&list, &out, None, &[], &[], &cfg, None, |p| stages.push(p.stage)).unwrap()
+            };
+            let report = if name == "parts" { sysinfo::with_free_memory_for_test(0, go) } else { go() };
+            assert_eq!(report.in_parts, name == "parts", "{name}");
+            let prepared = stages.iter().any(|s| s.contains("lens smear") || s.contains("star correction"));
+            (prepared, by_bxt(report.star_correction))
+        };
+        // A single image learns from its own stack, without a stage before it.
+        let prepares = name == "sequence";
+        assert_eq!(run("nxt", nxt()), (prepares, false), "{name}: NXT leaves star shapes to the correction");
+        assert_eq!(run("bxt", bxt()), (false, true), "{name}");
+    }
+    let show = |settings| preview_single_window(&list, 1, None, &[], &[], &config(settings)).unwrap();
+    assert!(!by_bxt(show(nxt()).star_correction));
+    let preview = show(bxt());
+    assert!(preview.corrected_image.is_none() && by_bxt(preview.star_correction));
+}
+
 fn main() {
     if let Ok(mode) = std::env::var(MODE) {
         std::process::exit(fake_tool(&mode));
@@ -419,6 +468,7 @@ fn main() {
         ("export_runs_the_tools_only_when_asked", export_runs_the_tools_only_when_asked),
         ("export_stops_at_the_first_failure", export_stops_at_the_first_failure),
         ("preview_and_single_image_use_the_tools", preview_and_single_image_use_the_tools),
+        ("bxt_replaces_the_star_shape_correction", bxt_replaces_the_star_shape_correction),
     ];
     // Like the usual harness: plain arguments are name filters. One after the other, because the
     // mode of the fake tool is an environment variable.

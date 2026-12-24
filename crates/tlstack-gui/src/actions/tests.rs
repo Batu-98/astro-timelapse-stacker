@@ -1678,6 +1678,42 @@ fn rc_astro_changes_make_the_preview_outdated() {
 }
 
 #[test]
+fn switching_rc_astro_off_says_that_the_preview_is_outdated() {
+    fn text(shape: &egui::Shape) -> String {
+        match shape {
+            egui::Shape::Text(t) => format!("{}\n", t.galley.text()),
+            egui::Shape::Vec(v) => v.iter().map(text).collect(),
+            _ => String::new(),
+        }
+    }
+    let shown = |app: &mut TlStackApp| {
+        let ctx = egui::Context::default();
+        crate::ui::icons::install_fonts(&ctx);
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 4000.0))),
+            ..Default::default()
+        };
+        let draw = |ctx: &egui::Context, app: &mut TlStackApp| {
+            egui::CentralPanel::default().show(ctx, |ui| app.section_astro(ui));
+        };
+        let _ = ctx.run(input(), |ctx| draw(ctx, app));
+        let out = ctx.run(input(), |ctx| draw(ctx, app));
+        out.shapes.iter().map(|s| text(&s.shape)).collect::<String>()
+    };
+    let (outdated, run_first) = ("RC Astro settings changed", "Run Preview Window to see these");
+    let mut app = TlStackApp::new_for_test();
+    app.rc_astro_on = true;
+    app.cfg.rc_astro.nxt_enabled = true;
+    assert!(shown(&mut app).contains(run_first), "there is no preview yet");
+    app.stacked_preview = Some(flat_image(10));
+    app.preview_rc_astro = app.rc_astro_in_use();
+    let now = shown(&mut app);
+    assert!(!now.contains(outdated) && !now.contains(run_first), "{now}");
+    app.rc_astro_on = false;
+    assert!(shown(&mut app).contains(outdated), "the processed preview is still on the screen");
+}
+
+#[test]
 fn a_preset_with_rc_astro_says_when_it_is_left_out() {
     let mut preset = StackPreset::default();
     preset.rc_astro.nxt_enabled = true;

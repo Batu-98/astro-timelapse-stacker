@@ -239,10 +239,39 @@ fn blend_sky(img: &mut LinearImage, sharp: &[u16], mask: &SkyMask) {
         });
 }
 
-/// Drop every word with an `@`: messages of the tool can name the account and the computer.
+/// Messages of the tool can name the account and the computer: drop every word with an `@` and
+/// write "this computer" for a word with the computer's name.
 fn clean(message: &str) -> String {
-    let words: Vec<&str> = message.split_whitespace().filter(|w| !w.contains('@')).collect();
+    clean_for(message, &computer_name().unwrap_or_default())
+}
+
+fn clean_for(message: &str, computer: &str) -> String {
+    /// Windows cuts the name in `COMPUTERNAME` to this length.
+    const SHORT_NAME: usize = 15;
+    let name = computer.split('.').next().unwrap_or_default().trim().to_lowercase();
+    let is_name = |part: &str| {
+        let part = part.to_lowercase();
+        !name.is_empty() && (part == name || name.chars().count() == SHORT_NAME && part.starts_with(&name))
+    };
+    let names_computer = |word: &str| {
+        word.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).any(is_name)
+    };
+    let words: Vec<&str> = message
+        .split_whitespace()
+        .filter(|w| !w.contains('@'))
+        .map(|w| if names_computer(w) { "this computer" } else { w })
+        .collect();
     words.join(" ")
+}
+
+fn computer_name() -> Option<String> {
+    let name = std::env::var("COMPUTERNAME").ok();
+    #[cfg(not(windows))]
+    let name = name.or_else(|| {
+        let out = run(Command::new("hostname"), None, Some(Duration::from_secs(5))).ok()?;
+        Some(out.stdout.trim().to_string())
+    });
+    name
 }
 
 fn last_error(events: &str) -> Option<String> {
@@ -334,5 +363,25 @@ impl Drop for TempDir {
             std::thread::sleep(POLL);
         }
         log::warn!("Cannot remove the temporary folder {}", self.0.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_do_not_name_the_computer() {
+        for (message, computer, want) in [
+            ("Not active on DESKTOP-1.", "desktop-1", "Not active on this computer"),
+            ("at \\\\Pc\\share, me@Pc", "PC", "at this computer"),
+            ("host studio.local is offline", "Studio.home", "host this computer is offline"),
+            // A longer word that only starts with the name is another word.
+            ("GPU lost, GPU-2 too", "gp", "GPU lost, GPU-2 too"),
+            ("on my-long-computer-name now", "MY-LONG-COMPUTE", "on this computer now"),
+            ("GPU lost", "", "GPU lost"),
+        ] {
+            assert_eq!(clean_for(message, computer), want);
+        }
     }
 }
