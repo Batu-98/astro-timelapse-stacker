@@ -132,10 +132,97 @@ fn map_f64(tf: &StarTransform, x: f64, y: f64) -> (f64, f64) {
     (x as f64, y as f64)
 }
 
+/// Fewest matches that show two frames hold the same stars.
+///
+/// Any four pairs fit a homography exactly, and unrelated stars match by chance, the more so the
+/// more stars there are. In a small frame full of stars the mesh also pulls chance pairs into
+/// place, so the pairs expected by chance within its radius come on top.
+fn min_matches(ref_stars: usize, src_stars: usize, width: u32, height: u32, cfg: &AlignConfig) -> usize {
+    let (few, many) = (ref_stars.min(src_stars), ref_stars.max(src_stars));
+    let radius = if cfg.enable_local_mesh {
+        cfg.mesh_inlier_px.max(cfg.ransac_inlier_px)
+    } else {
+        cfg.ransac_inlier_px
+    } as f64;
+    let per_star = many as f64 * std::f64::consts::PI * radius * radius / (width as f64 * height as f64).max(1.0);
+    let by_chance = few as f64 * (1.0 - (-per_star).exp());
+    (few / 20).max((many / 2).clamp(5, 10)) + by_chance as usize
+}
+
+/// An error when `transform` rests on fewer matches than [`min_matches`].
+fn enough_matches(
+    transform: StarTransform,
+    ref_stars: &[Star],
+    src_stars: &[Star],
+    width: u32,
+    height: u32,
+    cfg: &AlignConfig,
+) -> Result<StarTransform> {
+    let needed = min_matches(ref_stars.len(), src_stars.len(), width, height, cfg);
+    if transform.inlier_count < needed {
+        return Err(TlError::Alignment(format!(
+            "Only {} stars match the reference; need at least {needed}",
+            transform.inlier_count
+        )));
+    }
+    Ok(transform)
+}
+
+/// Stars this close to two others may belong to a trail.
+const NEAR_PX: f32 = 12.0;
+/// Fewer of them than this are taken for real stars at first.
+const TRAIL_STARS: usize = 20;
+
+/// Whether `stars` holds a trail, when `clean` of them are not close to two others: more than a
+/// frame this full of stars has by chance.
+fn has_trail(stars: usize, clean: usize, width: u32, height: u32) -> bool {
+    let near = stars as f64 * std::f64::consts::PI * (NEAR_PX as f64).powi(2) / (width as f64 * height as f64).max(1.0);
+    let by_chance = stars as f64 * (1.0 - (-near).exp() * (1.0 + near));
+    (stars - clean) as f64 > TRAIL_STARS as f64 + 2.0 * by_chance
+}
+
+/// `stars` without rows of false ones. A satellite or aircraft trail is detected as hundreds of
+/// bright stars a few pixels apart, which would take the place of the real ones in the matching.
+/// Real stars seldom have two others this close.
+fn without_trails(stars: &[Star]) -> Vec<Star> {
+    let near = |a: &Star, b: &Star| (a.x - b.x).powi(2) + (a.y - b.y).powi(2) < NEAR_PX * NEAR_PX;
+    stars
+        .iter()
+        // The star itself counts too.
+        .filter(|a| stars.iter().filter(|b| near(a, b)).take(3).count() < 3)
+        .copied()
+        .collect()
+}
+
 /// Estimate the backward transform from `ref_stars` to `src_stars`.
 /// Uses geometric triangle-hash matching + spatial proximity RANSAC, refines a global
 /// projective homography, and optionally fits a regularized wide-angle local distortion mesh.
+///
+/// Fails when too few stars match to tell the result from chance.
 pub fn align_stars(
+    ref_stars: &[Star],
+    src_stars: &[Star],
+    width: u32,
+    height: u32,
+    cfg: &AlignConfig,
+) -> Result<StarTransform> {
+    let (ref_clean, src_clean) = (without_trails(ref_stars), without_trails(src_stars));
+    let cleaned = || align_all(&ref_clean, &src_clean, width, height, cfg);
+    // The stars of a trail are so dense that even a wrong transform finds matches among them.
+    if has_trail(ref_stars.len(), ref_clean.len(), width, height)
+        || has_trail(src_stars.len(), src_clean.len(), width, height)
+    {
+        return cleaned();
+    }
+    let first = align_all(ref_stars, src_stars, width, height, cfg);
+    if first.is_ok() || (ref_clean.len(), src_clean.len()) == (ref_stars.len(), src_stars.len()) {
+        return first;
+    }
+    cleaned().or(first)
+}
+
+/// [`align_stars`] with the stars as they are.
+fn align_all(
     ref_stars: &[Star],
     src_stars: &[Star],
     width: u32,
@@ -271,9 +358,8 @@ pub fn align_stars(
         )));
     }
 
-    Ok(refine_transform(
-        best_h, ref_stars, src_stars, width, height, cfg,
-    ))
+    let transform = refine_transform(best_h, ref_stars, src_stars, width, height, cfg);
+    enough_matches(transform, ref_stars, src_stars, width, height, cfg)
 }
 
 /// Refine a rough homography on all stars, fit the optional mesh and measure the RMS error.
@@ -485,27 +571,14 @@ impl<'a> GuidedAligner<'a> {
 
     /// Transform from the reference to the frame with these stars.
     pub(crate) fn align(&mut self, stars: Vec<Star>) -> Result<StarTransform> {
-        // Unrelated stars still match by chance, the more so the more stars one side has: any
-        // four pairs fit exactly.
-        let (few, many) = match (self.ref_stars.len(), stars.len()) {
-            (r, s) if r < s => (r, s),
-            (r, s) => (s, r),
-        };
-        let min_matches = (few / 20).max((many / 2).clamp(5, 10));
-        let transform = match self
+        let (w, h) = (self.width, self.height);
+        let predicted = self
             .predict(&stars)
-            .map(|h| self.refine(h, &stars))
-            .filter(|tf| tf.inlier_count >= min_matches)
-        {
+            .and_then(|p| enough_matches(self.refine(p, &stars), self.ref_stars, &stars, w, h, &self.cfg).ok());
+        let transform = match predicted {
             Some(tf) => tf,
-            None => align_stars(self.ref_stars, &stars, self.width, self.height, &self.cfg)?,
+            None => align_stars(self.ref_stars, &stars, w, h, &self.cfg)?,
         };
-        if transform.inlier_count < min_matches {
-            return Err(TlError::Alignment(format!(
-                "Only {} stars match the reference; need at least {min_matches}",
-                transform.inlier_count
-            )));
-        }
         let through_lens = self
             .lens
             .as_ref()
@@ -978,6 +1051,113 @@ mod guided_tests {
         assert!(!lens_holds(179, 200));
         assert!(!lens_holds(0, 0), "no star fits: nothing speaks for the lens");
         assert!(!lens_holds(5, 0));
+    }
+
+    /// `n` seeded stars spread evenly over a frame.
+    fn random_stars(rng: &mut SimpleRng, n: usize, w: u32, h: u32) -> Vec<Star> {
+        let mut unit = || (rng.next_u64() >> 40) as f32 / (1u64 << 24) as f32;
+        (0..n)
+            .map(|_| Star { x: unit() * w as f32, y: unit() * h as f32, flux: 1.0, peak: 1.0, snr: 20.0 })
+            .collect()
+    }
+
+    /// Any four pairs fit a homography exactly, so a frame of other stars (gaps in clouds) must
+    /// not count as aligned, however many stars there are.
+    #[test]
+    fn unrelated_stars_are_not_aligned() {
+        let cfg = AlignConfig::default();
+        let mut wrong = Vec::new();
+        for (w, h) in [(960, 600), (1920, 1280), (6000, 4000)] {
+            for (a, b) in [(8, 8), (20, 8), (50, 50), (200, 8), (200, 200), (400, 400)] {
+                for seed in 1..=25u64 {
+                    let mut rng = SimpleRng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let (p, q) = (random_stars(&mut rng, a, w, h), random_stars(&mut rng, b, w, h));
+                    if let Ok(tf) = align_stars(&p, &q, w, h, &cfg) {
+                        wrong.push((w, a, b, tf.inlier_count));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} accepted (width, stars, stars, matches): {wrong:?}", wrong.len());
+    }
+
+    /// A satellite leaves a row of bright false stars that must not crowd out the real ones.
+    #[test]
+    fn a_trail_does_not_spoil_the_alignment() {
+        let (w, h) = (1200, 800);
+        for seed in 1..=25u64 {
+            let mut rng = SimpleRng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let sky = random_stars(&mut rng, 180, w, h);
+            let mut with_trail: Vec<Star> = (0..200)
+                .map(|i| Star { x: 180.0 + 4.2 * i as f32, y: 144.0 + 1.2 * i as f32, flux: 9.0, peak: 1.0, snr: 90.0 })
+                .collect();
+            with_trail.extend(&sky);
+            let shifted: Vec<Star> = sky.iter().map(|s| Star { x: s.x + 9.0, y: s.y - 4.0, ..*s }).collect();
+            for (reference, frame, dx, dy) in [(&with_trail, &shifted, 9.0, -4.0), (&shifted, &with_trail, -9.0, 4.0)] {
+                let tf = align_stars(reference, frame, w, h, &AlignConfig::default())
+                    .unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+                for (x, y) in [(300.0, 200.0), (900.0, 300.0), (600.0, 700.0)] {
+                    let (mx, my) = tf.map_point(x, y);
+                    assert!((mx - x - dx).hypot(my - y - dy) < 1.0, "seed {seed}: ({x}, {y}) -> ({mx}, {my})");
+                }
+            }
+        }
+    }
+
+    /// A trail too short to be evident is left out once the first try fails.
+    #[test]
+    fn a_short_trail_is_left_out_on_the_second_try() {
+        let (w, h) = (6000, 4000);
+        let (mut retried, cfg) = (0, AlignConfig::default());
+        for seed in 1..=25u64 {
+            let mut rng = SimpleRng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let sky = random_stars(&mut rng, 8, w, h);
+            let mut with_trail: Vec<Star> =
+                (0..18).map(|i| Star { x: 900.0 + 5.0 * i as f32, y: 700.0 + 2.0 * i as f32, ..sky[0] }).collect();
+            with_trail.extend(&sky);
+            assert!(!has_trail(with_trail.len(), without_trails(&with_trail).len(), w, h));
+            let shifted: Vec<Star> = sky.iter().map(|s| Star { x: s.x + 9.0, y: s.y - 4.0, ..*s }).collect();
+            retried += usize::from(align_all(&with_trail, &shifted, w, h, &cfg).is_err());
+            let tf = align_stars(&with_trail, &shifted, w, h, &cfg).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            let (x, y) = tf.map_point(sky[0].x, sky[0].y);
+            assert!((x - sky[0].x - 9.0).hypot(y - sky[0].y + 4.0) < 1.0, "seed {seed}");
+        }
+        assert!(retried > 0, "the second try was never needed");
+    }
+
+    #[test]
+    fn unusable_stars_give_an_error() {
+        let cfg = AlignConfig::default();
+        let mut rng = SimpleRng::new(5);
+        let good = random_stars(&mut rng, 50, 600, 400);
+        let nan = vec![Star { x: f32::NAN, y: f32::NAN, ..good[0] }; 50];
+        let same = vec![good[0]; 50];
+        for bad in [&[][..], &good[..3], &nan, &same] {
+            assert!(align_stars(&good, bad, 600, 400, &cfg).is_err());
+            assert!(align_stars(bad, &good, 600, 400, &cfg).is_err());
+        }
+        for (w, h) in [(0, 0), (1, 1)] {
+            assert!(align_stars(&good, &random_stars(&mut rng, 50, 600, 400), w, h, &cfg).is_err());
+        }
+    }
+
+    /// The stars left between clouds are enough when they are the same stars.
+    #[test]
+    fn few_shared_stars_still_align() {
+        let (w, h) = (6000, 4000);
+        for (total, shared, extra) in [(8, 8, 0), (200, 14, 6), (400, 30, 10)] {
+            for seed in 1..=25u64 {
+                let mut rng = SimpleRng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let p = random_stars(&mut rng, total, w, h);
+                let mut q: Vec<Star> =
+                    p[..shared].iter().map(|s| Star { x: s.x + 12.0, y: s.y - 5.0, ..*s }).collect();
+                q.extend(random_stars(&mut rng, extra, w, h));
+                let tf = align_stars(&p, &q, w, h, &AlignConfig::default())
+                    .unwrap_or_else(|e| panic!("{total}/{shared}+{extra}, seed {seed}: {e}"));
+                let (x, y) = tf.map_point(p[0].x, p[0].y);
+                assert!((x - q[0].x).hypot(y - q[0].y) < 1.0, "{total}/{shared}, seed {seed}");
+            }
+        }
     }
 
     const W: f32 = 3000.0;

@@ -17,8 +17,12 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
   - The *Elongation threshold* setting is gone. Old presets still load, and `--star-shape-threshold` is accepted without effect.
   - The preview has only one stack, so it corrects fewer faint stars than the export.
 
+### Fixed
+- **Frames of other stars are no longer stacked.** Any four star pairs used to count as an alignment, so a frame with unrelated stars (gaps in clouds, or far apart in time) could be warped to the wrong place and stacked without a word. A frame now needs more matches than chance gives; otherwise it is skipped and counted. This also applies to the preview and the meteor layers.
+- **A satellite or aircraft trail in the reference frame** no longer spoils the alignment of its window. The false stars along the trail could move the neighbour frames by up to 100 px.
+
 ### Notes
-- With RC Astro and star shape correction off, image output is bit-identical to v0.6.0.
+- With RC Astro and star shape correction off, image output is bit-identical to v0.6.0, except in windows where the two alignment fixes above apply.
 
 ## [0.6.0] — 2026-12-23
 

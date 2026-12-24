@@ -318,7 +318,7 @@ impl Default for PassthroughConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            // Same as the aligner's own minimum: by default only windows that could not have
+            // No more than the aligner's own minimum: by default only windows that could not have
             // been aligned anyway are passed through.
             min_stars: 4,
             mode: PassthroughMode::ReferenceOnly,
