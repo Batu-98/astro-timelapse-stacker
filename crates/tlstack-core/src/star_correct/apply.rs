@@ -90,9 +90,11 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
     // The clipped part of a star says nothing about its light: there the star is drawn anew.
     let is_clipped = |f: &StarFix| f.clip > 0.01 && f.mean_snr > 30.0;
     let clipped = pick(&is_clipped);
+    // A correction of half the strength is half way between the old picture and the full one,
+    // everywhere. If a weak one did more, a star would jump when its correction starts.
     let brightest = pick(&|f| f.mean_snr > WHOLE.0);
-    let anew = |f: &StarFix| smooth(WHOLE.0, WHOLE.1, f.mean_snr) * smooth(0.1, 0.5, f.strength);
-    let clip_near = discs(&clipped, (w, h), (R - 3) as f32, |_| 1.0);
+    let anew = |f: &StarFix| smooth(WHOLE.0, WHOLE.1, f.mean_snr) * f.strength;
+    let clip_near = discs(&clipped, (w, h), (R - 3) as f32, |f| f.strength);
     let bright_near = discs(&brightest, (w, h), (R - 2) as f32, anew);
 
     // How far each pixel is clipped, close to the clipped stars.
@@ -111,17 +113,28 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
         // same. How much depends on its place between the pixels.
         let height = target.iter().copied().fold(0.0, f32::max);
         let mut fixes = fixes.clone();
-        fixes.par_iter_mut().for_each(|f| {
-            let seen = f.light[c];
-            let white = 1.0 - level.at((f.x.max(0.0) as usize).min(w - 1), (f.y.max(0.0) as usize).min(h - 1));
-            if seen * height > 0.9 * white {
+        let whiter: Vec<bool> = fixes
+            .par_iter_mut()
+            .map(|f| {
+                let seen = f.light[c];
+                let white = 1.0 - level.at((f.x.max(0.0) as usize).min(w - 1), (f.y.max(0.0) as usize).min(h - 1));
+                if seen * height <= 0.9 * white {
+                    return false;
+                }
                 let mut placed = [0.0; AREA];
                 cut(target, (N, N), R as f32 - f.x.fract(), R as f32 - f.y.fract(), &mut placed);
                 let most = MOST_ADDED * f.amps[c][0].max(f.amps[c][1]);
                 f.light[c] = light_before_clipping(&placed, white, seen).min(most);
-            }
-        });
+                true
+            })
+            .collect();
         let clipped: Vec<StarFix> = fixes.iter().copied().filter(is_clipped).collect();
+        // These are clipped first and then mixed in by their strength.
+        let mut white = Vec::new();
+        for (f, _) in fixes.iter_mut().zip(whiter).filter(|(_, whiter)| *whiter) {
+            white.push(*f);
+            f.light[c] = 0.0;
+        }
         let noise = Mesh::new((w, h), &frame.sky, |i| plane[i] - level.at(i % w, i / w), mad);
         // Each star is `core` and `wings` times its shape, and `round` parts of its light round.
         let draw = |stars: &[StarFix], parts: &(dyn Fn(&StarFix) -> [f32; 3] + Sync)| {
@@ -135,11 +148,22 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
                 }
             })
         };
-        let moved = draw(&fixes, &|f| [f.strength, -f.strength * f.amps[c][0], -f.strength * f.amps[c][1]]);
-        let half_way = |f: &StarFix| [f.strength, (1.0 - f.strength) * f.amps[c][0], (1.0 - f.strength) * f.amps[c][1]];
-        let redrawn = if clipped.is_empty() { Vec::new() } else { draw(&clipped, &half_way) };
-        let (all, round, share) = if brightest.is_empty() {
-            (Vec::new(), Vec::new(), Vec::new())
+        let mut moved = draw(&fixes, &|f| [f.strength, -f.strength * f.amps[c][0], -f.strength * f.amps[c][1]]);
+        let whole = |stars: &[StarFix]| {
+            if stars.is_empty() {
+                return Vec::new();
+            }
+            let mut round = draw(stars, &|_| [1.0, 0.0, 0.0]);
+            round.par_iter_mut().enumerate().for_each(|(i, v)| *v = v.min(1.0 - level.at(i % w, i / w)));
+            round
+        };
+        if !white.is_empty() {
+            let near = discs(&white, (w, h), (R + 1) as f32, |f| f.strength);
+            moved.par_iter_mut().zip(whole(&white)).zip(near).for_each(|((m, r), s)| *m += s * r);
+        }
+        let redrawn = whole(&clipped);
+        let (all, share) = if brightest.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             let own = draw(&brightest, &|f| [0.0, f.amps[c][0], f.amps[c][1]]);
             // Fainter stars in the same place are drawn as well.
@@ -153,7 +177,7 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
             });
             let mut share = blur(&share, w, h);
             share.par_iter_mut().zip(&fade).for_each(|(s, f)| *s *= f);
-            (all, draw(&fixes, &half_way), share)
+            (all, share)
         };
         let mut new = plane.clone();
         new.par_chunks_mut(w).enumerate().for_each(|(y, line)| {
@@ -168,14 +192,15 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
                 let old = plane[i];
                 let mut v = old + moved[i] * fade[i];
                 let mut replaced = 0.0f32;
-                if !redrawn.is_empty() && clip[i] > 0.0 {
-                    replaced = clip[i];
-                    v = (1.0 - replaced) * v + replaced * (bg[x] + redrawn[i]);
-                }
                 if !share.is_empty() && share[i] > 0.0 {
-                    let rest = (old - bg[x] - all[i]).clamp(-1.5 * sigma[x], 1.5 * sigma[x]);
-                    v = (1.0 - share[i]) * v + share[i] * (bg[x] + round[i] + rest);
-                    replaced = replaced.max(share[i]);
+                    // What neither the smeared nor the round stars explain.
+                    let rest = old - bg[x] - all[i];
+                    v += share[i] * (rest.clamp(-1.5 * sigma[x], 1.5 * sigma[x]) - rest);
+                    replaced = share[i];
+                }
+                if !redrawn.is_empty() && clip[i] > 0.0 {
+                    v += clip[i] * (old + clip_near[i] * (bg[x] + redrawn[i] - old) - v);
+                    replaced = replaced.max(clip[i]);
                 }
                 if v == old {
                     continue;
@@ -525,6 +550,33 @@ mod tests {
         };
         let share = (wings(0.0) - wings(0.5)) / (wings(0.0) - wings(1.0));
         assert!((0.4..0.6).contains(&share), "{share}");
+    }
+
+    #[test]
+    fn a_weak_correction_is_a_mix_of_before_and_after() {
+        // Strengths change slowly along the frame. If a weak one did more than its share, a star
+        // would jump when its correction starts.
+        let map = sure_map();
+        let turned = |_: f32, _: f32| Shape::coma(0.55, 0.5);
+        for peak in [0.5, 0.9, 1.6, 4.0] {
+            let star = TrueStar::new(1180.3, 500.6, peak / turned(0.0, 0.0).at(0.0, 0.0), [1.4, 1.0, 0.7]);
+            let image = draw(W, H, &[star], 66, turned);
+            let frame = SkyFrame::new(&image, None);
+            let mut fixes = fixes_from_one_frame(&measure_stars(&frame, &map));
+            fixes.retain(|f| (f.x - star.x).hypot(f.y - star.y) < 2.0);
+            let mut with = |strength: f32| {
+                fixes.iter_mut().for_each(|f| f.strength = strength);
+                let mut out = image.clone();
+                apply_fixes(&mut out, &frame, &map, &fixes);
+                out
+            };
+            let full = with(1.0);
+            for strength in [0.03, 0.1, 0.3, 0.6] {
+                let (part, mix) = (with(strength), blend(&image, &full, strength));
+                let off = part.data.iter().zip(&mix.data).map(|(a, b)| a.abs_diff(*b)).max().unwrap() as f32 / 65535.0;
+                assert!(off < 4.0 * NOISE, "peak {peak}, strength {strength}: {off}");
+            }
+        }
     }
 
     #[test]
