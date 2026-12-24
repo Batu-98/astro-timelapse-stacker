@@ -1,33 +1,67 @@
 //! The correction over one run: learn the smear, correct every stack, count what was done.
 
+use super::track::Tracker;
 use super::{
-    apply_fixes, blend, fixes_from_one_frame, measure_stars, median, NoMap, PartialMap, SkyFrame, SmearMap,
+    apply_fixes, blend, fixes_from_one_frame, measure_stars, median, NoMap, PartialMap, SkyFrame, SmearMap, StarFix,
 };
 use crate::image_buf::{LinearImage, SkyMask};
+use crate::stars::Star;
 use std::fmt;
 
 /// A star with at least this strength counts as corrected.
 const COUNTED: f32 = 0.5;
 
+/// What the tracker has to know about a window of the sequence.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowStars<'a> {
+    /// Stars of its reference frame.
+    pub(crate) reference: &'a [Star],
+    /// Frames that were not in the window before, against a full window.
+    pub(crate) new_share: f32,
+    /// Its frames against a full window.
+    pub(crate) frames_share: f32,
+}
+
 /// Corrects the stacks of one sequence.
 pub struct StarCorrector {
     map: SmearMap,
+    tracker: Option<Tracker>,
 }
 
 impl StarCorrector {
     pub fn new(map: SmearMap) -> Self {
-        StarCorrector { map }
+        StarCorrector { map, tracker: None }
     }
 
     /// Put the smeared light back into the stars of `img`. `amount` mixes the plain (0) and the
     /// corrected (1) picture. Returns how many stars were corrected by more than half.
     pub fn correct(&mut self, img: &mut LinearImage, mask: Option<&SkyMask>, amount: f32) -> usize {
+        self.correct_in(img, mask, amount, None)
+    }
+
+    /// As `correct`. With a window, its stars are followed from the windows before.
+    fn correct_in(
+        &mut self,
+        img: &mut LinearImage,
+        mask: Option<&SkyMask>,
+        amount: f32,
+        window: Option<WindowStars<'_>>,
+    ) -> usize {
         let frame = SkyFrame::new(img, mask);
-        let fixes = fixes_from_one_frame(&measure_stars(&frame, &self.map));
+        let fixes = self.fixes(&frame, window);
         let mut corrected = img.clone();
         apply_fixes(&mut corrected, &frame, &self.map, &fixes);
         *img = if amount >= 1.0 { corrected } else { blend(img, &corrected, amount) };
         fixes.iter().filter(|f| f.strength > COUNTED).count()
+    }
+
+    fn fixes(&mut self, frame: &SkyFrame, window: Option<WindowStars<'_>>) -> Vec<StarFix> {
+        let stars = measure_stars(frame, &self.map);
+        let Some(window) = window else {
+            return fixes_from_one_frame(&stars);
+        };
+        let tracker = self.tracker.get_or_insert_with(|| Tracker::new(frame.w as u32, frame.h as u32));
+        tracker.update(&stars, window.reference, window.new_share, window.frames_share)
     }
 }
 
@@ -73,14 +107,39 @@ impl CorrectionRun {
         self.learned = Some(SmearMap::merge(parts).map(StarCorrector::new));
     }
 
-    /// Correct one stack that has stars.
-    pub(crate) fn correct(&mut self, img: &mut LinearImage, mask: Option<&SkyMask>, amount: f32) {
+    /// Whether there is a map to correct with.
+    pub(crate) fn has_map(&self) -> bool {
+        matches!(self.learned, Some(Ok(_)))
+    }
+
+    /// Take the stars of a stack into the history without correcting it.
+    pub(crate) fn warm_up(&mut self, img: &LinearImage, mask: Option<&SkyMask>, window: WindowStars<'_>) {
+        if let Some(Ok(corrector)) = &mut self.learned {
+            corrector.fixes(&SkyFrame::new(img, mask), Some(window));
+        }
+    }
+
+    /// A window that shows no stars.
+    pub(crate) fn skip(&mut self) {
+        if let Some(Ok(StarCorrector { tracker: Some(tracker), .. })) = &mut self.learned {
+            tracker.skip();
+        }
+    }
+
+    /// Correct one stack that has stars. Without `window` it is a picture of its own.
+    pub(crate) fn correct(
+        &mut self,
+        img: &mut LinearImage,
+        mask: Option<&SkyMask>,
+        amount: f32,
+        window: Option<WindowStars<'_>>,
+    ) {
         let learned = self.learned.get_or_insert_with(|| {
             let part = PartialMap::learn(&SkyFrame::new(img, mask));
             SmearMap::merge(&[part]).map(StarCorrector::new)
         });
         if let Ok(corrector) = learned {
-            self.counts.push(corrector.correct(img, mask, amount) as f32);
+            self.counts.push(corrector.correct_in(img, mask, amount, window) as f32);
         }
     }
 
@@ -102,6 +161,7 @@ mod tests {
         decode_frame, preview_single_window, process_sequence, save_image, DecodedFrame, InputColorSpace, OutputFormat,
         OutputGamma, RcAstroSettings, RunReport, SingleImageConfig, StackConfig,
     };
+    use rayon::prelude::*;
     use std::path::PathBuf;
 
     const W: u32 = 1344;
@@ -169,6 +229,45 @@ mod tests {
         };
         cfg.astro.star_shape_enabled = on;
         cfg
+    }
+
+    #[test]
+    fn first_frame_is_as_well_corrected_as_the_last() {
+        let mut night = starry("history");
+        night.frames = (0..40u64)
+            .into_par_iter()
+            .map(|i| {
+                let path = night.dir.join(format!("long_{i:02}.tif"));
+                let img = draw(W, H, &night.stars, 2000 + i, edge_coma);
+                save_image(&img, &path, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+                path
+            })
+            .collect();
+        let export = |on: bool| {
+            let mut cfg = config(on);
+            (cfg.window_size, cfg.stride) = (5, 5);
+            let (mut stages, out) = (Vec::new(), night.dir.join(format!("out_{on}")));
+            let note = |p: crate::pipeline::ProgressUpdate| stages.push(p.stage);
+            let report = process_sequence(&night.frames, &out, None, &[], &[], &cfg, None, note).unwrap();
+            (report, stages)
+        };
+        let ((plain, _), (fixed, stages)) = (export(false), export(true));
+        assert!(stages.iter().any(|s| s == "Preparing the star correction: stack 5/5"), "{stages:?}");
+        let read = |p: &PathBuf| match decode_frame(p, InputColorSpace::Linear).unwrap() {
+            DecodedFrame::LinearRgb(img) => img,
+            DecodedFrame::Bayer(_) => unreachable!("a TIFF has three colours"),
+        };
+        // Stars whose core got clearly brighter.
+        let corrected = |k: usize| {
+            let (before, after) = (read(&plain.output_paths[k]), read(&fixed.output_paths[k]));
+            let inside = |s: &&TrueStar| s.x > 30.0 && s.y > 30.0 && s.x < (W - 30) as f32 && s.y < (H - 30) as f32;
+            let core = |img: &LinearImage, s: &TrueStar| light(img, (s.x, s.y), 1, 0.0, 2.5);
+            let brighter = |s: &&TrueStar| core(&after, s) - core(&before, s) > 0.10 * s.flux;
+            night.stars.iter().filter(inside).filter(brighter).count() as f32
+        };
+        let (first, last) = (corrected(0), corrected(plain.output_paths.len() - 1));
+        assert!(first > 50.0, "{first}");
+        assert!((first / last - 1.0).abs() < 0.10, "{first} stars in the first frame, {last} in the last");
     }
 
     fn starry(name: &str) -> Night {

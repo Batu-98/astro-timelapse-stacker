@@ -2,7 +2,8 @@ use crate::align::{align_stars, AlignConfig, StarTransform};
 use crate::astro::{apply_astro_with_refs, AstroConfig, AstroState, StarColorResult};
 use crate::star_color::StarColorRefs;
 use crate::star_correct::{
-    learning_ranges, CorrectionRun, PartialMap, SkyFrame, StarCorrectionReport, LEARN_STACKS,
+    learning_ranges, warmup_ranges, CorrectionRun, PartialMap, SkyFrame, StarCorrectionReport, WindowStars,
+    LEARN_STACKS,
 };
 use crate::cache::ScaledRadius;
 use crate::catalog::StarCatalog;
@@ -566,7 +567,7 @@ pub struct StageTimings {
     /// Anti-flicker first pass (brightness measurement of every input frame).
     pub flicker_measure_secs: f64,
     pub plate_solve_secs: f64,
-    /// Learning the lens smear before the first output frame.
+    /// Learning the lens smear and the stars before the first output frame.
     pub star_prepare_secs: f64,
     /// Star shape correction of the output frames.
     pub star_correct_secs: f64,
@@ -989,10 +990,13 @@ pub fn process_sequence_with_masters(
             cancel: cancel.as_deref(),
             mask: OnceLock::new(),
         };
-        let parts = learn_lens_smear(&stacker, worker_pool.as_ref(), &mut |stage, path| {
+        let mut on_step = |stage: String, path: &Path| {
             on_progress(preparation_progress(stage, path, windows.len(), t0));
-        })?;
-        run.learn(&parts);
+        };
+        run.learn(&learn_lens_smear(&stacker, worker_pool.as_ref(), &mut on_step)?);
+        if let Some((_, first_end, _)) = windows.first().filter(|_| run.has_map()) {
+            meet_the_stars(run, &stacker, *first_end, worker_pool.as_ref(), &mut on_step)?;
+        }
         timings.star_prepare_secs = t_prep.elapsed().as_secs_f64();
     }
     let mut gpu_stages = 0usize;
@@ -1011,6 +1015,7 @@ pub fn process_sequence_with_masters(
         }
     };
 
+    let longest_window = windows.iter().map(|(start, end, _)| end - start).max().unwrap_or(1);
     for (out_idx, &(win_start, win_end, ref_rel)) in windows.iter().enumerate() {
         if let Some(flag) = &cancel {
             if flag.load(Ordering::Relaxed) {
@@ -1421,11 +1426,22 @@ pub fn process_sequence_with_masters(
             }
 
             // Star shape correction: on the plain stack, before any tool that cleans the noise.
-            if let Some(run) = correction.as_mut().filter(|_| cfg.is_starry(ref_frame.stars.len())) {
+            if let Some(run) = correction.as_mut() {
                 let t_sc = Instant::now();
-                install_or_run(worker_pool.as_ref(), || {
-                    run.correct(&mut stacked, prepared_mask.as_ref(), cfg.astro.star_shape_strength)
-                });
+                let old_end = if out_idx > 0 { windows[out_idx - 1].1 } else { win_start };
+                let window = WindowStars {
+                    reference: &ref_frame.stars,
+                    new_share: (win_end - old_end.max(win_start)) as f32 / longest_window as f32,
+                    frames_share: (win_end - win_start) as f32 / longest_window as f32,
+                };
+                if cfg.is_starry(ref_frame.stars.len()) {
+                    install_or_run(worker_pool.as_ref(), || {
+                        let window = single.is_none().then_some(window);
+                        run.correct(&mut stacked, prepared_mask.as_ref(), cfg.astro.star_shape_strength, window)
+                    });
+                } else {
+                    run.skip();
+                }
                 timings.star_correct_secs += t_sc.elapsed().as_secs_f64();
             }
 
@@ -2118,6 +2134,42 @@ fn learn_lens_smear(
     Ok(parts)
 }
 
+/// Show the tracker the stacks after the first output window, so that the first output frame is
+/// corrected as well as the later ones.
+fn meet_the_stars(
+    run: &mut CorrectionRun,
+    stacker: &RangeStacker<'_>,
+    first_window_end: usize,
+    pool: Option<&rayon::ThreadPool>,
+    on_step: &mut dyn FnMut(String, &Path),
+) -> Result<()> {
+    let ranges = warmup_ranges(first_window_end, stacker.frames.len(), stacker.cfg.window_size);
+    for (k, (start, end)) in ranges.iter().copied().enumerate() {
+        let reference = start + (end - start) / 2;
+        let stage = format!("Preparing the star correction: stack {}/{}", k + 1, ranges.len());
+        on_step(stage, &stacker.frames[reference]);
+        let stack = install_or_run(pool, || {
+            let stack = stacker.stack((start, end), reference, true)?;
+            if let Some(stack) = &stack {
+                let mask = stacker.mask.get().and_then(Option::as_ref);
+                let window = WindowStars { reference: &stack.ref_stars, new_share: 1.0, frames_share: 1.0 };
+                run.warm_up(&stack.image, mask, window);
+            }
+            Ok(stack.is_some())
+        });
+        match stack {
+            Ok(true) => {}
+            Ok(false) => run.skip(),
+            Err(TlError::Cancelled) => return Err(TlError::Cancelled),
+            Err(e) => {
+                log::warn!("Star shape correction: frames {start} to {end} are left out: {e}");
+                run.skip();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fast single-window preview around `center_idx` (for GUI Before/After split inspection).
 pub fn preview_single_window(
     input_frames: &[PathBuf],
@@ -2222,7 +2274,7 @@ fn preview_single_window_in_current_pool(
     let mut corrected = None;
     if let Some(run) = correction.as_mut().filter(|_| cfg.is_starry(stack.ref_stars.len())) {
         let mut img = stacked.clone();
-        run.correct(&mut img, prepared_mask, 1.0);
+        run.correct(&mut img, prepared_mask, 1.0, None);
         corrected = Some(img);
     }
     let star_correction = correction.map(CorrectionRun::report).or_else(|| cfg.star_correction_left_out());

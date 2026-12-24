@@ -17,9 +17,28 @@ pub(crate) fn learning_ranges(frames: usize, window: usize) -> Vec<(usize, usize
     order.flat_map(|first| (first..tries).step_by(step)).map(|k| (start(k), start(k) + window)).collect()
 }
 
+/// Stacks the tracker sees before the first output frame.
+const WARMUP_STACKS: usize = 5;
+
+/// Ranges of frames after the first output window, the latest first, so that the tracker arrives
+/// at the first window knowing its stars. They share no frames with it or each other.
+pub(crate) fn warmup_ranges(first_window_end: usize, frames: usize, window: usize) -> Vec<(usize, usize)> {
+    let window = window.max(1);
+    let count = (frames.saturating_sub(first_window_end) / window).min(WARMUP_STACKS);
+    (0..count).rev().map(|k| first_window_end + k * window).map(|start| (start, start + window)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warmup_ranges_run_backwards() {
+        assert_eq!(warmup_ranges(5, 649, 5), [(25, 30), (20, 25), (15, 20), (10, 15), (5, 10)]);
+        assert_eq!(warmup_ranges(5, 12, 5), [(5, 10)]);
+        assert_eq!(warmup_ranges(3, 3, 5), []);
+        assert_eq!(warmup_ranges(1, 3, 1), [(2, 3), (1, 2)]);
+    }
 
     #[test]
     fn learning_ranges_do_not_overlap() {
