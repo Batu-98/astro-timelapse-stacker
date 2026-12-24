@@ -16,7 +16,7 @@ The first section describes the finished tool. The sections after it are the rec
 | 7 Aug 2026 | Z6 II, 24 mm f/1.4G at f/1.4 | 6,092 |
 | 8 Aug 2026 | Z6 II, 24 mm f/1.4G at f/1.4 | 10,084 |
 | 14 mm night, 12 Aug 2024 | D5300, 14 mm at f/4 | 8,160 |
-| f/3.2 night, 2 Nov 2025 | Z6, 24 mm at f/3.2 | 1,624 (corners are sharp, all stars trail equally) |
+| f/3.2 night, 2 Nov 2025 | Z6, 24 mm at f/3.2 | 1,624 (corners nearly sharp, all stars trail) |
 
 **Light in the wings** (3-12 px from the star, as a share of the light within 4 px), smear above 30%, unclipped stars:
 
@@ -35,7 +35,7 @@ The 14 mm lens has only 11-12 such stars in each row from SNR 15 on. Most of its
 | Light of clipped stars, groups with smear above 10% | within 5% | medians 0.95 to 1.04, on the f/3.2 night one group of 5 stars 0.92 |
 | Colour of clipped stars, R/G and B/G | - | medians within 5%, single stars mostly within 10% |
 | Added flicker per brightness group | at most 0.3 points | at most 0.05; above SNR 200 the flicker falls (TL02 1.14% to 0.41%, 8 Aug 0.62% to 0.37%) |
-| Bright smeared stars newly above 5% flicker | none | none |
+| Bright stars (smear above 10%) newly above 5% flicker | none | none, on the f/3.2 night too |
 | Clearly corrected stars, window 1 against 20 | within 10% | within 3.5% |
 | New points not confirmed by two independent stacks | under 3% of the points | at most 0.03% |
 | Star colour, R/G and B/G | within 2% | within 1% |
@@ -50,13 +50,15 @@ Pieces of a star's wings repeat in every stack, so the check of new points canno
 3. The total light is measured over 53 x 53 px. Within 12 px it seems to grow by up to 15% for faint stars, because light from the far wings comes back into the star.
 4. Clipped stars lost up to half of their light and changed colour (B/G by up to 8 times), because their light was estimated from the wings alone. The first acceptance table did not show it: it left out clipped stars. Now the light of clipped and very bright stars is counted as it is seen, and the round star is made as bright as needed to look the same after clipping.
 5. A real faint star in the tail of a bright one was wiped out with the tail. All stars in the area are now drawn again.
-6. The Moon or a lamp in the smeared part of the frame is left alone.
+6. Weakly corrected clipped stars changed too much: on the f/3.2 night the light of two stars fell by a third when their correction started, on 8 Aug others became 40% brighter in the centre. A correction of a given strength is now exactly that mix of the old and the fully corrected picture.
+7. The Moon or a lamp in the smeared part of the frame is left alone.
 
 **Speed** (Core i5-14600K, RTX 4070): 3.0 s more per frame (31 frames of TL02, 13,959 corrected stars each) and 43 s before the first frame. The whole run took 183 s against 40 s without the correction. The limit was 5 s per frame.
 
 **Limits**
 
-- Stars that trail equally over the whole frame are not corrected.
+- Trails that are the same over the whole frame are not taken out: the tool compares each region with the sharpest ones. On the f/3.2 night, where all stars trail, some regions are a little worse than the best. There the brighter stars become round dots while many faint neighbours keep their trail.
+- The preview works on one stack and corrects fewer faint stars than the export.
 - A few stars at the very edge of the frame, close to the ground, or in regions with few stars stay smeared.
 - Only the lenses in the table were tested. Real thick clouds and stars passing behind trees were not: no sequence had them. The f/3.2 night had thin clouds with 10% change in brightness; the rest rests on synthetic tests.
 
