@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
@@ -775,6 +775,42 @@ pub fn save_image(
     save_image_with_watermark(image, path, format, gamma, exposure_stops, None)
 }
 
+type EncodeResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+/// Creates `path` and lets `encode` write the picture. The end of the file is written here and
+/// checked: a `BufWriter` that is only dropped hides that the disk is full.
+pub(crate) fn write_image_file(
+    path: &Path,
+    encode: impl FnOnce(&mut BufWriter<File>) -> EncodeResult,
+) -> Result<()> {
+    write_checked(BufWriter::new(File::create(path)?), encode).map_err(|e| TlError::ImageEncode {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })
+}
+
+fn write_checked<W: Write>(mut out: W, encode: impl FnOnce(&mut W) -> EncodeResult) -> EncodeResult {
+    encode(&mut out)?;
+    Ok(out.flush()?)
+}
+
+fn write_tiff16<W: Write + Seek>(out: &mut W, width: u32, height: u32, data: &[u16]) -> EncodeResult {
+    let mut encoder = tiff::encoder::TiffEncoder::new(out)?;
+    Ok(encoder.write_image::<tiff::encoder::colortype::RGB16>(width, height, data)?)
+}
+
+/// Writes the picture and the end chunk, which the writer would otherwise write unchecked.
+pub(crate) fn write_png<W: Write>(encoder: png::Encoder<'_, W>, bytes: &[u8]) -> EncodeResult {
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(bytes)?;
+    Ok(writer.finish()?)
+}
+
+fn write_jpeg8<W: Write>(out: &mut W, width: u32, height: u32, bytes: &[u8]) -> EncodeResult {
+    let encoder = image::codecs::jpeg::JpegEncoder::new(out);
+    Ok(image::ImageEncoder::write_image(encoder, bytes, width, height, image::ExtendedColorType::Rgb8)?)
+}
+
 /// Save a `LinearImage` to disk, optionally compositing a watermark in output gamma/sRGB space
 /// (straight-alpha) as the final step before encoding.
 pub fn save_image_with_watermark(
@@ -797,24 +833,8 @@ pub fn save_image_with_watermark(
 
     match format {
         OutputFormat::Tiff16 => {
-            let file = File::create(path)?;
-            let mut encoder = tiff::encoder::TiffEncoder::new(BufWriter::new(file)).map_err(|e| {
-                TlError::ImageEncode {
-                    path: path.to_path_buf(),
-                    message: e.to_string(),
-                }
-            })?;
             if passthrough_linear {
-                encoder
-                    .write_image::<tiff::encoder::colortype::RGB16>(
-                        image.width,
-                        image.height,
-                        &image.data,
-                    )
-                    .map_err(|e| TlError::ImageEncode {
-                        path: path.to_path_buf(),
-                        message: e.to_string(),
-                    })?;
+                write_image_file(path, |out| write_tiff16(out, image.width, image.height, &image.data))?;
             } else {
                 let mut encoded: Vec<u16> =
                     if gamma == OutputGamma::Linear && exposure_stops.abs() < 1e-4 {
@@ -833,28 +853,10 @@ pub fn save_image_with_watermark(
                         gamma,
                     );
                 }
-                encoder
-                    .write_image::<tiff::encoder::colortype::RGB16>(
-                        image.width,
-                        image.height,
-                        &encoded,
-                    )
-                    .map_err(|e| TlError::ImageEncode {
-                        path: path.to_path_buf(),
-                        message: e.to_string(),
-                    })?;
+                write_image_file(path, |out| write_tiff16(out, image.width, image.height, &encoded))?;
             }
         }
         OutputFormat::Png16 => {
-            let file = File::create(path)?;
-            let mut encoder = png::Encoder::new(BufWriter::new(file), image.width, image.height);
-            encoder.set_color(png::ColorType::Rgb);
-            encoder.set_depth(png::BitDepth::Sixteen);
-            encoder.set_compression(png::Compression::Fast);
-            let mut writer = encoder.write_header().map_err(|e| TlError::ImageEncode {
-                path: path.to_path_buf(),
-                message: e.to_string(),
-            })?;
             let mut bytes = vec![0u8; image.data.len() * 2];
             if let Some((wm, wm_cfg)) = active_wm {
                 let mut encoded: Vec<u16> =
@@ -888,12 +890,13 @@ pub fn save_image_with_watermark(
                     .zip(image.data.par_iter())
                     .for_each(|(dst, &v)| dst.copy_from_slice(&lut[v as usize].to_be_bytes()));
             }
-            writer
-                .write_image_data(&bytes)
-                .map_err(|e| TlError::ImageEncode {
-                    path: path.to_path_buf(),
-                    message: e.to_string(),
-                })?;
+            write_image_file(path, |out| {
+                let mut encoder = png::Encoder::new(out, image.width, image.height);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(png::BitDepth::Sixteen);
+                encoder.set_compression(png::Compression::Fast);
+                write_png(encoder, &bytes)
+            })?;
         }
         OutputFormat::Fits32 => crate::fits::write_fits(path, image, gain, &[])?,
         OutputFormat::Jpeg8 => {
@@ -909,17 +912,7 @@ pub fn save_image_with_watermark(
                     gamma,
                 );
             }
-            let img_buf: image::RgbImage =
-                image::ImageBuffer::from_raw(image.width, image.height, bytes).ok_or_else(|| {
-                    TlError::ImageEncode {
-                        path: path.to_path_buf(),
-                        message: "Failed to build RGB8 buffer".into(),
-                    }
-                })?;
-            img_buf.save(path).map_err(|e| TlError::ImageEncode {
-                path: path.to_path_buf(),
-                message: e.to_string(),
-            })?;
+            write_image_file(path, |out| write_jpeg8(out, image.width, image.height, &bytes))?;
         }
     }
     Ok(())
@@ -1499,6 +1492,66 @@ impl Drop for FfmpegVideoWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A disk with room for `room` bytes.
+    struct SmallDisk {
+        file: std::io::Cursor<Vec<u8>>,
+        room: usize,
+    }
+
+    impl Write for SmallDisk {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.room - self.file.position() as usize);
+            if n == 0 && !buf.is_empty() {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.file.write(&buf[..n])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for SmallDisk {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_full_disk_is_an_error_for_every_missing_byte() {
+        type Encode = fn(&mut BufWriter<SmallDisk>) -> EncodeResult;
+        let encoders: [(&str, Encode); 3] = [
+            ("tiff", |out| write_tiff16(out, 8, 6, &[1000; 144])),
+            ("png", |out| {
+                let mut encoder = png::Encoder::new(out, 8, 6);
+                encoder.set_color(png::ColorType::Rgb);
+                write_png(encoder, &[90; 144])
+            }),
+            ("jpeg", |out| write_jpeg8(out, 8, 6, &[90; 144])),
+        ];
+        for (name, encode) in encoders {
+            let save = |room: usize| {
+                let mut size = 0;
+                let disk = SmallDisk { file: Default::default(), room };
+                let result = write_checked(BufWriter::new(disk), |out| {
+                    encode(out)?;
+                    out.flush()?;
+                    size = out.get_ref().file.get_ref().len();
+                    Ok(())
+                });
+                (result.is_ok(), size)
+            };
+            let (ok, size) = save(1 << 20);
+            assert!(ok && size > 100, "{name}: {size} bytes");
+            assert!(save(size).0, "{name}: exactly enough room");
+            for room in 0..size {
+                let disk = SmallDisk { file: Default::default(), room };
+                assert!(write_checked(BufWriter::new(disk), encode).is_err(), "{name}: {room} of {size} bytes");
+            }
+        }
+    }
 
     #[test]
     fn test_parse_cfa_pattern_rejects_non_bayer() {

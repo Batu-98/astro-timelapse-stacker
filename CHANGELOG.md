@@ -41,6 +41,7 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - **Lightroom `.xmp` import** no longer takes the settings stored inside a profile (`crs:Look`) for the photo's own exposure, white balance and tone curve.
 - **A slow ramp imported from `.xmp` files** is no longer lost. Keyframes were dropped when each step was small, so a ramp from 0 to +2 EV and back could end up flat. Now every frame gets the values of its own `.xmp`, within 0.01 EV.
 - **A timelapse or queue run no longer replaces files without asking.** The program shows which frames, video and meteor file would be replaced, also when two queued jobs write the same files, and waits for *Replace* or *Cancel*. It refuses to write over the photos being stacked. The command line still replaces files, as before.
+- **A full disk is reported for every picture.** When the disk filled up at the very end of a TIFF, PNG or JPEG frame or a saved sky mask, the incomplete file counted as finished. Now the run stops with an error.
 - **Missing dark or flat frames are no longer ignored.** `--darks` or `--flats` with an empty or wrong folder now stops with an error instead of giving an uncalibrated result. The program says at the start when the dark or flat folder of the last run is gone or empty.
 
 ### Notes
