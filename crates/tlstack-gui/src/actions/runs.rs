@@ -17,6 +17,21 @@ fn allow_parts_in_queue(cfg: &mut StackConfig) {
     }
 }
 
+fn lower_file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// The same text for every spelling of one path. Case does not matter on Windows and macOS.
+fn path_key(path: &Path) -> String {
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = full.to_string_lossy();
+    if cfg!(any(windows, target_os = "macos")) {
+        text.to_lowercase()
+    } else {
+        text.into_owned()
+    }
+}
+
 impl TlStackApp {
     pub(crate) fn load_input_dir(&mut self, dir: PathBuf) {
         // Every entry point (dialog, drag-and-drop, recent list, rescan) goes through here.
@@ -310,7 +325,7 @@ impl TlStackApp {
         };
         self.memory_dialog = None;
         match short.then {
-            AfterMemoryDialog::Run => self.start_batch(true),
+            AfterMemoryDialog::Run => self.start_batch(true, &[]),
             AfterMemoryDialog::Queue => self.queue_current(true),
         }
     }
@@ -337,11 +352,75 @@ impl TlStackApp {
         }
     }
 
-    pub(crate) fn start_batch_stack(&mut self) {
-        self.start_batch(false);
+    /// Whether a run may write its files. `runs` holds the settings, input frames and output
+    /// folder of every job; `agreed` the files the user already agreed to replace. Asks when
+    /// others are at risk, and refuses to write over the photos being stacked.
+    fn may_write(&mut self, runs: &[(&StackConfig, &[PathBuf], &Path)], agreed: &[PathBuf], queue: bool) -> bool {
+        // An older question is about other settings.
+        self.overwrite_dialog = None;
+        let mut order: Vec<PathBuf> = Vec::new();
+        let mut writers: HashMap<String, usize> = HashMap::new();
+        for (cfg, frames, dir) in runs {
+            // Settings that cannot run are reported by the run itself.
+            for path in cfg.output_files(frames.len(), dir).unwrap_or_default() {
+                let count = writers.entry(path_key(&path)).or_default();
+                if *count == 0 {
+                    order.push(path);
+                }
+                *count += 1;
+            }
+        }
+        // Names are compared before paths are resolved, which would be slow for every frame.
+        let mut inputs: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+        for frame in runs.iter().flat_map(|(_, frames, _)| frames.iter()) {
+            inputs.entry(lower_file_name(frame)).or_default().push(frame);
+        }
+        let mut ask = OverwriteQuestion { files: Vec::new(), existing: 0, shared: 0, queue };
+        for path in order {
+            let (exists, shared) = (path.exists(), writers[&path_key(&path)] > 1);
+            if !exists && !shared {
+                continue;
+            }
+            if let Some(same_name) = inputs.get(&lower_file_name(&path)).filter(|_| exists) {
+                let target = path.canonicalize().ok();
+                if target.is_some() && same_name.iter().any(|f| f.canonicalize().ok() == target) {
+                    self.notify(ToastKind::Error, format!(
+                        "This would write over a photo that is being stacked: {}. Choose another output folder.",
+                        path.display()
+                    ));
+                    return false;
+                }
+            }
+            ask.existing += usize::from(exists);
+            ask.shared += usize::from(shared);
+            ask.files.push(path);
+        }
+        let agreed: HashSet<String> = agreed.iter().map(|f| path_key(f)).collect();
+        if ask.files.iter().all(|f| agreed.contains(&path_key(f))) {
+            return true;
+        }
+        self.overwrite_dialog = Some(ask);
+        false
     }
 
-    fn start_batch(&mut self, in_parts_ok: bool) {
+    /// The user agreed to replace the files in the dialog: start what they asked for. Asks again
+    /// when other files are at risk by now.
+    pub(crate) fn replace_files_and_run(&mut self) {
+        let Some(ask) = self.overwrite_dialog.take() else {
+            return;
+        };
+        if ask.queue {
+            self.start_queue(&ask.files);
+        } else {
+            self.start_batch(false, &ask.files);
+        }
+    }
+
+    pub(crate) fn start_batch_stack(&mut self) {
+        self.start_batch(false, &[]);
+    }
+
+    fn start_batch(&mut self, in_parts_ok: bool, replace: &[PathBuf]) {
         if self.input_frames.is_empty() || self.is_batch_running || self.mask_search_busy() {
             return;
         }
@@ -372,6 +451,9 @@ impl TlStackApp {
         });
         if let Some(single) = &mut cfg.single_image {
             single.allow_parts = in_parts_ok;
+        }
+        if !self.may_write(&[(&cfg, &frames, &out_dir)], replace, false) {
+            return;
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -593,10 +675,19 @@ impl TlStackApp {
     }
 
     pub(crate) fn start_batch_queue(&mut self) {
+        self.start_queue(&[]);
+    }
+
+    fn start_queue(&mut self, replace: &[PathBuf]) {
         if self.batch_queue.is_empty() || self.is_batch_running || self.is_previewing || self.mask_search_busy() {
             return;
         }
         let jobs = self.batch_queue.clone();
+        let runs: Vec<_> =
+            jobs.iter().map(|j| (&j.cfg, j.input_frames.as_slice(), j.output_dir.as_path())).collect();
+        if !self.may_write(&runs, replace, true) {
+            return;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
         self.is_batch_running = true;

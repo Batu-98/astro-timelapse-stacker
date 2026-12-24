@@ -82,6 +82,7 @@ impl TlStackApp {
         self.show_shortcuts_window(ctx);
         self.show_settings_window(ctx);
         self.show_memory_dialog(ctx);
+        self.show_overwrite_dialog(ctx);
         self.show_found_mask_dialog(ctx);
     }
 
