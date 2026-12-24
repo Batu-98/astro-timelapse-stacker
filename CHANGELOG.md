@@ -9,6 +9,9 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - CLI: `--bxt [SHARPEN]`, `--nxt [DENOISE]`, `--nxt-color` and `--rc-astro <PATH>`. A preset alone does not start the tools.
 
 ### Changed
+- **Auto Res:** the resolution of the preview follows the zoom, in steps up to 100%, a moment after you stop zooming or changing a setting, so a zoomed picture is sharp. While you drag a slider it uses the fast reduced preview. The bottom bar shows on the left how much of the full resolution you see. The *Auto* button is now called *Auto Res*; switched off, only *Refresh* loads the full resolution.
+- The rotate and flip buttons are now in a pop-up under the *Tools* button (toolbox) of the viewport toolbar. The button is highlighted while the picture is turned.
+- **Number of preview frames:** a field next to *Preview* sets how many frames the preview stacks. For a single image it starts with all included frames, up to 20, instead of the size of the timelapse window. Double-click it for the default. The output is not affected.
 - The Settings window scrolls when it is taller than the screen, and its scroll bar is always visible.
 - **Star catalog:** when no catalog is found, the program offers the download once at the start. In Settings the catalog is now the first section, and it is highlighted until it is installed. Nothing is downloaded before you accept the data licence.
 - **Old previews say so:** when an astro setting needs a new preview (or *Auto* is off), a note with *Update preview* appears over the picture.
@@ -21,6 +24,10 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
 ### Fixed
 - **Sky mask brush:** a fast stroke is one line instead of separate dots, and painting on large photos no longer lags.
+- **Bottom bar outside the screen:** after a start with a maximized window, leaving the maximized state gave a window as large as the screen, with the bottom bar behind the taskbar or off the screen. It now goes back to a normal size.
+- The frames panel can be made narrower and wider again; its filter row used to hold it at the widest size.
+- In a narrow window the viewport toolbar gets a second row and the bottom bar shortens its texts, so no buttons disappear.
+- The program name and the captions in the top bars can no longer be selected like text.
 - The line between *Original* and *Stacked* can be grabbed reliably, also with a fast drag.
 - **Frames of other stars are no longer stacked.** Any four star pairs used to count as an alignment, so a frame with unrelated stars (gaps in clouds, or far apart in time) could be warped to the wrong place and stacked without a word. A frame now needs more matches than chance gives; otherwise it is skipped and counted. This also applies to the preview and the meteor layers.
 - **A satellite or aircraft trail in the reference frame** no longer spoils the alignment of its window. The false stars along the trail could move the neighbour frames by up to 100 px.

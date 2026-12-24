@@ -24,6 +24,8 @@ fn menu_item(ui: &mut egui::Ui, icon: &str, text: &str, shortcut: &str, enabled:
 impl TlStackApp {
     pub(crate) fn show_top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("top_bar").exact_height(38.0).show(ctx, |ui| {
+            // Captions, not text to copy: a drag over them must not select them.
+            ui.style_mut().interaction.selectable_labels = false;
             egui::menu::bar(ui, |ui| {
                 let p = palette(ui.visuals());
                 ui.label(RichText::new(ph::SHOOTING_STAR).size(18.0).color(p.accent));

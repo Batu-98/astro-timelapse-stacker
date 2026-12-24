@@ -34,6 +34,9 @@ pub(crate) struct TlStackApp {
     pub(crate) enable_hot_pixel: bool,
     pub(crate) hot_pixel_sigma: f32,
     pub(crate) output_mode: OutputMode,
+    /// Frames the preview stacks when the user chose a number, for timelapse and single image.
+    /// `None` follows the settings.
+    pub(crate) preview_count_chosen: [Option<usize>; 2],
     pub(crate) single_image_filename: String,
     pub(crate) enable_video: bool,
     pub(crate) video_codec: VideoCodec,
@@ -143,6 +146,11 @@ pub(crate) struct TlStackApp {
     /// When true, the next texture rebuild renders at full native resolution (clamped to GPU max texture side)
     /// without inserting into `StageCache`. Resets to proxy mode on subsequent `Auto` updates or frame changes.
     pub(crate) preview_full_res: bool,
+    /// Long side in pixels that a `preview_full_res` redraw is reduced to. Auto Res sets what the
+    /// zoom needs; `u32::MAX` (a click on Refresh) keeps every pixel.
+    pub(crate) preview_res_limit: u32,
+    /// Since when the picture has been still while it needs another resolution, and its zoom then.
+    pub(crate) full_res_wait: Option<(f64, f32)>,
     /// Timestamp (`self.now`) when a debounced preview refresh was last requested.
     pub(crate) pending_preview_since: Option<f64>,
     /// Cached decoded watermark image for instant preview compositing.
@@ -261,6 +269,7 @@ impl TlStackApp {
             enable_hot_pixel: true,
             hot_pixel_sigma: 5.0,
             output_mode: OutputMode::Timelapse,
+            preview_count_chosen: [None; 2],
             single_image_filename: tlstack_core::DEFAULT_SINGLE_IMAGE_STEM.to_string(),
             enable_video: false,
             video_codec: VideoCodec::H264Mp4,
@@ -339,6 +348,8 @@ impl TlStackApp {
             stage_cache: StageCache::new(ComputeSettings::default().effective_cache_budget_mb()),
             auto_preview: true,
             preview_full_res: false,
+            preview_res_limit: u32::MAX,
+            full_res_wait: None,
             pending_preview_since: None,
             watermark_cache_path: None,
             watermark_cache_img: None,
@@ -418,6 +429,18 @@ impl TlStackApp {
         crate::ui::icons::install_fonts(&cc.egui_ctx);
         crate::ui::theme::install(&cc.egui_ctx, app.theme);
         app
+    }
+
+    /// Everything below the top bar. Returns the area of the picture.
+    pub(crate) fn show_main_area(&mut self, ctx: &egui::Context) -> egui::Rect {
+        self.show_sidebar(ctx);
+        // Before the frames panel: the bottom bar needs the width more than the list its height.
+        self.show_bottom_bar(ctx);
+        self.show_frames_panel(ctx);
+        self.show_viewport_toolbar(ctx);
+        let canvas_rect = ctx.available_rect();
+        self.show_canvas(ctx);
+        canvas_rect
     }
 
     /// Applies the state saved by the previous run.
@@ -565,16 +588,12 @@ impl eframe::App for TlStackApp {
             }
         }
 
+        self.follow_zoom_with_resolution(ctx);
         self.rebuild_textures_if_needed(ctx);
         self.handle_keyboard_shortcuts(ctx);
 
         self.show_top_bar(ctx);
-        self.show_sidebar(ctx);
-        self.show_frames_panel(ctx);
-        self.show_bottom_bar(ctx);
-        self.show_viewport_toolbar(ctx);
-        let canvas_rect = ctx.available_rect();
-        self.show_canvas(ctx);
+        let canvas_rect = self.show_main_area(ctx);
         self.show_toast_layer(ctx, canvas_rect);
         #[cfg(debug_assertions)]
         crate::ui::gallery::show(ctx);

@@ -64,7 +64,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - **Dark / Light / System themes** (top-right switch, remembered between runs) with Phosphor icons throughout; the preview canvas stays dark in both themes.
 - **Menu bar** (`File` / `View` / `Settings` / `Help`) with a preset picker that flags unsaved changes as *modified*, plus a **Program Settings** modal (`Compute Backend`, `Eco`/`Balanced`/`Max` CPU profiles, thread cap, and Proxy `StageCache` budget).
 - **8-card icon accordion** sidebar (`Sequence & Calibration`, `Sliding Window`, `Star Alignment & Stacking`, `Astro Settings`, `Freeze Ground & Sky Mask`, `Photo Adjustments & Masks`, `Output`, `Batch Queue`) with one-line summaries and status dots.
-- **Viewport toolbar** (`Original / Split / Stacked`, `Auto` debounced proxy toggle / full-res `Refresh`, View EV, `90° CCW / 90° CW / Flip H / Flip V`) and a **contextual mask toolbar** floating over the preview when editing the Sky Mask (`B` / `E` / `H` open it from anywhere).
+- **Viewport toolbar** (`Original / Split / Stacked`, `Auto Res` toggle: automatic redraw at the resolution the zoom needs / full-res `Refresh`, View EV, and a *Tools* pop-up with `90° CCW / 90° CW / Flip H / Flip V`) and a **contextual mask toolbar** floating over the preview when editing the Sky Mask (`B` / `E` / `H` open it from anywhere).
 - **Bottom frame scrubber** showing the active stacking window, keyframe markers, and excluded frames, with progress and Cancel while a batch runs.
 - **Toast notifications**, **recent folders** on the start screen and in *File ▸ Open Recent*, **Frames panel** with include/exclude & filter, drag-and-drop folders, and a **Keyboard shortcuts window** (`?`).
 
@@ -240,7 +240,7 @@ Press `?` in the app for the full list. Single-letter keys are ignored while a t
 | `←` / `→` | Previous / Next frame |
 | `Space` | Run Window Preview / cycle Original → Split → Stacked |
 | `V` | Cycle Original → Split → Stacked |
-| `F` / `1` | Fit to viewport / 1:1 pixels — or double-click in Pan mode |
+| `F` / `1` | Fit to viewport / 1:1 pixels at full resolution — or double-click in Pan mode |
 | `L` / `S` / `M` | Frames panel / alignment stars / sky mask overlay |
 | `P` / `B` / `E` / `H` | Pan / Paint Sky / Erase Ground / Horizon Line (`B`, `E`, `H` open the mask tools) |
 | `[` / `]` | Decrease / Increase brush size (sky mask or active mask layer) |
@@ -249,6 +249,10 @@ Press `?` in the app for the full list. Single-letter keys are ignored while a t
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | New session / Open input folder / Save preset as… |
 | `?` / `Esc` | Show / close the shortcuts window |
 | Middle / Right-drag | Pan viewport with any tool active |
+
+## Known Issues
+
+- **Windows, more than one screen:** a window that was closed while maximized can open on another screen the next time. The window library (`eframe` 0.31) saves the size of the maximized window as its normal size and then moves the window to a screen by that size. Workaround: drag the window back to the screen you want, or leave the maximized state before you close the program.
 
 ## Documentation
 

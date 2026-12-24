@@ -487,7 +487,7 @@ impl TlStackApp {
                     14.0
                 };
                 let msg = if self.is_previewing {
-                    format!("Stacking preview (N={})...", self.cfg.window_size)
+                    format!("Stacking preview (N={})...", self.preview_count())
                 } else {
                     "Decoding frame...".to_string()
                 };

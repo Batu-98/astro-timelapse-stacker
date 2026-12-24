@@ -15,9 +15,66 @@ impl TlStackApp {
     /// (never inserted into `StageCache`).
     pub(crate) fn refresh_preview_now(&mut self) {
         self.preview_full_res = true;
+        self.preview_res_limit = u32::MAX;
         self.pending_preview_since = None;
         self.textures_dirty = true;
         self.mask_tex_dirty = true;
+    }
+
+    /// Long side in pixels of the preview on screen and of the photo itself.
+    pub(crate) fn preview_resolution(&self) -> Option<(u32, u32)> {
+        let [w, h] = self.orig_tex.as_ref()?.size();
+        let img = self.current_image.as_ref()?;
+        Some((w.max(h) as u32, img.width.max(img.height)))
+    }
+
+    /// Long side the preview needs so that the screen shows no enlarged pixels, in steps of 10% of
+    /// the photo. `None` when the fast reduced preview is enough.
+    fn resolution_for_zoom(&self, ctx: &egui::Context) -> Option<u32> {
+        let (_, full) = self.preview_resolution()?;
+        let on_screen = self.current_fit_img_scale(ctx)? * self.zoom * full as f32;
+        if on_screen <= self.compute.effective_proxy_max_dim().min(full) as f32 * 1.02 {
+            return None;
+        }
+        // A little less than needed is enough: the viewport can change by a few points after 1:1.
+        let tenths = (on_screen * 0.98 / full as f32 * 10.0).ceil().clamp(1.0, 10.0) as u32;
+        Some((full * tenths).div_ceil(10))
+    }
+
+    /// Auto Res: the resolution of the preview follows the zoom, up to 100%, once the picture has
+    /// been still for a moment. A drag that changes the picture uses the fast reduced preview.
+    pub(crate) fn follow_zoom_with_resolution(&mut self, ctx: &egui::Context) {
+        const STILL_SECS: f64 = 0.2;
+        let dragging = ctx.input(|i| i.pointer.primary_down());
+        if self.textures_dirty && dragging {
+            self.preview_full_res = false;
+        }
+        let needed = self.resolution_for_zoom(ctx);
+        let wrong = match (needed, self.preview_full_res) {
+            (Some(needed), true) => needed > self.preview_res_limit,
+            (Some(_), false) => true,
+            // Zoomed out again: the reduced preview is smoother than a shrunk large picture.
+            (None, full_res) => full_res && self.preview_res_limit != u32::MAX,
+        };
+        let busy = self.is_loading_frame || self.is_previewing || self.is_batch_running;
+        if !wrong || !self.auto_preview || busy || self.pending_preview_since.is_some() {
+            self.full_res_wait = None;
+            return;
+        }
+        let since = match self.full_res_wait {
+            Some((since, zoom)) if zoom == self.zoom && !dragging && !self.textures_dirty => since,
+            _ => self.now,
+        };
+        let left = STILL_SECS - (self.now - since);
+        if left > 0.0 {
+            self.full_res_wait = Some((since, self.zoom));
+            ctx.request_repaint_after(Duration::from_secs_f64(left.max(0.016)));
+        } else {
+            self.full_res_wait = None;
+            self.preview_full_res = needed.is_some();
+            self.preview_res_limit = needed.unwrap_or(u32::MAX);
+            self.textures_dirty = true;
+        }
     }
 
     /// Why the stacked picture on screen does not match the astro settings, and whether it takes
@@ -31,7 +88,7 @@ impl TlStackApp {
             return Some(("Settings changed: you see the old preview.", true));
         }
         (!self.auto_preview && self.pending_preview_since.is_some())
-            .then_some(("Settings changed: you see the old preview (Auto is off).", false))
+            .then_some(("Settings changed: you see the old preview (Auto Res is off).", false))
     }
 
     pub(super) fn resolve_loaded_watermark(&mut self) -> Option<Arc<LoadedWatermark>> {
@@ -297,6 +354,9 @@ impl TlStackApp {
         let (w, h, mut rgb) = if self.preview_full_res {
             // Full-resolution Refresh: nothing full-size enters the StageCache.
             let mut img = self.stacked_source(source).full_size();
+            if self.preview_res_limit < img.width.max(img.height) {
+                img = downsample_to(&img, self.preview_res_limit);
+            }
             let astro = self.cfg.astro;
             let mask = self.astro_mask();
             let refs = self.color_refs();
@@ -344,6 +404,9 @@ impl TlStackApp {
         let wm_cfg = self.cfg.watermark.clone();
         let (w, h, mut rgb) = if self.preview_full_res {
             // Full-resolution Refresh: bypass StageCache completely so full-res frames never enter cache.
+            let reduced = (self.preview_res_limit < source.width.max(source.height))
+                .then(|| downsample_to(source, self.preview_res_limit));
+            let source = reduced.as_ref().unwrap_or(source);
             let oriented_owned = if self.cfg.orientation.is_identity() {
                 None
             } else {

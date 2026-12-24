@@ -213,16 +213,28 @@ impl TlStackApp {
             return;
         };
         let frames = self.enabled_frames();
+        let count = self.preview_count();
+        if let Some(img) = &self.current_image {
+            let required = single_image_required_bytes(count, img.width, img.height);
+            if !fits_in_memory(required, available_memory_bytes()) {
+                self.notify(ToastKind::Warning, format!(
+                    "Not enough free memory to preview {count} frames (needs about {:.1} GB). Choose fewer next to Preview.",
+                    required as f64 / (1u64 << 30) as f64
+                ));
+                return;
+            }
+        }
 
         self.is_previewing = true;
         self.notify(ToastKind::Info, format!(
             "Stacking preview window (N={}) around frame {}...",
-            self.cfg.window_size,
+            count,
             self.current_frame_idx + 1
         ));
         let session_id = self.session_id;
         let mask = self.sky_mask.clone();
-        let cfg = self.build_effective_config();
+        let mut cfg = self.build_effective_config();
+        cfg.window_size = count;
         self.preview_rc_astro_pending = self.rc_astro_in_use();
         let (dark_cached, flat_cached, darks, flats) = self.resolve_cached_masters(cfg.input_color);
         let tx = self.tx.clone();

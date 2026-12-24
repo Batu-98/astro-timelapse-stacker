@@ -47,7 +47,7 @@ pub use astro::{
     apply_astro, apply_astro_with_refs, AstroConfig, AstroState, StarColorMode, StarColorResult,
 };
 pub use cache::{
-    downsample_proxy, hash_stage_key, ScaledRadius, StageCache, StageCacheStats, StageId,
+    downsample_proxy, downsample_to, hash_stage_key, ScaledRadius, StageCache, StageCacheStats, StageId,
     MAX_PROXY_DIM,
 };
 pub use calibration::{

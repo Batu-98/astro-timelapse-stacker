@@ -12,7 +12,7 @@ pub(crate) use tlstack_core::auto_mask::AutoMask;
 pub(crate) use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 pub(crate) use tlstack_core::{
     apply_astro, apply_astro_with_refs, build_master_dark_from_paths, build_master_flat_from_paths, composite_watermark_u8_rgb,
-    decode_frame, delete_watermark_preset, discover_frames_in_dir, downsample_proxy,
+    decode_frame, delete_watermark_preset, discover_frames_in_dir, downsample_proxy, downsample_to,
     hash_stage_key, list_watermark_presets, plan_windows, preview_single_window_with_masters,
     process_memory_mb, process_sequence_with_masters, resolve_video_dimensions, save_image,
     save_watermark_preset, apply_develop, apply_develop_and_masks_with_compute, frame_key,

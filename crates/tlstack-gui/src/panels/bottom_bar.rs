@@ -23,8 +23,26 @@ impl TlStackApp {
             .exact_height(52.0)
             .show(ctx, |ui| {
                 let p = palette(ui.visuals());
+                // In a narrow window the shortcut hint and the file name make room for the buttons.
+                let narrow = ui.available_width() < 800.0;
                 ui.horizontal_centered(|ui| {
                     let n = self.input_frames.len();
+                    if let Some((shown, full)) = self.preview_resolution() {
+                        // Rounded down: 100% is shown only for the real full resolution.
+                        let percent = (shown as u64 * 100 / full.max(1) as u64).max(1);
+                        // Fixed width: the buttons beside it stay in place when the number changes.
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(42.0, 34.0), egui::Sense::hover());
+                        let line = |dy: f32, text: &str, size: f32, color| {
+                            let at = rect.center() + egui::vec2(0.0, dy);
+                            ui.painter().text(at, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), color);
+                        };
+                        line(-8.0, "Res", 11.0, p.muted);
+                        line(7.0, &format!("{percent}%"), 14.0, p.text);
+                        resp.on_hover_text(format!(
+                            "Preview resolution: {shown} of {full} px on the long side.\nWith Auto Res it rises with the zoom, up to 100%. Refresh loads all of it at once. Exports always use full resolution."
+                        ));
+                        ui.separator();
+                    }
                     if n > 0 {
                         if icon_button(ui, ph::CARET_LEFT, "Previous frame (Left Arrow)", false).clicked() {
                             self.step_frame(-1);
@@ -40,13 +58,15 @@ impl TlStackApp {
                         let font = egui::FontId::proportional(13.0);
                         job.append(&format!("{}", self.current_frame_idx + 1), 0.0, egui::TextFormat::simple(egui::FontId::proportional(13.5), p.text));
                         job.append(&format!(" / {n}"), 0.0, egui::TextFormat::simple(font.clone(), p.muted));
-                        job.append(&format!("  ·  {name}"), 0.0, egui::TextFormat::simple(font.clone(), p.faint));
+                        if !narrow {
+                            job.append(&format!("  ·  {name}"), 0.0, egui::TextFormat::simple(font.clone(), p.faint));
+                        }
                         if excluded {
                             job.append("  (excluded)", 0.0, egui::TextFormat::simple(font, p.warn));
                         }
                         ui.scope(|ui| {
                             // Leave room for the next-frame, preview and run buttons in a narrow window.
-                            ui.set_max_width((ui.available_width() - 400.0).max(60.0));
+                            ui.set_max_width((ui.available_width() - 440.0).max(60.0));
                             ui.add(egui::Label::new(job).truncate()).on_hover_text(name);
                         });
                         if icon_button(ui, ph::CARET_RIGHT, "Next frame (Right Arrow)", false).clicked() {
@@ -95,11 +115,13 @@ impl TlStackApp {
                             self.start_batch_stack();
                         }
                         let mut prev_job = egui::text::LayoutJob::default();
-                        let prev_text = if self.is_previewing { "Stacking Preview…" } else { "Preview Window" };
+                        let prev_text = if self.is_previewing { "Stacking…" } else { "Preview" };
                         prev_job.append(prev_text, 0.0, egui::TextFormat::simple(egui::FontId::proportional(13.0), p.text));
-                        prev_job.append("  Space", 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0), p.faint));
+                        if !narrow {
+                            prev_job.append("  Space", 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.0), p.faint));
+                        }
                         let mut prev_tip =
-                            "Stack a single window around the current frame for before/after inspection".to_string();
+                            "Stack the frames around the current one for before/after inspection (Space)".to_string();
                         if self.output_mode == OutputMode::SingleImage {
                             prev_tip.push_str(&format!(
                                 "\nUses only {} frames; the final image uses all {}",
@@ -116,6 +138,18 @@ impl TlStackApp {
                             .clicked()
                         {
                             self.request_preview_stack();
+                        }
+                        let enabled = self.enabled_frame_count();
+                        let mut count = self.preview_count();
+                        let field = egui::DragValue::new(&mut count).range(1..=enabled.max(1)).speed(0.1).prefix("N ");
+                        let field = ui.add_enabled(can_run, field).on_hover_text(format!(
+                            "Frames the preview stacks. Drag or click to type; double-click for the default ({}).\nOnly for the preview: the output keeps its own settings.",
+                            self.default_preview_count()
+                        ));
+                        if field.double_clicked() {
+                            self.set_preview_count(self.default_preview_count());
+                        } else if field.changed() {
+                            self.set_preview_count(count);
                         }
                         ui.add_space(10.0);
 

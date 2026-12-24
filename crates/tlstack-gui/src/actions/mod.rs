@@ -468,6 +468,30 @@ impl TlStackApp {
             .collect()
     }
 
+    /// Frames the preview stacks unless the user chose another number: the window in timelapse
+    /// mode, all included frames (up to a quick preview) for a single image.
+    pub(crate) fn default_preview_count(&self) -> usize {
+        const QUICK: usize = 20;
+        let enabled = self.enabled_frame_count();
+        let wanted = match self.output_mode {
+            OutputMode::SingleImage => QUICK,
+            OutputMode::Timelapse => self.cfg.window_size,
+        };
+        wanted.min(enabled).max(1)
+    }
+
+    /// Frames the next preview stacks.
+    pub(crate) fn preview_count(&self) -> usize {
+        self.preview_count_chosen[usize::from(self.output_mode == OutputMode::SingleImage)]
+            .map_or_else(|| self.default_preview_count(), |n| n.min(self.enabled_frame_count()).max(1))
+    }
+
+    /// Choose how many frames the preview stacks; the default number follows the settings again.
+    pub(crate) fn set_preview_count(&mut self, n: usize) {
+        let chosen = (n != self.default_preview_count()).then_some(n);
+        self.preview_count_chosen[usize::from(self.output_mode == OutputMode::SingleImage)] = chosen;
+    }
+
     /// Returns the original indices (in `self.input_frames`) that belong to the preview window
     /// around `self.current_frame_idx` among enabled frames.
     pub(crate) fn preview_window_original_indices(&self) -> HashSet<usize> {
@@ -478,7 +502,7 @@ impl TlStackApp {
             .enumerate()
             .filter_map(|(i, &en)| if en { Some(i) } else { None })
             .collect();
-        if enabled_orig.is_empty() || self.cfg.window_size == 0 {
+        if enabled_orig.is_empty() {
             return set;
         }
         let center_pos = enabled_orig
@@ -487,7 +511,7 @@ impl TlStackApp {
             .min_by_key(|(_, &orig)| orig.abs_diff(self.current_frame_idx))
             .map(|(pos, _)| pos)
             .unwrap_or(0);
-        let n = self.cfg.window_size;
+        let n = self.preview_count();
         let half_l = n / 2;
         let start = center_pos.saturating_sub(half_l);
         let end = (start + n).min(enabled_orig.len());

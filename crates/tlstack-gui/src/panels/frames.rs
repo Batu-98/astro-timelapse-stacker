@@ -19,7 +19,7 @@ impl TlStackApp {
         egui::SidePanel::right("frames_panel")
             .default_width(200.0)
             .min_width(180.0)
-            .max_width(380.0)
+            .max_width(480.0)
             .resizable(true)
             .show(ctx, |ui| {
                 let p = palette(ui.visuals());
@@ -49,7 +49,11 @@ impl TlStackApp {
                 ui.horizontal(|ui| {
                     let can_edit = !self.is_batch_running;
                     let has_filter = !self.frame_filter.is_empty();
-                    let reserve = if has_filter { 120.0 } else { 92.0 };
+                    // Exactly what the buttons take: a row wider than the panel would push it to its
+                    // widest size and hold it there.
+                    let buttons = if has_filter { 3.0 } else { 2.0 };
+                    let button_w = 16.0 + 2.0 * ui.spacing().button_padding.x;
+                    let reserve = buttons * (button_w.max(28.0) + ui.spacing().item_spacing.x) + 10.0;
                     ui.add(
                         egui::TextEdit::singleline(&mut self.frame_filter)
                             .hint_text(format!("{}  Filter", ph::MAGNIFYING_GLASS))

@@ -55,7 +55,12 @@ impl ScaledRadius {
 /// Downsample a `LinearImage` so its longest edge is at most `max_dim` (clamped to `64..=1600`),
 /// using area-averaged box/bilinear filtering for crisp, alias-free previews.
 pub fn downsample_proxy(img: &LinearImage, max_dim: u32) -> LinearImage {
-    let cap = max_dim.clamp(64, MAX_PROXY_DIM);
+    downsample_to(img, max_dim.clamp(64, MAX_PROXY_DIM))
+}
+
+/// [`downsample_proxy`] to any size: the longest edge becomes at most `cap`.
+pub fn downsample_to(img: &LinearImage, cap: u32) -> LinearImage {
+    let cap = cap.max(1);
     let long_edge = img.width.max(img.height);
     if long_edge <= cap || img.width == 0 || img.height == 0 {
         return img.clone();

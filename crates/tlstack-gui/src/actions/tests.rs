@@ -1871,3 +1871,229 @@ fn an_old_preview_is_marked_when_astro_settings_change() {
     app.auto_preview = false;
     assert!(app.astro_preview_outdated().is_some_and(|(_, new_stack)| !new_stack));
 }
+
+#[test]
+fn the_resolution_follows_the_zoom_up_to_100_percent() {
+    let ctx = egui::Context::default();
+    let mut app = TlStackApp::new_for_test();
+    let step = |app: &mut TlStackApp, now: f64, events: Vec<egui::Event>| {
+        app.now = now;
+        let input = egui::RawInput { events, max_texture_side: Some(8192), ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            app.follow_zoom_with_resolution(ctx);
+            app.rebuild_textures_if_needed(ctx);
+        });
+        app.preview_resolution().unwrap()
+    };
+    app.current_image = Some(LinearImage::new_zeroed(3000, 2000));
+    app.last_viewport_size = egui::vec2(900.0, 600.0);
+    app.textures_dirty = true;
+    let proxy = (app.compute.effective_proxy_max_dim(), 3000);
+
+    // Fitted to the window: the reduced preview stays.
+    assert_eq!(step(&mut app, 0.0, vec![]), proxy);
+    assert_eq!(step(&mut app, 5.0, vec![]), proxy);
+
+    // The photo is 3000 px wide in a 900 px viewport: zoom 1.9 shows 1710 px, zoom 2.5 2250 px.
+    app.zoom = 1.9;
+    assert_eq!(step(&mut app, 5.1, vec![]), proxy);
+    assert_eq!(step(&mut app, 5.4, vec![]), (1800, 3000));
+    app.zoom = 2.5;
+    assert_eq!(step(&mut app, 5.5, vec![]), (1800, 3000));
+    assert_eq!(step(&mut app, 5.8, vec![]), (2400, 3000));
+    // Back to the whole picture: the fast preview again.
+    app.fit_view();
+    step(&mut app, 5.85, vec![]);
+    assert_eq!(step(&mut app, 5.95, vec![]), (2400, 3000));
+    assert_eq!(step(&mut app, 5.99 + 0.1, vec![]), proxy);
+
+    // 1:1 waits for a still picture, then loads the full resolution.
+    app.actual_pixels_view(&ctx);
+    assert_eq!(step(&mut app, 6.2, vec![]), proxy);
+    assert_eq!(step(&mut app, 6.3, vec![]), proxy);
+    assert_eq!(step(&mut app, 6.5, vec![]), (3000, 3000));
+
+    // A slider drag uses the reduced preview until the button is released.
+    app.textures_dirty = true;
+    assert_eq!(step(&mut app, 7.0, vec![button(5.0, 5.0, true)]), proxy);
+    assert_eq!(step(&mut app, 9.0, vec![]), proxy);
+    assert_eq!(step(&mut app, 9.1, vec![button(5.0, 5.0, false)]), proxy);
+    assert_eq!(step(&mut app, 9.6, vec![]), (3000, 3000));
+
+    // With Auto off, a waiting change is not applied behind the user's back.
+    app.auto_preview = false;
+    app.schedule_preview_refresh();
+    app.textures_dirty = true;
+    assert_eq!(step(&mut app, 10.0, vec![]), proxy);
+    assert_eq!(step(&mut app, 12.0, vec![]), proxy);
+
+    // Refresh loads everything at any zoom, and it stays.
+    app.refresh_preview_now();
+    app.auto_preview = true;
+    app.fit_view();
+    assert_eq!(step(&mut app, 13.0, vec![]), (3000, 3000));
+    assert_eq!(step(&mut app, 15.0, vec![]), (3000, 3000));
+}
+
+/// Not a check: prints how long one redraw blocks the window. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "prints timings"]
+fn time_of_a_high_resolution_redraw() {
+    let (w, h) = (6048u32, 4032u32);
+    let mut img = LinearImage::new_zeroed(w, h);
+    for (i, v) in img.data.iter_mut().enumerate() {
+        *v = ((i as u64 * 2_654_435_761) >> 7) as u16 / 4;
+    }
+    for (name, develop, astro) in [("plain", false, false), ("develop", true, false), ("develop + astro", true, true)] {
+        let mut app = TlStackApp::new_for_test();
+        app.cfg.develop.enabled = develop;
+        app.cfg.develop.exposure = 0.5;
+        app.cfg.astro.star_reduction_enabled = astro;
+        app.preview_full_res = true;
+        for percent in [30, 50, 100] {
+            app.preview_res_limit = w * percent / 100;
+            let t = std::time::Instant::now();
+            app.build_preview_rgb(StageId::DecodedProxy, 1, &img, 16384, None);
+            let one = t.elapsed().as_millis();
+            app.build_stacked_preview_rgb(&img, 16384, None);
+            eprintln!("{name}, {percent}%: original {one} ms, with stack {} ms", t.elapsed().as_millis());
+        }
+    }
+}
+
+#[test]
+fn the_tools_popup_rotates_and_stays_open() {
+    let ctx = egui::Context::default();
+    crate::ui::icons::install_fonts(&ctx);
+    let mut app = TlStackApp::new_for_test();
+    let id = egui::Id::new("orientation_tools");
+    let mut time = 0.0;
+    let mut frame = |app: &mut TlStackApp, events: Vec<egui::Event>| {
+        time += 0.1;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0));
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), time: Some(time), events, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.show_orientation_tools(ui));
+        });
+        ctx.memory(|m| (m.is_popup_open(id), m.area_rect(id)))
+    };
+    let mut click = |app: &mut TlStackApp, at: egui::Pos2| {
+        frame(app, vec![egui::Event::PointerMoved(at)]);
+        frame(app, vec![button(at.x, at.y, true)]);
+        frame(app, vec![button(at.x, at.y, false)]);
+        frame(app, vec![])
+    };
+    let tools = egui::pos2(20.0, 20.0);
+    let (open, area) = click(&mut app, tools);
+    assert!(open);
+    let first = area.unwrap().center_top() + egui::vec2(0.0, 18.0);
+    let mut want = app.cfg.orientation;
+    want.rotate_ccw();
+    assert!(click(&mut app, first).0, "it stays open for the next click");
+    assert_eq!(app.cfg.orientation, want);
+    assert!(app.textures_dirty && app.mask_tex_dirty);
+    assert!(!click(&mut app, tools).0, "the Tools button closes it");
+}
+
+#[test]
+fn a_single_image_preview_stacks_the_included_frames_unless_the_user_chooses() {
+    let mut app = TlStackApp::new_for_test();
+    app.input_frames = (0..100).map(|i| PathBuf::from(format!("{i}.nef"))).collect();
+    app.frame_enabled = (0..100).map(|i| (40..48).contains(&i)).collect();
+    app.current_frame_idx = 44;
+    app.cfg.window_size = 3;
+    assert_eq!(app.preview_window_original_indices(), HashSet::from([43, 44, 45]));
+
+    app.output_mode = OutputMode::SingleImage;
+    assert_eq!(app.preview_window_original_indices(), (40..48).collect());
+    app.set_preview_count(5);
+    assert_eq!(app.preview_window_original_indices(), (42..47).collect());
+    app.frame_enabled.fill(true);
+    assert_eq!(app.preview_count(), 5);
+    app.set_preview_count(app.default_preview_count());
+    assert_eq!(app.preview_count(), 20, "a long sequence gets a quick preview");
+
+    // Timelapse has its own number and follows the window size.
+    app.output_mode = OutputMode::Timelapse;
+    app.cfg.window_size = 7;
+    assert_eq!(app.preview_count(), 7);
+}
+
+/// Draws everything below the top bar; returns the last frame's cut-off buttons and the width of
+/// the frames panel.
+fn draw_main_area(app: &mut TlStackApp, ctx: &egui::Context, width: f32, steps: &[Vec<egui::Event>]) -> (Vec<String>, f32) {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0));
+    for events in steps {
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            events: events.clone(),
+            max_texture_side: Some(8192),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.rebuild_textures_if_needed(ctx);
+            app.show_main_area(ctx);
+        });
+    }
+    let shown: Vec<egui::WidgetRect> = ctx.viewport(|v| {
+        let all = v.prev_pass.widgets.layers().flat_map(|(_, widgets)| widgets.iter());
+        all.filter(|w| w.sense.senses_click() && w.rect.width() > 1.0).copied().collect()
+    });
+    let mut cut: Vec<String> = shown
+        .iter()
+        .filter(|w| w.interact_rect.width() < w.rect.width() - 1.0)
+        .map(|w| format!("{:?} visible {:?}", w.rect, w.interact_rect))
+        .collect();
+    // Two buttons on top of each other; one inside another (a row and its checkbox) is fine.
+    for (i, a) in shown.iter().enumerate() {
+        for b in &shown[i + 1..] {
+            let both = a.interact_rect.intersect(b.interact_rect);
+            let nested = a.rect.expand(1.0).contains_rect(b.rect) || b.rect.expand(1.0).contains_rect(a.rect);
+            if both.width() > 2.0 && both.height() > 2.0 && !nested {
+                cut.push(format!("{:?} overlaps {:?}", a.rect, b.rect));
+            }
+        }
+    }
+    let panel = egui::containers::panel::PanelState::load(ctx, egui::Id::new("frames_panel")).unwrap();
+    (cut, panel.rect.width())
+}
+
+fn wide_ui_app() -> (TlStackApp, egui::Context) {
+    let ctx = egui::Context::default();
+    crate::ui::icons::install_fonts(&ctx);
+    let mut app = canvas_app();
+    crate::ui::theme::install(&ctx, app.theme);
+    app.input_frames = (0..648).map(|i| PathBuf::from(format!("SHZ_{i:04}.NEF"))).collect();
+    app.frame_enabled = vec![true; 648];
+    app.current_frame_idx = 302;
+    app.show_frames_panel = true;
+    app.output_mode = OutputMode::SingleImage;
+    app.stacked_preview = Some(LinearImage::new_zeroed(900, 600));
+    (app, ctx)
+}
+
+#[test]
+fn no_button_is_cut_off_in_the_smallest_window() {
+    for width in [960.0, 1100.0, 1320.0, 1900.0] {
+        let (mut app, ctx) = wide_ui_app();
+        let (cut, _) = draw_main_area(&mut app, &ctx, width, &vec![vec![]; 20]);
+        assert!(cut.is_empty(), "window {width}: {cut:#?}");
+    }
+}
+
+#[test]
+fn the_frames_panel_keeps_its_width_and_can_be_resized() {
+    let (mut app, ctx) = wide_ui_app();
+    let (_, start) = draw_main_area(&mut app, &ctx, 1500.0, &vec![vec![]; 60]);
+    assert!(start < 225.0, "the panel grew by itself to {start}");
+    let drag = |from: f32, to: f32| {
+        let at = |x| egui::Event::PointerMoved(egui::pos2(x, 400.0));
+        let mut steps = vec![vec![at(from)], vec![button(from, 400.0, true)], vec![at((from + to) / 2.0)], vec![at(to)]];
+        steps.push(vec![button(to, 400.0, false)]);
+        steps.extend(vec![vec![]; 20]);
+        steps
+    };
+    let (_, wide) = draw_main_area(&mut app, &ctx, 1500.0, &drag(1500.0 - start, 1100.0));
+    assert!((wide - 400.0).abs() < 12.0, "wider: {wide}");
+    let (_, slim) = draw_main_area(&mut app, &ctx, 1500.0, &drag(1500.0 - wide, 1270.0));
+    assert!((slim - 230.0).abs() < 12.0, "narrower: {slim}");
+}

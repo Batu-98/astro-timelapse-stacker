@@ -7,11 +7,17 @@ use crate::ui::widgets::*;
 impl TlStackApp {
     pub(crate) fn show_viewport_toolbar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("viewport_toolbar")
-            .exact_height(40.0)
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
+                // Captions, not text to copy: a drag over them must not select them.
+                ui.style_mut().interaction.selectable_labels = false;
+                ui.add_space(4.0);
+                // A narrow window gets a second row instead of cut-off buttons.
+                ui.horizontal_wrapped(|ui| {
                     let has_stack = self.stacked_tex.is_some();
-                    ui.add_enabled_ui(has_stack, |ui| {
+                    ui.allocate_ui(egui::vec2(284.0, 28.0), |ui| {
+                        if !has_stack {
+                            ui.disable();
+                        }
                         ui.allocate_ui(egui::vec2(240.0, 28.0), |ui| {
                             segmented(
                                 ui,
@@ -25,7 +31,7 @@ impl TlStackApp {
                         })
                         .response
                         .on_hover_text("Original / Before-After split / Stacked preview (Space cycles)")
-                        .on_disabled_hover_text("Run Preview Window (Space) to compare original and stacked");
+                        .on_disabled_hover_text("Run Preview (Space) to compare original and stacked");
                         if icon_button(ui, ph::CROSSHAIR, "Show alignment stars (S)", self.show_stars_overlay).clicked() {
                             self.show_stars_overlay = !self.show_stars_overlay;
                         }
@@ -40,15 +46,19 @@ impl TlStackApp {
                         None => self.zoom * 100.0,
                     };
                     ui.label(egui::RichText::new(format!("{zoom_pct:.0}%")).small().color(palette(ui.visuals()).muted));
-                    if ui.button("1:1").on_hover_text("True 1:1 native pixel zoom (1)").clicked() {
+                    if ui.button("1:1").on_hover_text("True 1:1 native pixel zoom, at full resolution (1)").clicked() {
                         self.actual_pixels_view(ctx);
                     }
                     ui.separator();
 
-                    ui.label(egui::RichText::new(ph::SUN).size(16.0))
-                        .on_hover_text("View EV: preview-only brightness (does not affect saved output). Double-click the slider to reset.");
-                    ui.spacing_mut().slider_width = 110.0;
-                    let r = ui.add(egui::Slider::new(&mut self.preview_exposure, -2.0..=4.0).fixed_decimals(1));
+                    let r = ui
+                        .allocate_ui(egui::vec2(196.0, 28.0), |ui| {
+                            ui.label(egui::RichText::new(ph::SUN).size(16.0))
+                                .on_hover_text("View EV: preview-only brightness (does not affect saved output). Double-click the slider to reset.");
+                            ui.spacing_mut().slider_width = 110.0;
+                            ui.add(egui::Slider::new(&mut self.preview_exposure, -2.0..=4.0).fixed_decimals(1))
+                        })
+                        .inner;
                     if r.double_clicked() {
                         self.preview_exposure = 0.0;
                     }
@@ -57,20 +67,15 @@ impl TlStackApp {
                     }
                     ui.separator();
 
-                    // Auto (debounced proxy toggle) & Refresh
+                    // Auto Res (automatic redraw and resolution) & Refresh
                     let auto_tip = if self.auto_preview {
-                        "Auto preview ON (~180 ms debounced proxy updates). Click to switch to manual Refresh."
+                        "Auto Res ON: the preview follows your settings, and its resolution follows the zoom up to 100%. Click to turn off."
                     } else {
-                        "Auto preview OFF (changes wait until you click Refresh)."
+                        "Auto Res OFF: setting changes and the full resolution wait until you click Refresh."
                     };
-                    let auto_btn = ui
-                        .selectable_label(self.auto_preview, "Auto")
-                        .on_hover_text(auto_tip);
-                    if auto_btn.clicked() {
+                    if two_line_toggle(ui, ["Auto", "Res"], self.auto_preview).on_hover_text(auto_tip).clicked() {
+                        // A change that is waiting is drawn by itself once Auto is on.
                         self.auto_preview = !self.auto_preview;
-                        if self.auto_preview && self.pending_preview_since.is_some() {
-                            self.refresh_preview_now();
-                        }
                     }
                     let has_pending = self.pending_preview_since.is_some() && !self.auto_preview;
                     if icon_button(
@@ -85,72 +90,13 @@ impl TlStackApp {
                     }
                     ui.separator();
 
-                    // Non-destructive Orientation buttons (90° CCW, 90° CW, Flip H, Flip V)
-                    let mut orient_changed = false;
-                    if icon_button(
-                        ui,
-                        ph::ARROW_COUNTER_CLOCKWISE,
-                        "Rotate 90° CCW (non-destructive; never modifies source file)",
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.cfg.orientation.rotate_ccw();
-                        orient_changed = true;
-                    }
-                    if icon_button(
-                        ui,
-                        ph::ARROW_CLOCKWISE,
-                        "Rotate 90° CW (non-destructive; never modifies source file)",
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.cfg.orientation.rotate_cw();
-                        orient_changed = true;
-                    }
-                    if icon_button(
-                        ui,
-                        ph::FLIP_HORIZONTAL,
-                        "Flip horizontal (non-destructive)",
-                        self.cfg.orientation.flip_h,
-                    )
-                    .clicked()
-                    {
-                        self.cfg.orientation.toggle_flip_h();
-                        orient_changed = true;
-                    }
-                    if icon_button(
-                        ui,
-                        ph::FLIP_VERTICAL,
-                        "Flip vertical (non-destructive)",
-                        self.cfg.orientation.flip_v,
-                    )
-                    .clicked()
-                    {
-                        self.cfg.orientation.toggle_flip_v();
-                        orient_changed = true;
-                    }
-                    if orient_changed {
-                        self.textures_dirty = true;
-                        self.mask_tex_dirty = true;
-                        self.pending_preview_since = None;
-                    }
-                    if !self.cfg.orientation.is_identity() {
-                        let summary = self.cfg.orientation.summary();
-                        if ui
-                            .small_button(&summary)
-                            .on_hover_text("Click to reset orientation to Original")
-                            .clicked()
-                        {
-                            self.cfg.orientation.reset();
-                            self.textures_dirty = true;
-                            self.mask_tex_dirty = true;
-                            self.pending_preview_since = None;
-                        }
-                    }
+                    self.show_orientation_tools(ui);
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.available_size_before_wrap().x < 84.0 {
+                        ui.end_row();
+                    }
+                    let rest = egui::vec2(ui.available_size_before_wrap().x, 28.0);
+                    ui.allocate_ui_with_layout(rest, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.input_frames.is_empty()
                             && icon_button(
                                 ui,
@@ -175,7 +121,56 @@ impl TlStackApp {
                         }
                     });
                 });
+                ui.add_space(4.0);
             });
+    }
+
+    /// Tools button; its pop-up holds the rotate and flip buttons. The pop-up stays open while they
+    /// are used and closes with a click elsewhere, Esc or the Tools button.
+    pub(crate) fn show_orientation_tools(&mut self, ui: &mut egui::Ui) {
+        let turned = !self.cfg.orientation.is_identity();
+        let tip = if turned {
+            format!("Tools: rotate and flip\nNow: {}", self.cfg.orientation.summary())
+        } else {
+            "Tools: rotate and flip".to_string()
+        };
+        let popup_id = egui::Id::new("orientation_tools");
+        let open = ui.memory(|m| m.is_popup_open(popup_id));
+        // Highlighted also while closed when the picture is turned, so that it is not forgotten.
+        let tools = icon_button(ui, ph::TOOLBOX, &tip, open || turned);
+        if tools.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        }
+        let close = egui::PopupCloseBehavior::CloseOnClickOutside;
+        egui::popup_below_widget(ui, popup_id, &tools, close, |ui| {
+            let before = self.cfg.orientation;
+            let o = &mut self.cfg.orientation;
+            let ccw = "Rotate 90° CCW (non-destructive; never modifies source file)";
+            if icon_button(ui, ph::ARROW_COUNTER_CLOCKWISE, ccw, false).clicked() {
+                o.rotate_ccw();
+            }
+            let cw = "Rotate 90° CW (non-destructive; never modifies source file)";
+            if icon_button(ui, ph::ARROW_CLOCKWISE, cw, false).clicked() {
+                o.rotate_cw();
+            }
+            if icon_button(ui, ph::FLIP_HORIZONTAL, "Flip horizontal (non-destructive)", o.flip_h).clicked() {
+                o.toggle_flip_h();
+            }
+            if icon_button(ui, ph::FLIP_VERTICAL, "Flip vertical (non-destructive)", o.flip_v).clicked() {
+                o.toggle_flip_v();
+            }
+            if turned {
+                ui.separator();
+                if icon_button(ui, ph::X, "Reset orientation to Original", false).clicked() {
+                    o.reset();
+                }
+            }
+            if self.cfg.orientation != before {
+                self.textures_dirty = true;
+                self.mask_tex_dirty = true;
+                self.pending_preview_since = None;
+            }
+        });
     }
 
     /// Floating mask tools over the canvas, shown while the Freeze Ground card is open.

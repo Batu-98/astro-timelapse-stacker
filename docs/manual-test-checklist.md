@@ -36,7 +36,7 @@ Reusable verification checklist for the end of each development phase and before
 
 ## 4. Orientation + Mask Alignment
 
-- [x] Apply `Rotate 90° CW`, `Rotate 90° CCW`, `Flip H`, and `Flip V` from the viewport toolbar
+- [x] Apply `Rotate 90° CW`, `Rotate 90° CCW`, `Flip H`, and `Flip V` from the *Tools* pop-up (toolbox) in the viewport toolbar
 - [x] Verify both the **Sky Mask** and **Local Mask Layers** (Radial + Brush + Sky + Foreground) track the rotated/mirrored image accurately in preview and in full-resolution export
 - [x] Verify source RAW/TIFF files on disk are completely untouched (`mtime` and hashes unchanged)
 
@@ -48,6 +48,9 @@ Reusable verification checklist for the end of each development phase and before
 
 ## 6. Astro Tools
 
+- [ ] *Auto Res* on: zoom in step by step on a large photo; *Res* in the bottom bar rises with the zoom, `1` gives 100% and `F` goes back. Dragging a Develop slider stays smooth, and the resolution returns afterwards. *Auto Res* off: it stays until *Refresh*
+- [ ] Drag the left edge of the Frames panel both ways. Make the window as narrow as it goes: every toolbar and bottom bar button stays visible
+- [ ] In *Single image* mode the number next to *Preview* starts at the included frames (up to 20); change it, press *Preview*, and the same frames are highlighted in the list
 - [ ] Star Shape Correction (v0.7.0, new method): in a full-resolution export with a sky mask, corner stars are round at 1:1, without second points or dark spots beside bright ones
 - [ ] Star Shape Correction: in a full-resolution clip, corner stars do not flicker more than without it, also while clouds pass; the first frame looks like the later ones
 - [ ] Star Shape Correction: *Run Preview Window* shows the effect; the strength slider then works without a new preview

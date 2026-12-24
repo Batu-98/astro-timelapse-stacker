@@ -213,6 +213,19 @@ pub(crate) fn icon_button(ui: &mut Ui, icon: &str, tooltip: &str, selected: bool
     .on_hover_text(tooltip)
 }
 
+/// Toggle button with two short lines of text, as high as an [`icon_button`].
+pub(crate) fn two_line_toggle(ui: &mut Ui, lines: [&str; 2], selected: bool) -> Response {
+    let button = egui::Button::new("").min_size(egui::vec2(44.0, 28.0)).selected(selected);
+    let resp = ui.add(button);
+    let color = if selected { ui.visuals().selection.stroke.color } else { ui.style().interact(&resp).text_color() };
+    let color = if ui.is_enabled() { color } else { color.gamma_multiply(0.5) };
+    for (line, dy) in lines.iter().zip([-5.5, 5.5]) {
+        let at = resp.rect.center() + egui::vec2(0.0, dy);
+        ui.painter().text(at, egui::Align2::CENTER_CENTER, line, egui::FontId::proportional(11.0), color);
+    }
+    resp
+}
+
 /// Accent-filled main action button, min height 32.
 pub(crate) fn primary_button(ui: &mut Ui, icon: &str, text: &str, enabled: bool) -> Response {
     let p = palette(ui.visuals());
