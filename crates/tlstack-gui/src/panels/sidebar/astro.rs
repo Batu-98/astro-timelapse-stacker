@@ -130,11 +130,16 @@ impl TlStackApp {
         if self.rc_astro_on {
             self.rc_astro_rows(ui);
         }
+        // Also after the switch in Program Settings went off: the processed preview stays on screen.
+        if self.rc_astro_preview_outdated() {
+            info_box(ui, ph::INFO, "RC Astro settings changed: run Preview Window again to see them.");
+        }
 
         if self.cfg.astro != before {
             self.schedule_preview_refresh();
         }
-        if (self.cfg.astro.is_active() || self.star_shape_in_use()) && self.stacked_preview.is_none() {
+        let in_use = self.cfg.astro.is_active() || self.star_shape_in_use() || self.rc_astro_in_use().is_active();
+        if in_use && self.stacked_preview.is_none() {
             ui.add_space(4.0);
             info_box(ui, ph::INFO, "Run Preview Window to see these on the stacked frame.");
         }
@@ -192,9 +197,6 @@ impl TlStackApp {
                 ph::INFO,
                 "Slow: 10 to 20 s for each tool per 24 MP frame on a fast GPU.",
             );
-        }
-        if self.rc_astro_preview_outdated() {
-            info_box(ui, ph::INFO, "RC Astro settings changed: run Preview Window again to see them.");
         }
     }
 }
