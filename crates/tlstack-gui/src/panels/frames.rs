@@ -44,7 +44,7 @@ fn filter_frame_indices(
 ) -> Vec<usize> {
     let q = query.trim().to_lowercase();
     // "#4" is frame 4 and nothing else; a bare "4" also finds 14, 40 and names with a 4.
-    let exact = q.strip_prefix('#').map(str::trim);
+    let exact = q.strip_prefix('#').and_then(|n| n.trim().parse::<usize>().ok());
     (0..frames.len())
         .filter(|&i| {
             let is_on = enabled.get(i).copied().unwrap_or(true);
@@ -59,13 +59,15 @@ fn filter_frame_indices(
             if q.is_empty() {
                 return true;
             }
+            if let Some(n) = exact {
+                return i + 1 == n;
+            }
             let name_match = frames[i]
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map(|name| name.to_lowercase().contains(&q))
                 .unwrap_or(false);
-            let number = (i + 1).to_string();
-            name_match || exact.map_or(number.contains(&q), |n| n == number)
+            name_match || (i + 1).to_string().contains(&q)
         })
         .collect()
 }
@@ -288,6 +290,9 @@ impl TlStackApp {
             };
         }
 
+        let mut rescan = None;
+        let before = (self.frame_filter.clone(), state.status, self.frame_enabled.clone());
+
         egui::SidePanel::right("frames_panel")
             .default_width(200.0)
             .min_width(180.0)
@@ -316,7 +321,7 @@ impl TlStackApp {
                                 .inner
                                 .clicked()
                             {
-                                self.load_input_dir(dir);
+                                rescan = Some(dir);
                             }
                         }
                     });
@@ -432,7 +437,8 @@ impl TlStackApp {
                         let vh = if state.last_viewport_h > row_h { state.last_viewport_h } else { scroll_h };
                         let outside = top < state.last_scroll_y || bot > state.last_scroll_y + vh;
                         if jump_to_current || outside {
-                            Some((top - (vh - row_h) * 0.5).max(0.0))
+                            let max_scroll = (filtered.len() as f32 * row_step - row_gap - vh).max(0.0);
+                            Some((top - (vh - row_h) * 0.5).clamp(0.0, max_scroll))
                         } else {
                             None
                         }
@@ -506,8 +512,7 @@ impl TlStackApp {
                                         row_rect.max,
                                     );
 
-                                    let cb_sense = if can_edit { Sense::click() } else { Sense::hover() };
-                                    let cb_resp = ui.interact(cb_rect, row_id.with("cb"), cb_sense);
+                                    let cb_resp = ui.interact(cb_rect, row_id.with("cb"), Sense::click());
                                     let body_resp = ui.interact(body_rect, row_id.with("body"), Sense::click());
 
                                     let row_hovered = cb_resp.hovered() || body_resp.hovered();
@@ -746,7 +751,16 @@ impl TlStackApp {
                     .on_hover_text(&footer);
             });
 
+        // Parts of the panel were drawn before the click that changed them.
+        if (&before.0, before.1, &before.2) != (&self.frame_filter, state.status, &self.frame_enabled) {
+            ctx.request_repaint();
+        }
         ctx.data_mut(|d| d.insert_temp(state_id, state));
+        // Not while drawing: the counts and marks above belong to the old frame list.
+        if let Some(dir) = rescan {
+            self.load_input_dir(dir);
+            ctx.request_repaint();
+        }
     }
 
     /// Text under the frame list, and whether it is a warning.
@@ -782,6 +796,7 @@ mod tests {
         assert_eq!(filter_frame_indices(&frames, &enabled, "#4", FrameStatusFilter::All), vec![3]);
         let many: Vec<PathBuf> = (0..45).map(|i| PathBuf::from(format!("{}.NEF", ["a", "b"][i % 2]))).collect();
         assert_eq!(filter_frame_indices(&many, &[], "#4", FrameStatusFilter::All), vec![3]);
+        assert_eq!(filter_frame_indices(&many, &[], "#04", FrameStatusFilter::All), vec![3]);
         assert_eq!(filter_frame_indices(&many, &[], "4", FrameStatusFilter::All).len(), 10);
         assert_eq!(filter_frame_indices(&frames, &enabled, "", FrameStatusFilter::Excluded), vec![1, 3]);
         assert_eq!(filter_frame_indices(&frames, &enabled, "", FrameStatusFilter::Included), vec![0, 2, 4, 5]);
@@ -789,5 +804,10 @@ mod tests {
         let all: Vec<usize> = (0..6).collect();
         apply_checkbox_toggle(&mut enabled, &all, 4, Some(1), true);
         assert_eq!(enabled, vec![true, false, false, false, false, true]);
+
+        // Upwards, and only the frames the filter shows.
+        let mut enabled = vec![true; 6];
+        apply_checkbox_toggle(&mut enabled, &[0, 2, 4], 0, Some(4), true);
+        assert_eq!(enabled, vec![false, true, false, true, false, true]);
     }
 }
