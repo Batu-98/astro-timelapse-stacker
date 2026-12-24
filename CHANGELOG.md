@@ -13,6 +13,7 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - The rotate and flip buttons are now in a pop-up under the *Tools* button (toolbox) of the viewport toolbar. The button is highlighted while the picture is turned.
 - **Number of preview frames:** a field next to *Preview* sets how many frames the preview stacks. For a single image it starts with all included frames, up to 20, instead of the size of the timelapse window. Double-click it for the default. The output is not affected.
 - The Settings window scrolls when it is taller than the screen, and its scroll bar is always visible.
+- **Frames panel:** show all, active or excluded frames; `Shift`+click on a checkbox includes or excludes a range; a right-click on a frame has *Exclude before / after*, *Include only* and more. The filter also finds frame numbers (`#314`), a button jumps to the current frame, and keyframes have a mark. *Include all* and *Invert* now change only the frames that are shown.
 - **Undo after *Reset all* and *Clear all*:** an *Undo* button brings the adjustments or keyframes back, until you change something.
 - **Double-click a slider** in Photo Adjustments & Masks to set it back to its default.
 - **Esc closes the open window or dialog**, one at a time and always with the safe answer (*Cancel*, *Keep my mask*, *Not now*). In a text field it only leaves the field.

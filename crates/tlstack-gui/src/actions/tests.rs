@@ -2495,3 +2495,54 @@ fn the_mask_toolbar_hides_while_a_dialog_is_open() {
         assert_eq!(shown, !dialog);
     }
 }
+
+/// Draws the frames panel until its layout settles; returns its width.
+fn draw_frames(ctx: &egui::Context, t: &mut f64, app: &mut TlStackApp) -> f32 {
+    for _ in 0..12 {
+        ui_frame(ctx, t, vec![], |ctx| app.show_frames_panel(ctx));
+    }
+    egui::containers::panel::PanelState::load(ctx, egui::Id::new("frames_panel")).unwrap().rect.width()
+}
+
+#[test]
+fn frames_panel_keeps_its_width_and_shift_click_excludes_a_range() {
+    let ctx = egui::Context::default();
+    crate::ui::icons::install_fonts(&ctx);
+    let (mut t, mut app) = (0.0, TlStackApp::new_for_test());
+    crate::ui::theme::install(&ctx, app.theme);
+    app.show_frames_panel = true;
+    app.input_frames = (0..40).map(|i| PathBuf::from(format!("in/a_very_long_file_name_that_does_not_fit_{i:04}.NEF"))).collect();
+    app.frame_enabled = vec![true; 40];
+    app.current_frame_idx = 3;
+    let width = draw_frames(&ctx, &mut t, &mut app);
+    assert!(width <= 217.0, "{width}");
+    app.frame_filter = "name".into();
+    assert_eq!(draw_frames(&ctx, &mut t, &mut app), width);
+
+    // The checkboxes start at the left edge of the panel; rows are 28 px apart.
+    let panel = egui::containers::panel::PanelState::load(&ctx, egui::Id::new("frames_panel")).unwrap().rect;
+    let shift = egui::Modifiers { shift: true, ..Default::default() };
+    let click = |ctx: &egui::Context, t: &mut f64, app: &mut TlStackApp, y: f32, modifiers: egui::Modifiers| {
+        let pos = egui::pos2(panel.left() + 22.0, y);
+        for events in [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers }],
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers }],
+        ] {
+            *t += 0.4;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                time: Some(*t),
+                modifiers,
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.show_frames_panel(ctx));
+        }
+    };
+    click(&ctx, &mut t, &mut app, 300.0, Default::default());
+    click(&ctx, &mut t, &mut app, 300.0 + 4.0 * 28.0, shift);
+    let off: Vec<usize> = (0..40).filter(|&i| !app.frame_enabled[i]).collect();
+    assert_eq!(off.len(), 5, "{off:?}");
+    assert_eq!(off[4] - off[0], 4);
+}

@@ -43,7 +43,8 @@ fn filter_frame_indices(
     status: FrameStatusFilter,
 ) -> Vec<usize> {
     let q = query.trim().to_lowercase();
-    let q_num = q.strip_prefix('#').unwrap_or(&q);
+    // "#4" is frame 4 and nothing else; a bare "4" also finds 14, 40 and names with a 4.
+    let exact = q.strip_prefix('#').map(str::trim);
     (0..frames.len())
         .filter(|&i| {
             let is_on = enabled.get(i).copied().unwrap_or(true);
@@ -63,7 +64,8 @@ fn filter_frame_indices(
                 .and_then(|s| s.to_str())
                 .map(|name| name.to_lowercase().contains(&q))
                 .unwrap_or(false);
-            name_match || (!q_num.is_empty() && (i + 1).to_string().contains(q_num))
+            let number = (i + 1).to_string();
+            name_match || exact.map_or(number.contains(&q), |n| n == number)
         })
         .collect()
 }
@@ -292,8 +294,6 @@ impl TlStackApp {
             .max_width(480.0)
             .resizable(true)
             .show(ctx, |ui| {
-                // Disable drag-to-select on list labels while keeping TextEdit selectable.
-                ui.style_mut().interaction.selectable_labels = false;
                 let p = palette(ui.visuals());
                 let dark = ui.visuals().dark_mode;
                 let can_edit = !self.is_batch_running;
@@ -342,7 +342,7 @@ impl TlStackApp {
                             .hint_text(format!("{}  Filter", ph::MAGNIFYING_GLASS))
                             .desired_width((ui.available_width() - reserve).max(40.0)),
                     )
-                    .on_hover_text("Filter by file name or frame number (e.g. 314)");
+                    .on_hover_text("Filter by file name or frame number. #314 finds only frame 314");
                     if has_filter && icon_button(ui, ph::X, "Clear filter", false).clicked() {
                         self.frame_filter.clear();
                     }
@@ -395,7 +395,7 @@ impl TlStackApp {
                     }
                 };
 
-                let mut jump_to_current = status_filter_bar(
+                let jump_to_current = status_filter_bar(
                     ui,
                     &p,
                     &mut state.status,
@@ -440,10 +440,6 @@ impl TlStackApp {
                 } else {
                     None
                 };
-                if scroll_target_y.is_some() {
-                    jump_to_current = false;
-                }
-                let _ = jump_to_current;
 
                 let mut clicked_frame: Option<usize> = None;
                 let mut row_action: Option<RowAction> = None;
@@ -530,7 +526,8 @@ impl TlStackApp {
                                             p.accent_weak
                                         } else if row_hovered {
                                             if in_window {
-                                                blend(p.accent_weak.gamma_multiply(0.45), row_hover_bg, 0.5)
+                                                // `blend` ignores alpha, so both colours must be opaque.
+                                                blend(row_hover_bg, p.accent_weak, 0.45)
                                             } else {
                                                 row_hover_bg
                                             }
@@ -783,6 +780,9 @@ mod tests {
 
         assert_eq!(filter_frame_indices(&frames, &enabled, "5583", FrameStatusFilter::All), vec![2]);
         assert_eq!(filter_frame_indices(&frames, &enabled, "#4", FrameStatusFilter::All), vec![3]);
+        let many: Vec<PathBuf> = (0..45).map(|i| PathBuf::from(format!("{}.NEF", ["a", "b"][i % 2]))).collect();
+        assert_eq!(filter_frame_indices(&many, &[], "#4", FrameStatusFilter::All), vec![3]);
+        assert_eq!(filter_frame_indices(&many, &[], "4", FrameStatusFilter::All).len(), 10);
         assert_eq!(filter_frame_indices(&frames, &enabled, "", FrameStatusFilter::Excluded), vec![1, 3]);
         assert_eq!(filter_frame_indices(&frames, &enabled, "", FrameStatusFilter::Included), vec![0, 2, 4, 5]);
 

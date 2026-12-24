@@ -12,6 +12,8 @@ pub(crate) const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Navigation", "M", "Show / hide sky mask overlay"),
     ("Navigation", "Double-click", "Fit image / 100% (Pan tool)"),
     ("Navigation", "Middle-drag / Right-drag", "Pan with any tool"),
+    ("Frames", "Shift+click", "Include / exclude a range (on the checkboxes)"),
+    ("Frames", "Right-click", "Exclude before / after, include only this frame"),
     ("Mask", "P", "Pan"),
     ("Mask", "B", "Paint sky"),
     ("Mask", "E", "Erase ground"),
