@@ -2,13 +2,26 @@
 
 use super::draw::draw_stars;
 use super::map::SmearMap;
-use super::measure::StarMeasure;
-use super::{blur, mad, radii, smooth, Mesh, SkyFrame, CORE_R, R};
+use super::measure::{light_before_clipping, StarMeasure};
+use super::{blur, cut, mad, radii, smooth, Mesh, SkyFrame, AREA, CORE_R, N, R};
 use crate::image_buf::{float_to_u16, LinearImage};
 use rayon::prelude::*;
 
 /// Weaker corrections are left out.
 const LEAST: f32 = 0.02;
+
+/// From the first SNR to the second, a star changes from "smear out, round light in" to being
+/// replaced as a whole: the smallest error in the shape of a bright star is larger than the noise,
+/// and what is left of the smear shows as a dark or bright ring.
+const WHOLE: (f32, f32) = (100.0, 300.0);
+
+/// How far a corrected spot may fall below the sky, in units of the noise: one pixel, and the
+/// mean of 3 x 3 pixels. The first alone would let a whole area sink that far.
+const DARKEST: (f32, f32) = (2.0, 0.7);
+
+/// The round star may hold this many times the light of the smeared one, to look as bright after
+/// clipping. More would only widen its faint rim.
+const MOST_ADDED: f32 = 4.0;
 
 /// What to do with one star.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -22,6 +35,8 @@ pub struct StarFix {
     pub clip: f32,
     /// As in [`StarMeasure::amps`].
     pub amps: [[f32; 2]; 3],
+    /// As in [`StarMeasure::light`].
+    pub light: [f32; 3],
 }
 
 /// How much of the correction a star gets: more where the lens smears more, for a surer
@@ -29,7 +44,7 @@ pub struct StarFix {
 /// smear more, so they are corrected from a smaller smear on.
 pub fn strength(smear: f32, near: f32, mean_snr: f32, effective_snr: f32, clip: f32) -> f32 {
     let bright = smooth(100.0, 600.0, mean_snr).max(clip * smooth(30.0, 60.0, mean_snr));
-    smooth(0.10, 0.35 - 0.17 * bright, smear) * smooth(5.0, 25.0, effective_snr) * smooth(1.0, 2.5, near)
+    smooth(0.10, 0.25 - 0.07 * bright, smear) * smooth(5.0, 25.0, effective_snr) * smooth(1.0, 2.5, near)
 }
 
 /// The corrections when there is only one stack.
@@ -43,6 +58,7 @@ pub fn fixes_from_one_frame(stars: &[StarMeasure]) -> Vec<StarFix> {
             mean_snr: s.snr,
             clip: s.clip,
             amps: s.amps,
+            light: s.light,
         })
         .collect()
 }
@@ -72,11 +88,10 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
     let fade = ridge_fade(&frame.sky, w, h);
     let pick = |keep: &dyn Fn(&StarFix) -> bool| fixes.iter().copied().filter(|f| keep(f)).collect::<Vec<_>>();
     // The clipped part of a star says nothing about its light: there the star is drawn anew.
-    let clipped = pick(&|f| f.clip > 0.01 && f.mean_snr > 30.0);
-    // The smallest error in the shape of a very bright star is larger than the noise. It is
-    // replaced as a whole.
-    let brightest = pick(&|f| f.mean_snr > 400.0);
-    let anew = |f: &StarFix| smooth(400.0, 800.0, f.mean_snr) * smooth(0.1, 0.5, f.strength);
+    let is_clipped = |f: &StarFix| f.clip > 0.01 && f.mean_snr > 30.0;
+    let clipped = pick(&is_clipped);
+    let brightest = pick(&|f| f.mean_snr > WHOLE.0);
+    let anew = |f: &StarFix| smooth(WHOLE.0, WHOLE.1, f.mean_snr) * smooth(0.1, 0.5, f.strength);
     let clip_near = discs(&clipped, (w, h), (R - 3) as f32, |_| 1.0);
     let bright_near = discs(&brightest, (w, h), (R - 2) as f32, anew);
 
@@ -92,6 +107,21 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
     for c in 0..3 {
         let plane = &frame.rgb[c];
         let level = &frame.level[c];
+        // The round star is higher and loses more to clipping, so it needs more light to look the
+        // same. How much depends on its place between the pixels.
+        let height = target.iter().copied().fold(0.0, f32::max);
+        let mut fixes = fixes.clone();
+        fixes.par_iter_mut().for_each(|f| {
+            let seen = f.light[c];
+            let white = 1.0 - level.at((f.x.max(0.0) as usize).min(w - 1), (f.y.max(0.0) as usize).min(h - 1));
+            if seen * height > 0.9 * white {
+                let mut placed = [0.0; AREA];
+                cut(target, (N, N), R as f32 - f.x.fract(), R as f32 - f.y.fract(), &mut placed);
+                let most = MOST_ADDED * f.amps[c][0].max(f.amps[c][1]);
+                f.light[c] = light_before_clipping(&placed, white, seen).min(most);
+            }
+        });
+        let clipped: Vec<StarFix> = fixes.iter().copied().filter(is_clipped).collect();
         let noise = Mesh::new((w, h), &frame.sky, |i| plane[i] - level.at(i % w, i / w), mad);
         // Each star is `core` and `wings` times its shape, and `round` parts of its light round.
         let draw = |stars: &[StarFix], parts: &(dyn Fn(&StarFix) -> [f32; 3] + Sync)| {
@@ -100,25 +130,20 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
                 let f = &stars[i];
                 map.shape_at(f.x, f.y, c + 1, out);
                 let [round, core, wings] = parts(f);
-                let mut light = 0.0;
-                for (v, r) in out.iter_mut().zip(radii()) {
-                    let inner = *r < CORE_R;
-                    light += *v * f.amps[c][usize::from(!inner)];
-                    *v *= if inner { core } else { wings };
+                for ((v, r), t) in out.iter_mut().zip(radii()).zip(target) {
+                    *v = *v * if *r < CORE_R { core } else { wings } + round * f.light[c] * t;
                 }
-                out.iter_mut().zip(target).for_each(|(v, t)| *v += round * light * t);
             })
         };
         let moved = draw(&fixes, &|f| [f.strength, -f.strength * f.amps[c][0], -f.strength * f.amps[c][1]]);
-        let redrawn = if clipped.is_empty() {
-            Vec::new()
-        } else {
-            draw(&clipped, &|f| [f.strength, (1.0 - f.strength) * f.amps[c][0], (1.0 - f.strength) * f.amps[c][1]])
-        };
-        let (own, round, share) = if brightest.is_empty() {
+        let half_way = |f: &StarFix| [f.strength, (1.0 - f.strength) * f.amps[c][0], (1.0 - f.strength) * f.amps[c][1]];
+        let redrawn = if clipped.is_empty() { Vec::new() } else { draw(&clipped, &half_way) };
+        let (all, round, share) = if brightest.is_empty() {
             (Vec::new(), Vec::new(), Vec::new())
         } else {
             let own = draw(&brightest, &|f| [0.0, f.amps[c][0], f.amps[c][1]]);
+            // Fainter stars in the same place are drawn as well.
+            let all = draw(&fixes, &|f| [0.0, f.amps[c][0], f.amps[c][1]]);
             let mut share = vec![0.0f32; w * h];
             share.par_iter_mut().enumerate().for_each(|(i, s)| {
                 if bright_near[i] > 0.0 {
@@ -128,9 +153,10 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
             });
             let mut share = blur(&share, w, h);
             share.par_iter_mut().zip(&fade).for_each(|(s, f)| *s *= f);
-            (own, draw(&brightest, &|_| [1.0, 0.0, 0.0]), share)
+            (all, draw(&fixes, &half_way), share)
         };
-        img.data.par_chunks_mut(3 * w).enumerate().for_each(|(y, line)| {
+        let mut new = plane.clone();
+        new.par_chunks_mut(w).enumerate().for_each(|(y, line)| {
             let (mut bg, mut sigma) = (vec![0.0; w], vec![0.0; w]);
             level.row(y, &mut bg);
             noise.row(y, &mut sigma);
@@ -147,7 +173,7 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
                     v = (1.0 - replaced) * v + replaced * (bg[x] + redrawn[i]);
                 }
                 if !share.is_empty() && share[i] > 0.0 {
-                    let rest = (old - bg[x] - own[i]).clamp(-1.5 * sigma[x], 1.5 * sigma[x]);
+                    let rest = (old - bg[x] - all[i]).clamp(-1.5 * sigma[x], 1.5 * sigma[x]);
                     v = (1.0 - share[i]) * v + share[i] * (bg[x] + round[i] + rest);
                     replaced = replaced.max(share[i]);
                 }
@@ -155,9 +181,25 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
                     continue;
                 }
                 // Never a hole in the sky, and no dark spot in a clipped star that is not redrawn.
-                v = v.max(old.min(bg[x] - 2.0 * sigma[x]));
+                v = v.max(old.min(bg[x] - DARKEST.0 * sigma[x]));
                 if v < old && replaced < LEAST && frame.clipped_near(x, y, 2) {
                     v = old;
+                }
+                line[x] = v;
+            }
+        });
+        img.data.par_chunks_mut(3 * w).enumerate().for_each(|(y, line)| {
+            let (mut bg, mut sigma) = (vec![0.0; w], vec![0.0; w]);
+            level.row(y, &mut bg);
+            noise.row(y, &mut sigma);
+            for x in 0..w {
+                let (old, mut v) = (plane[y * w + x], new[y * w + x]);
+                if v == old {
+                    continue;
+                }
+                if v < old {
+                    let missing = bg[x] - DARKEST.1 * sigma[x] - mean_around(&new, (w, h), (x, y));
+                    v = (v + missing.max(0.0)).min(old);
                 }
                 line[3 * x + c] = float_to_u16(v);
             }
@@ -175,6 +217,13 @@ fn around(w: usize, h: usize, i: usize, reach: usize, value: impl Fn(usize) -> f
         }
     }
     top
+}
+
+/// The mean of the 3 x 3 pixels around a place, fewer at the edge of the frame.
+fn mean_around(plane: &[f32], (w, h): (usize, usize), (x, y): (usize, usize)) -> f32 {
+    let (across, down) = (x.saturating_sub(1)..(x + 2).min(w), y.saturating_sub(1)..(y + 2).min(h));
+    let count = across.len() * down.len();
+    down.map(|yy| plane[yy * w + across.start..yy * w + across.end].iter().sum::<f32>()).sum::<f32>() / count as f32
 }
 
 /// A plane with a filled disc around each star; the highest value counts where discs overlap.
@@ -381,6 +430,144 @@ mod tests {
     }
 
     #[test]
+    fn a_smear_unlike_the_map_leaves_no_dark_ring() {
+        // The map knows the mean of a region; a star inside it is smeared in a slightly other direction.
+        let map = map_of(&sky(W, H, 41, edge_coma).image);
+        let turned = |_: f32, _: f32| Shape::coma(0.55, 0.5);
+        let stars: Vec<TrueStar> = (0..12)
+            .map(|k| TrueStar::new(1130.3 + 60.0 * (k % 3) as f32, 200.4 + 150.0 * (k / 3) as f32, 0.6 + 0.3 * k as f32, [1.0; 3]))
+            .collect();
+        let soft = |img: &LinearImage| {
+            let frame = SkyFrame::new(img, None);
+            blur(&frame.light, frame.w, frame.h)
+        };
+        let after = correct(&draw(W, H, &stars, 42, turned), None, &map);
+        let (soft, empty) = (soft(&after), soft(&draw(W, H, &[], 42, turned)));
+        let darkest = |s: &TrueStar| {
+            let near = |i: &usize| ((i % W as usize) as f32 - s.x).hypot((i / W as usize) as f32 - s.y) < 16.0;
+            (0..soft.len()).filter(near).map(|i| (empty[i] - soft[i]) / NOISE).fold(0.0, f32::max)
+        };
+        let dark: Vec<f32> = stars.iter().map(darkest).collect();
+        assert!(dark.iter().all(|d| *d < 1.1), "darker than the sky, in units of the noise: {dark:.2?}");
+    }
+
+    /// A map from several stacks, as in an export: for very bright stars its noise counts.
+    fn sure_map() -> SmearMap {
+        let parts: Vec<PartialMap> = (340..344)
+            .map(|seed| PartialMap::learn(&SkyFrame::new(&sky(W, H, seed, edge_coma).image, None)))
+            .collect();
+        SmearMap::merge(&parts).unwrap()
+    }
+
+    #[test]
+    fn clipped_stars_keep_their_light_and_colour() {
+        let map = sure_map();
+        let top = edge_coma(0.88, 0.5).at(0.0, 0.0);
+        for (k, peak) in [1.5, 3.0, 6.0, 12.0, 25.0].into_iter().enumerate() {
+            for colour in [[1.0; 3], [1.6, 1.0, 0.5], [0.6, 1.0, 1.5]] {
+                let star = TrueStar::new(1180.3, 500.6, peak / top, colour);
+                let image = draw(W, H, &[star], 50 + k as u64, |_, _| edge_coma(0.88, 0.5));
+                let after = correct(&image, None, &map);
+                assert!(image.data != after.data);
+                for c in 0..3 {
+                    let [a, b] = [&image, &after].map(|img| light(img, (star.x, star.y), c, 0.0, 14.0));
+                    assert!((b / a - 1.0).abs() < 0.08, "peak {peak} {colour:?}, colour {c}: light {a} to {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipped_light_does_not_depend_on_the_place_between_pixels() {
+        // In a sequence a star moves over the pixels. Its round version is higher than the smeared
+        // one, so more of it is clipped, and more so on the middle of a pixel.
+        let map = sure_map();
+        let shape = |_: f32, _: f32| edge_coma(0.88, 0.5);
+        for peak in [0.7, 1.0, 1.6, 4.0] {
+            let mut kept = Vec::new();
+            for (dx, dy) in [(0.0, 0.0), (0.25, 0.0), (0.5, 0.0), (0.25, 0.25), (0.5, 0.25), (0.5, 0.5)] {
+                let star = TrueStar::new(1180.0 + dx, 500.0 + dy, peak / shape(0.0, 0.0).at(0.0, 0.0), [1.0; 3]);
+                let image = draw(W, H, &[star], 70, shape);
+                let mut fixes = fixes_from_one_frame(&measure_stars(&SkyFrame::new(&image, None), &map));
+                fixes.retain(|f| (f.x - star.x).hypot(f.y - star.y) < 2.0);
+                let mut after = image.clone();
+                apply_fixes(&mut after, &SkyFrame::new(&image, None), &map, &fixes);
+                kept.push(light(&after, (star.x, star.y), 1, 0.0, 6.0) / light(&image, (star.x, star.y), 1, 0.0, 14.0));
+            }
+            let (low, high) = (kept.iter().copied().fold(f32::MAX, f32::min), kept.iter().copied().fold(0.0, f32::max));
+            assert!(high - low < 0.02, "peak {peak}: {kept:.3?}");
+        }
+    }
+
+    #[test]
+    fn a_faint_star_in_the_tail_of_a_bright_one_stays() {
+        let map = sure_map();
+        let shape = |_: f32, _: f32| edge_coma(0.88, 0.5);
+        let bright = TrueStar::new(1180.3, 500.6, 4.0, [1.0; 3]);
+        let faint = TrueStar::new(1180.3 + 9.0 * 0.6f32.cos(), 500.6 + 9.0 * 0.6f32.sin(), 0.4, [1.0; 3]);
+        let [with, without] = [&[bright, faint][..], &[bright]].map(|s| correct(&draw(W, H, s, 61, shape), None, &map));
+        let kept = light(&with, (faint.x, faint.y), 1, 0.0, 4.0) - light(&without, (faint.x, faint.y), 1, 0.0, 4.0);
+        assert!((0.75..1.25).contains(&(kept / faint.flux)), "{kept} of {}", faint.flux);
+    }
+
+    #[test]
+    fn half_a_correction_of_a_bright_star_is_half() {
+        let map = sure_map();
+        let star = TrueStar::new(1180.3, 500.6, 4.0, [1.0; 3]);
+        let image = draw(W, H, &[star], 62, |_, _| edge_coma(0.88, 0.5));
+        let frame = SkyFrame::new(&image, None);
+        let wings = |strength: f32| {
+            let mut fixes = fixes_from_one_frame(&measure_stars(&frame, &map));
+            fixes.iter_mut().for_each(|f| f.strength = f.strength.min(strength));
+            let mut out = image.clone();
+            apply_fixes(&mut out, &frame, &map, &fixes);
+            light(&out, (star.x, star.y), 1, 4.0, 12.0)
+        };
+        let share = (wings(0.0) - wings(0.5)) / (wings(0.0) - wings(1.0));
+        assert!((0.4..0.6).contains(&share), "{share}");
+    }
+
+    #[test]
+    fn the_moon_is_left_alone() {
+        let map = sure_map();
+        for radius in [12.0f32, 45.0] {
+            let mut image = draw(W, H, &[], 63, edge_coma);
+            for (i, p) in image.data.chunks_mut(3).enumerate() {
+                let r = ((i % W as usize) as f32 - 1180.0).hypot((i / W as usize) as f32 - 500.0);
+                // White, with a soft edge.
+                p.iter_mut().for_each(|v| *v = (*v).max(float_to_u16((radius + 1.0 - r) / 2.0)));
+            }
+            let after = correct(&image, None, &map);
+            let changed = (0..image.data.len())
+                .filter(|i| ((i / 3 % W as usize) as f32 - 1180.0).hypot((i / 3 / W as usize) as f32 - 500.0) < radius + 1.0)
+                .filter(|i| image.data[*i] != after.data[*i])
+                .count();
+            assert_eq!(changed, 0, "radius {radius}");
+        }
+    }
+
+    #[test]
+    fn a_colour_without_starlight_stays_as_it_is() {
+        // As through a narrowband filter: the stars are in red and green, blue holds only noise.
+        let no_blue = |s: &TrueStar| TrueStar { rgb: [s.rgb[0], s.rgb[1], 0.0], ..*s };
+        for blank in [false, true] {
+            let stars: Vec<TrueStar> = sky(W, H, 64, edge_coma).stars.iter().map(no_blue).collect();
+            let mut image = draw(W, H, &stars, 64, edge_coma);
+            if blank {
+                image.data.iter_mut().skip(2).step_by(3).for_each(|v| *v = 0);
+            }
+            let after = correct(&image, None, &map_of(&image));
+            assert!(image.data != after.data);
+            // The map of that colour is noise, so a pixel in some thousands may move a little.
+            let moved = |limit: f32| {
+                let far = |i: &usize| image.data[*i].abs_diff(after.data[*i]) as f32 / 65535.0 > limit * NOISE;
+                (2..image.data.len()).step_by(3).filter(far).count()
+            };
+            assert!(moved(1.0) < 140 && moved(4.0) == 0, "blank {blank}: {} pixels", moved(1.0));
+        }
+    }
+
+    #[test]
     fn colour_is_kept() {
         let map = map_of(&sky(W, H, 35, edge_coma).image);
         for (k, colour) in [[1.5, 1.0, 0.6], [0.7, 1.0, 1.5]].into_iter().enumerate() {
@@ -399,7 +586,8 @@ mod tests {
     #[test]
     fn strength_follows_smear_noise_and_neighbours() {
         assert_eq!(strength(0.10, 10.0, 50.0, 50.0, 0.0), 0.0);
-        assert_eq!(strength(0.35, 10.0, 50.0, 50.0, 0.0), 1.0);
+        // A quarter of the light out of place is plain to see (14 mm lens, corners).
+        assert_eq!(strength(0.25, 10.0, 50.0, 50.0, 0.0), 1.0);
         assert_eq!(strength(0.35, 10.0, 5.0, 5.0, 0.0), 0.0);
         assert_eq!(strength(0.35, 1.0, 50.0, 50.0, 0.0), 0.0);
         // History makes a faint star sure, and a bright star is corrected from a smaller smear on.

@@ -399,6 +399,46 @@ mod tests {
     }
 
     #[test]
+    fn frames_of_two_sizes_stop_with_an_error() {
+        let mut night = starry("sizes");
+        for i in 0..9u64 {
+            // Turned on its side: other regions, and pixels outside the mask of the first frames.
+            let path = night.dir.join(format!("turned_{i}.tif"));
+            let img = draw(H, W, &random_stars(H, W, 541, 91), 950 + i, edge_coma);
+            save_image(&img, &path, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+            night.frames.push(path);
+        }
+        for mask in [None, Some(SkyMask::from_horizon_line(W, H, 900.0, 900.0, 3.0))] {
+            let result =
+                process_sequence(&night.frames, &night.dir.join("out"), mask.as_ref(), &[], &[], &config(true), None, |_| {});
+            assert!(matches!(result, Err(crate::TlError::DimensionMismatch { .. })), "{:?}", result.err());
+        }
+    }
+
+    #[test]
+    fn small_frames_are_declined_after_one_look() {
+        let mut night = starry("small");
+        let (w, h) = (600, 400);
+        night.frames = (0..20u64)
+            .map(|i| {
+                let path = night.dir.join(format!("small_{i:02}.tif"));
+                let img = draw(w, h, &random_stars(w, h, 100, 93), 970 + i, edge_coma);
+                save_image(&img, &path, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+                path
+            })
+            .collect();
+        let mut looks = 0;
+        let out = night.dir.join("out");
+        let report = process_sequence(&night.frames, &out, None, &[], &[], &config(true), None, |p| {
+            looks += usize::from(p.stage.starts_with("Learning"));
+        })
+        .unwrap();
+        let why = report.star_correction.unwrap().skipped;
+        assert_eq!(why.as_deref(), Some("the frame is too small to learn the lens smear"));
+        assert_eq!(looks, 1);
+    }
+
+    #[test]
     fn preview_shows_the_stack_of_the_export() {
         let night = starry("same");
         let mut cfg = config(false);

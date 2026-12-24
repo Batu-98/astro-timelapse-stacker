@@ -32,6 +32,7 @@ struct Track {
     smear: f32,
     flux: f32,
     amps: [[f32; 2]; 3],
+    round: [f32; 3],
     /// New frames seen so far, in windows.
     support: f32,
     /// Windows it was found in.
@@ -148,6 +149,7 @@ impl Track {
             smear: s.smear,
             flux: s.flux / light,
             amps: s.amps.map(|c| c.map(|a| a / light)),
+            round: s.light.map(|v| v / light),
             support: 1.0,
             seen: 1,
             presence: 1.0,
@@ -176,6 +178,9 @@ impl Track {
         for (old, new) in self.amps.iter_mut().flatten().zip(s.amps.iter().flatten()) {
             mix(old, new / light);
         }
+        for (old, new) in self.round.iter_mut().zip(s.light) {
+            mix(old, new / light);
+        }
         let step = weight.max(0.2);
         self.x += step * (s.x - self.x);
         self.y += step * (s.y - self.y);
@@ -197,6 +202,7 @@ impl Track {
             mean_snr: self.snr,
             clip: self.clip,
             amps: self.amps.map(|c| c.map(|a| a * light * left)),
+            light: self.round.map(|v| v * light * left),
         }
     }
 }
@@ -383,6 +389,7 @@ mod tests {
                     near: 20.0,
                     clip: 0.0,
                     amps: [[flux; 2]; 3],
+                    light: [flux; 3],
                 });
             }
             let refs = stars.iter().take(300).map(|s| Star { x: s.x, y: s.y, flux: s.flux, peak: s.flux, snr: s.snr });
@@ -437,6 +444,7 @@ mod tests {
                     near: r[5],
                     clip: super::super::smooth(0.75, 0.95, r[6]),
                     amps: [[r[7], r[8]], [r[9], r[10]], [r[11], r[12]]],
+                    light: [0.0; 3],
                 })
                 .collect();
             stars.sort_by(|a, b| b.flux.total_cmp(&a.flux));

@@ -88,7 +88,16 @@ impl TlStackApp {
 
     /// The stacked preview was made without the star shape correction that is on now.
     pub(crate) fn star_shape_preview_outdated(&self) -> bool {
-        self.stacked_preview.is_some() && self.star_shape_in_use() && self.preview_star_correction.is_none()
+        let left_out = self.preview_star_correction.is_none() || self.preview_rc_astro.bxt_enabled;
+        self.stacked_preview.is_some() && self.star_shape_in_use() && left_out
+    }
+
+    /// Show the other stack when the correction starts or stops to work, whichever switch did it.
+    pub(crate) fn redraw_when_star_shape_switches(&mut self) {
+        let in_use = self.star_shape_in_use();
+        if std::mem::replace(&mut self.star_shape_shown, in_use) != in_use {
+            self.schedule_preview_refresh();
+        }
     }
 
     /// Tell the user when a chosen preset wants tools that the switch keeps off.

@@ -1688,7 +1688,10 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 );
             }
             if t.star_correct_secs > 0.0 {
-                println!("         star shapes={:.2}s", t.star_correct_secs);
+                println!(
+                    "         star shapes={:.2}s, before the first frame={:.2}s",
+                    t.star_correct_secs, t.star_prepare_secs
+                );
             }
             if t.rc_astro_secs > 0.0 {
                 println!("         RC Astro={:.2}s", t.rc_astro_secs);

@@ -59,6 +59,8 @@ pub(crate) struct TlStackApp {
     pub(crate) corrected_preview: Option<Arc<LinearImage>>,
     /// What the star shape correction did for `stacked_preview` (`None`: it was off).
     pub(crate) preview_star_correction: Option<StarCorrectionReport>,
+    /// Whether the picture on screen was drawn with the star shape correction in use.
+    pub(crate) star_shape_shown: bool,
     /// Catalog stars of `stacked_preview`, or why it has no plate solution (`None`: not tried).
     pub(crate) star_color_refs: Option<Result<Arc<StarColorRefs>, String>>,
     /// Bumped every time `current_image` / `stacked_preview` is replaced; the proxy cache keys on
@@ -273,6 +275,7 @@ impl TlStackApp {
             stacked_preview: None,
             corrected_preview: None,
             preview_star_correction: None,
+            star_shape_shown: false,
             star_color_refs: None,
             current_image_gen: 0,
             stacked_preview_gen: 0,
@@ -534,6 +537,7 @@ impl eframe::App for TlStackApp {
 
         // Debounced (~180 ms) automatic proxy preview refresh when Auto mode is enabled
         if self.auto_preview {
+            self.redraw_when_star_shape_switches();
             if let Some(since) = self.pending_preview_since {
                 let elapsed = self.now - since;
                 if elapsed >= 0.18 {

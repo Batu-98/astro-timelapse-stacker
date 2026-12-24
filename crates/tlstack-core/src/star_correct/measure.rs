@@ -2,14 +2,16 @@
 
 use super::draw::drawn_value;
 use super::find::{draw_found, find_stars, subtract, Filters, Found};
-use super::map::SmearMap;
-use super::{cut, radii, smooth, SkyFrame, AREA, CORE_R, N, R};
+use super::map::{SmearMap, LIGHT_R};
+use super::{cut, radii, smooth, SkyFrame, AREA, CORE_R, N, NEAR_CLIP, R};
 use crate::kdtree::KdTree;
-use nalgebra::{Matrix2, Matrix3, Vector2, Vector3};
+use nalgebra::{Matrix3, Vector3};
 use rayon::prelude::*;
 
 /// Stars with less smear are left alone, so their wings need not be measured.
 const LEAST_SMEAR: f32 = 0.10;
+/// A star may have held this many times the light that is left after clipping.
+const MOST_LOST: f32 = 10.0;
 
 /// One star on one stack.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,6 +30,8 @@ pub struct StarMeasure {
     pub clip: f32,
     /// How many times the shape of the map it holds: core and wings for red, green and blue.
     pub amps: [[f32; 2]; 3],
+    /// Its light per colour as it is seen: for a clipped star, what clipping left of it.
+    pub light: [f32; 3],
 }
 
 /// Find and measure all stars, the brightest first.
@@ -69,17 +73,25 @@ pub fn measure_stars(frame: &SkyFrame, map: &SmearMap) -> Vec<StarMeasure> {
                 flux: s.flux,
                 snr: *snr,
                 smear: map.smear_at(s.x, s.y),
-                near: (own / others.max(1e-3 * own).max(1e-9)).min(sure),
+                near: (own / others.max(1e-3 * own).max(1e-9)).min(sure) * like_a_star(frame, px, py),
                 clip: smooth(0.75, 0.95, peak),
                 amps: [[0.0; 2]; 3],
+                light: [0.0; 3],
             }
         })
         .collect();
     for c in 0..3 {
-        let amps = measure_colour(frame, map, c, &out);
-        out.iter_mut().zip(amps).for_each(|(s, a)| s.amps[c] = a);
+        let colour = measure_colour(frame, map, c, &out);
+        out.iter_mut().zip(colour).for_each(|(s, (amps, light))| (s.amps[c], s.light[c]) = (amps, light));
     }
     out
+}
+
+/// 1 for a star, 0 for the Moon or a lamp, which are clipped over a larger area than any star.
+fn like_a_star(frame: &SkyFrame, x: usize, y: usize) -> f32 {
+    let row = |yy: usize| yy * frame.w + x.saturating_sub(R)..yy * frame.w + (x + R + 1).min(frame.w);
+    let clipped = (y.saturating_sub(R)..(y + R + 1).min(frame.h)).flat_map(row).filter(|i| frame.peak(*i) > NEAR_CLIP);
+    1.0 - smooth(150.0, 250.0, clipped.count() as f32)
 }
 
 /// Highest value of `near` for each star. The shape of a very bright star is never known exactly:
@@ -123,7 +135,8 @@ fn drop_wing_pieces(stars: &mut Vec<(Found, f32)>, map: &SmearMap) {
     stars.retain(|_| *kept.next().expect("one flag per star"));
 }
 
-fn measure_colour(frame: &SkyFrame, map: &SmearMap, c: usize, stars: &[StarMeasure]) -> Vec<[f32; 2]> {
+/// Core and wings of every star in a colour, and its light as it is seen.
+fn measure_colour(frame: &SkyFrame, map: &SmearMap, c: usize, stars: &[StarMeasure]) -> Vec<([f32; 2], f32)> {
     let size = (frame.w, frame.h);
     let mut plane = vec![0.0f32; frame.w * frame.h];
     plane.par_chunks_mut(frame.w).enumerate().for_each(|(y, line)| {
@@ -146,13 +159,15 @@ fn measure_colour(frame: &SkyFrame, map: &SmearMap, c: usize, stars: &[StarMeasu
         .map(|(star, light)| {
             let sure = smooth(30.0, 60.0, star.snr);
             if sure <= 0.0 || star.smear <= LEAST_SMEAR {
-                return [light.flux; 2];
+                return ([light.flux; 2], light.flux);
             }
             // The star alone: what is left without any star, plus its own light.
             let (mut shape, mut alone) = ([0.0; AREA], [0.0; AREA]);
             map.shape_at(star.x, star.y, c + 1, &mut shape);
             cut(&rest, size, star.x, star.y, &mut alone);
             alone.iter_mut().zip(&shape).for_each(|(a, p)| *a += light.flux * p);
+            let near = |reach: f32| alone.iter().zip(radii()).filter(move |(_, r)| **r < reach).map(|(v, _)| *v);
+            let seen = near(LIGHT_R).sum::<f32>().max(0.0);
             let mut fit = [0.0f32; 2];
             if star.clip < 1.0 {
                 let [core, wings] = fit_core_and_wings(&shape, &alone);
@@ -160,10 +175,15 @@ fn measure_colour(frame: &SkyFrame, map: &SmearMap, c: usize, stars: &[StarMeasu
                 fit = [core, wings.clamp(0.4 * core, 1.8 * core)].map(|v| (1.0 - star.clip) * v);
             }
             if star.clip > 0.0 {
-                let wings = fit_wings(frame, star, &shape, &alone).max(0.0);
-                fit = fit.map(|v| v + star.clip * wings);
+                let level = frame.level[c].at((star.x.max(0.0) as usize).min(frame.w - 1), (star.y.max(0.0) as usize).min(frame.h - 1));
+                let top = near(CORE_R).fold(0.0, f32::max).min(1.0 - level);
+                fit = fit.map(|v| v + star.clip * light_before_clipping(&shape, top, seen));
             }
-            fit.map(|v| (1.0 - sure) * light.flux + sure * v)
+            // Counting the light is surest for a bright star, fitting its shape for a faint one.
+            let counted = star.clip.max(smooth(200.0, 600.0, star.snr));
+            let fitted: f32 = shape.iter().zip(radii()).map(|(p, r)| p * fit[usize::from(*r >= CORE_R)]).sum();
+            let all = (1.0 - counted) * fitted + counted * seen;
+            (fit.map(|v| (1.0 - sure) * light.flux + sure * v), (1.0 - sure) * light.flux + sure * all)
         })
         .collect()
 }
@@ -181,23 +201,22 @@ fn fit_core_and_wings(shape: &[f32; AREA], star: &[f32; AREA]) -> [f32; 2] {
     m.lu().solve(&v).map_or([0.0; 2], |s| [s[0] as f32, s[1] as f32])
 }
 
-/// The amount of `shape` in the wings of `star` alone, without clipped pixels.
-fn fit_wings(frame: &SkyFrame, at: &StarMeasure, shape: &[f32; AREA], star: &[f32; AREA]) -> f32 {
-    let (mut m, mut v) = (Matrix2::<f64>::zeros(), Vector2::<f64>::zeros());
-    for i in (0..AREA).filter(|i| (CORE_R..(R - 2) as f32).contains(&radii()[*i])) {
-        let x = at.x + (i % N) as f32 - R as f32;
-        let y = at.y + (i / N) as f32 - R as f32;
-        if x < 0.0 || y < 0.0 || x > (frame.w - 1) as f32 || y > (frame.h - 1) as f32 {
-            continue;
+/// The light of a star of this shape that is cut off at `top` above the sky, when `seen` of it is
+/// left.
+pub(crate) fn light_before_clipping(shape: &[f32], top: f32, seen: f32) -> f32 {
+    let left = |light: f32| {
+        shape.iter().zip(radii()).filter(|(_, r)| **r < LIGHT_R).map(|(p, _)| (light * p).min(top)).sum::<f32>()
+    };
+    let (mut low, mut high) = (seen, MOST_LOST * seen);
+    for _ in 0..24 {
+        let middle = 0.5 * (low + high);
+        if left(middle) < seen {
+            low = middle;
+        } else {
+            high = middle;
         }
-        if frame.clipped_near(x.round() as usize, y.round() as usize, 2) {
-            continue;
-        }
-        let row = Vector2::new(shape[i] as f64, 1.0);
-        m += row * row.transpose();
-        v += row * star[i] as f64;
     }
-    m.lu().solve(&v).map_or(0.0, |s| s[0] as f32)
+    0.5 * (low + high)
 }
 
 #[cfg(test)]

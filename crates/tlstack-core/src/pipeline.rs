@@ -988,7 +988,7 @@ pub fn process_sequence_with_masters(
             cfg,
             gain: &gain_for,
             cancel: cancel.as_deref(),
-            mask: OnceLock::new(),
+            size_and_mask: OnceLock::new(),
         };
         let mut on_step = |stage: String, path: &Path| {
             on_progress(preparation_progress(stage, path, windows.len(), t0));
@@ -1986,8 +1986,8 @@ struct RangeStacker<'a> {
     /// Brightness gain of each input frame.
     gain: &'a (dyn Fn(usize) -> f32 + Sync),
     cancel: Option<&'a AtomicBool>,
-    /// `sky_mask` at the size of the frames, made for the first one.
-    mask: OnceLock<Option<SkyMask>>,
+    /// The size of the first frame, and `sky_mask` made for it. All frames must have that size.
+    size_and_mask: OnceLock<((u32, u32), Option<SkyMask>)>,
 }
 
 struct RangeStack {
@@ -2005,17 +2005,35 @@ struct RangeStack {
 }
 
 impl RangeStacker<'_> {
+    fn mask(&self) -> Option<&SkyMask> {
+        self.size_and_mask.get().and_then(|(_, mask)| mask.as_ref())
+    }
+
+    fn stop_if_cancelled(&self) -> Result<()> {
+        match self.cancel {
+            Some(flag) if flag.load(Ordering::Relaxed) => Err(TlError::Cancelled),
+            _ => Ok(()),
+        }
+    }
+
     /// Stack the frames `start..end` aligned to frame `reference`. `starry_only` gives `None` for
     /// a reference without a night sky, before the other frames are read.
     fn stack(&self, (start, end): (usize, usize), reference: usize, starry_only: bool) -> Result<Option<RangeStack>> {
         let cfg = self.cfg;
         let load = |idx: usize| -> Result<(LinearImage, Vec<Star>)> {
-            if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return Err(TlError::Cancelled);
-            }
+            self.stop_if_cancelled()?;
             let (image, _, _) = load_frame(&self.frames[idx], self.dark, self.flat, cfg, (self.gain)(idx))?;
-            // The mask needs the exact size of the frames.
-            let mask = self.mask.get_or_init(|| prepare_mask(self.sky_mask, image.width, image.height, cfg));
+            let (w, h) = (image.width, image.height);
+            let ((expected_w, expected_h), mask) =
+                self.size_and_mask.get_or_init(|| ((w, h), prepare_mask(self.sky_mask, w, h, cfg)));
+            if (w, h) != (*expected_w, *expected_h) {
+                return Err(TlError::DimensionMismatch {
+                    expected_w: *expected_w,
+                    expected_h: *expected_h,
+                    got_w: w,
+                    got_h: h,
+                });
+            }
             let stars = if cfg.window_size > 1 || cfg.star_correction_on() {
                 detect_stars(&image, mask.as_ref(), &cfg.star_detect)
             } else {
@@ -2031,16 +2049,9 @@ impl RangeStacker<'_> {
         let mut others = Vec::with_capacity(end - start);
         for idx in (start..end).filter(|idx| *idx != reference) {
             let (image, stars) = load(idx)?;
-            if image.width != w || image.height != h {
-                return Err(TlError::DimensionMismatch {
-                    expected_w: w,
-                    expected_h: h,
-                    got_w: image.width,
-                    got_h: image.height,
-                });
-            }
             others.push((idx, image, stars));
         }
+        self.stop_if_cancelled()?;
 
         let passthrough = cfg.passthrough.applies(cfg.window_size, ref_stars.len());
         let (mut aligned, mut matches_sum, mut rms_sum, mut failures) = (0, 0, 0.0f32, 0);
@@ -2079,16 +2090,16 @@ impl RangeStacker<'_> {
             });
             (images, transforms, ref_rel)
         };
-        let mask = self.mask.get().and_then(Option::as_ref);
         let (image, compute) = stack_window_with_compute(
             &images,
             &transforms,
             ref_rel,
-            mask.filter(|_| !passthrough),
+            self.mask().filter(|_| !passthrough),
             &cfg.stack,
             cfg.compute.compute_mode,
         );
         drop(images);
+        self.stop_if_cancelled()?;
         Ok(Some(RangeStack {
             image,
             compute,
@@ -2114,19 +2125,18 @@ fn learn_lens_smear(
     let mut parts: Vec<PartialMap> = Vec::with_capacity(wanted);
     for (start, end) in ranges {
         let useful = parts.iter().filter(|part| part.enough()).count();
-        if useful == wanted {
+        if useful == wanted || parts.iter().any(PartialMap::too_small) {
             break;
         }
         let reference = start + (end - start) / 2;
         on_step(format!("Learning the lens smear: stack {}/{wanted}", useful + 1), &stacker.frames[reference]);
         let part = install_or_run(pool, || {
             let stack = stacker.stack((start, end), reference, true)?;
-            let mask = stacker.mask.get().and_then(Option::as_ref);
-            Ok(stack.map(|s| PartialMap::learn(&SkyFrame::new(&s.image, mask))))
+            Ok(stack.map(|s| PartialMap::learn(&SkyFrame::new(&s.image, stacker.mask()))))
         });
         match part {
             Ok(part) => parts.extend(part),
-            Err(TlError::Cancelled) => return Err(TlError::Cancelled),
+            Err(e @ (TlError::Cancelled | TlError::DimensionMismatch { .. })) => return Err(e),
             // The export itself reports a frame that it needs and cannot read.
             Err(e) => log::warn!("Star shape correction: frames {start} to {end} are left out: {e}"),
         }
@@ -2151,16 +2161,15 @@ fn meet_the_stars(
         let stack = install_or_run(pool, || {
             let stack = stacker.stack((start, end), reference, true)?;
             if let Some(stack) = &stack {
-                let mask = stacker.mask.get().and_then(Option::as_ref);
                 let window = WindowStars { reference: &stack.ref_stars, new_share: 1.0, frames_share: 1.0 };
-                run.warm_up(&stack.image, mask, window);
+                run.warm_up(&stack.image, stacker.mask(), window);
             }
             Ok(stack.is_some())
         });
         match stack {
             Ok(true) => {}
             Ok(false) => run.skip(),
-            Err(TlError::Cancelled) => return Err(TlError::Cancelled),
+            Err(e @ (TlError::Cancelled | TlError::DimensionMismatch { .. })) => return Err(e),
             Err(e) => {
                 log::warn!("Star shape correction: frames {start} to {end} are left out: {e}");
                 run.skip();
@@ -2255,10 +2264,10 @@ fn preview_single_window_in_current_pool(
         cfg,
         gain: &|idx| exif_gains.as_ref().map_or(1.0, |gains| gains[idx]),
         cancel: None,
-        mask: OnceLock::new(),
+        size_and_mask: OnceLock::new(),
     };
     let stack = stacker.stack((start, end), center, false)?.expect("starless stacks are wanted too");
-    let prepared_mask = stacker.mask.get().and_then(Option::as_ref);
+    let prepared_mask = stacker.mask();
     let (mut stacked, passthrough) = (stack.image, stack.passthrough);
     let (w, h) = (stacked.width, stacked.height);
     let star_color_refs = cfg.plate_solve.as_ref().map(|ps| {
@@ -2331,6 +2340,38 @@ pub fn prepare_mask(
 #[cfg(test)]
 mod tests {
     use super::exif_datetime_seconds;
+
+    #[test]
+    fn cancel_during_the_last_frame_of_a_stack_stops_before_stacking() {
+        use super::{RangeStacker, StackConfig, TlError};
+        use crate::{save_image, LinearImage, OutputFormat, OutputGamma};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("tlstack_range_cancel_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sky.tif");
+        let sky = LinearImage { width: 64, height: 48, data: vec![2000; 64 * 48 * 3] };
+        save_image(&sky, &path, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        let (frames, cancel) = (vec![path.clone(), path], AtomicBool::new(false));
+        // The gain of the second frame is asked for while it is loaded, after the last check there.
+        let gain = |idx: usize| {
+            cancel.store(idx == 1, Ordering::Relaxed);
+            1.0
+        };
+        let cfg = StackConfig { window_size: 2, ..Default::default() };
+        let stacker = RangeStacker {
+            frames: &frames,
+            dark: None,
+            flat: None,
+            sky_mask: None,
+            cfg: &cfg,
+            gain: &gain,
+            cancel: Some(&cancel),
+            size_and_mask: Default::default(),
+        };
+        let result = stacker.stack((0, 2), 0, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(result, Err(TlError::Cancelled)), "{:?}", result.err());
+    }
 
     #[test]
     fn solve_attempts_thin_out_after_slow_failures_only() {

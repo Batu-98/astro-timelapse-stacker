@@ -654,10 +654,33 @@ fn switching_star_shape_on_asks_for_a_new_preview() {
     send_star_preview(&mut app, 10, None, Some("too few stars to learn the lens smear"));
     assert!(!app.star_shape_preview_outdated());
     // BlurXTerminator does the work, so there is nothing to ask for.
-    send_star_preview(&mut app, 10, None, None);
     app.rc_astro_on = true;
     app.cfg.rc_astro.bxt_enabled = true;
+    app.preview_rc_astro_pending = app.rc_astro_in_use();
+    send_star_preview(&mut app, 10, None, Some("BlurXTerminator already corrects star shapes"));
     assert!(!app.star_shape_preview_outdated());
+    // Without it that preview is out of date: the star shape correction would work now.
+    app.cfg.rc_astro.bxt_enabled = false;
+    assert!(app.star_shape_preview_outdated());
+}
+
+#[test]
+fn switching_blurxterminator_redraws_the_stacked_preview() {
+    let mut app = TlStackApp::new_for_test();
+    app.cfg.astro.star_shape_enabled = true;
+    app.cfg.rc_astro.bxt_enabled = true;
+    send_star_preview(&mut app, 1000, Some(9000), None);
+    app.redraw_when_star_shape_switches();
+    app.pending_preview_since = None;
+    app.redraw_when_star_shape_switches();
+    assert!(app.pending_preview_since.is_none(), "nothing changed");
+    // In the settings window or in the sidebar.
+    app.rc_astro_on = true;
+    app.redraw_when_star_shape_switches();
+    assert!(app.pending_preview_since.take().is_some(), "the plain stack must be shown");
+    app.cfg.rc_astro.bxt_enabled = false;
+    app.redraw_when_star_shape_switches();
+    assert!(app.pending_preview_since.take().is_some(), "the corrected stack must be shown");
 }
 
 #[test]
