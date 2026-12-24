@@ -510,27 +510,17 @@ impl SkyMask {
 
     /// Save mask as an 8-bit grayscale PNG.
     pub fn save_png(&self, path: &Path) -> Result<()> {
-        let file = std::fs::File::create(path)?;
-        let writer = std::io::BufWriter::new(file);
-        let mut encoder = png::Encoder::new(writer, self.width, self.height);
-        encoder.set_color(png::ColorType::Grayscale);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut png_writer = encoder.write_header().map_err(|e| TlError::ImageEncode {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?;
         let bytes: Vec<u8> = self
             .alpha
             .iter()
             .map(|&a| (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
             .collect();
-        png_writer
-            .write_image_data(&bytes)
-            .map_err(|e| TlError::ImageEncode {
-                path: path.to_path_buf(),
-                message: e.to_string(),
-            })?;
-        Ok(())
+        crate::io::write_image_file(path, |out| {
+            let mut encoder = png::Encoder::new(out, self.width, self.height);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            crate::io::write_png(encoder, &bytes)
+        })
     }
 
     /// Load mask from a grayscale/RGB PNG (red/luma channel interpreted as sky alpha).
