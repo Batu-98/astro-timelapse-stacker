@@ -67,7 +67,13 @@ pub(crate) struct CorrectionRun {
 }
 
 impl CorrectionRun {
-    /// Correct one stack that has stars. The first one is also the one to learn from.
+    /// Use the smear seen in these stacks. Without this call the first stack to correct is also
+    /// the one to learn from.
+    pub(crate) fn learn(&mut self, parts: &[PartialMap]) {
+        self.learned = Some(SmearMap::merge(parts).map(StarCorrector::new));
+    }
+
+    /// Correct one stack that has stars.
     pub(crate) fn correct(&mut self, img: &mut LinearImage, mask: Option<&SkyMask>, amount: f32) {
         let learned = self.learned.get_or_insert_with(|| {
             let part = PartialMap::learn(&SkyFrame::new(img, mask));
@@ -232,6 +238,76 @@ mod tests {
         // Always the full correction: the viewer mixes by strength.
         let corrected = both.corrected_image.unwrap();
         assert!(night.wings(&corrected) < 0.5 * night.wings(&plain.stacked_image));
+    }
+
+    /// The night's frames between frames of an empty sky.
+    fn with_daylight(night: &Night, day: usize, dark: usize) -> Vec<PathBuf> {
+        let empty = night.dir.join("day.tif");
+        save_image(&draw(W, H, &[], 5, edge_coma), &empty, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        let days = || std::iter::repeat_n(empty.clone(), day);
+        days().chain(night.frames.iter().cycle().take(dark).cloned()).chain(days()).collect()
+    }
+
+    #[test]
+    fn daylight_ends_are_not_learned_from() {
+        let mut night = starry("daylight");
+        let dark = night.wings(&draw(W, H, &night.stars, 900, edge_coma));
+        night.frames = with_daylight(&night, 10, 10);
+        let mut cfg = config(true);
+        (cfg.window_size, cfg.stride) = (3, 3);
+        let mut stages = Vec::new();
+        let report = process_sequence(&night.frames, &night.dir.join("out"), None, &[], &[], &cfg, None, |p| {
+            stages.push(p.stage)
+        })
+        .unwrap();
+        assert!(stages.iter().any(|s| s == "Learning the lens smear: stack 1/6"), "{stages:?}");
+        assert_eq!(report.star_correction.as_ref().unwrap().skipped, None);
+        assert!(report.stage_timings.star_prepare_secs > 0.0 && report.stage_timings.star_correct_secs > 0.0);
+        let read = |i: usize| match decode_frame(&report.output_paths[i], InputColorSpace::Linear).unwrap() {
+            DecodedFrame::LinearRgb(img) => img,
+            DecodedFrame::Bayer(_) => unreachable!("a TIFF has three colours"),
+        };
+        assert!(night.wings(&read(5)) < 0.5 * dark, "frames 15 to 17 are dark");
+        // Windows without stars stay as they are.
+        cfg.astro.star_shape_enabled = false;
+        let (_, plain) = night.export("plain", &cfg);
+        assert!(read(0).data == plain[0].data && read(9).data == plain[9].data);
+    }
+
+    #[test]
+    fn a_window_of_one_frame_leaves_daylight_alone() {
+        let mut night = starry("single_day");
+        night.frames = with_daylight(&night, 2, 3);
+        let (report, on) = night.export("on", &config(true));
+        assert_eq!(report.star_correction.unwrap().skipped, None);
+        let (_, off) = night.export("off", &config(false));
+        assert!(on[0].data == off[0].data && on[6].data == off[6].data && on[3].data != off[3].data);
+    }
+
+    #[test]
+    fn cancel_stops_the_preparation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let night = starry("cancel");
+        let flag = std::sync::Arc::new(AtomicBool::new(false));
+        let (seen, out) = (flag.clone(), night.dir.join("out"));
+        let result = process_sequence(&night.frames, &out, None, &[], &[], &config(true), Some(flag), |p| {
+            if p.stage.starts_with("Learning") {
+                seen.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(result, Err(crate::TlError::Cancelled)), "{:?}", result.err());
+        assert_eq!(std::fs::read_dir(&out).map_or(0, |d| d.count()), 0, "no file is written");
+    }
+
+    #[test]
+    fn preview_shows_the_stack_of_the_export() {
+        let night = starry("same");
+        let mut cfg = config(false);
+        cfg.window_size = 3;
+        cfg.compute.compute_mode = crate::ComputeMode::Cpu;
+        let preview = preview_single_window(&night.frames, 1, None, &[], &[], &cfg).unwrap();
+        assert!(preview.avg_inliers > 50 && preview.alignment_failures == 0);
+        assert!(preview.stacked_image.data == night.export("out", &cfg).1[0].data);
     }
 
     #[test]

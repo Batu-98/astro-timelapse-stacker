@@ -8,6 +8,7 @@ mod draw;
 mod find;
 mod map;
 mod measure;
+mod prepare;
 mod run;
 #[cfg(test)]
 mod testsky;
@@ -16,6 +17,7 @@ pub use apply::{apply_fixes, blend, fixes_from_one_frame, strength, StarFix};
 pub use map::{NoMap, PartialMap, SmearMap};
 pub use measure::{measure_stars, StarMeasure};
 pub use run::{StarCorrectionReport, StarCorrector};
+pub(crate) use prepare::{learning_ranges, LEARN_STACKS};
 pub(crate) use run::CorrectionRun;
 
 use crate::image_buf::{LinearImage, SkyMask};

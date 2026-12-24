@@ -1,7 +1,9 @@
 use crate::align::{align_stars, AlignConfig, StarTransform};
 use crate::astro::{apply_astro_with_refs, AstroConfig, AstroState, StarColorResult};
 use crate::star_color::StarColorRefs;
-use crate::star_correct::{CorrectionRun, StarCorrectionReport};
+use crate::star_correct::{
+    learning_ranges, CorrectionRun, PartialMap, SkyFrame, StarCorrectionReport, LEARN_STACKS,
+};
 use crate::cache::ScaledRadius;
 use crate::catalog::StarCatalog;
 use crate::develop::{apply_develop, DevelopConfig};
@@ -48,7 +50,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Earth's sidereal rotation rate in radians per second.
@@ -502,6 +504,11 @@ impl StackConfig {
         (self.star_correction_wanted() && !self.star_correction_on()).then(StarCorrectionReport::left_to_bxt)
     }
 
+    /// Whether a stack around a reference frame with this many stars shows the night sky.
+    fn is_starry(&self, ref_stars: usize) -> bool {
+        ref_stars >= self.passthrough.min_stars.max(4)
+    }
+
     /// Check the RC Astro program and licences. `None` when no tool is to run.
     fn open_rc_astro(&self) -> Result<Option<RcAstro>> {
         match &self.rc_astro_exe {
@@ -559,6 +566,8 @@ pub struct StageTimings {
     /// Anti-flicker first pass (brightness measurement of every input frame).
     pub flicker_measure_secs: f64,
     pub plate_solve_secs: f64,
+    /// Learning the lens smear before the first output frame.
+    pub star_prepare_secs: f64,
     /// Star shape correction of the output frames.
     pub star_correct_secs: f64,
     /// BlurXTerminator and NoiseXTerminator together.
@@ -968,6 +977,24 @@ pub fn process_sequence_with_masters(
     let gain_for = |idx: usize| {
         exif_gains.as_ref().map_or(1.0, |g| g[idx]) * flicker_gains.as_ref().map_or(1.0, |g| g[idx])
     };
+    if let Some(run) = correction.as_mut().filter(|_| single.is_none()) {
+        let t_prep = Instant::now();
+        let stacker = RangeStacker {
+            frames: input_frames,
+            dark: master_dark,
+            flat: master_flat,
+            sky_mask,
+            cfg,
+            gain: &gain_for,
+            cancel: cancel.as_deref(),
+            mask: OnceLock::new(),
+        };
+        let parts = learn_lens_smear(&stacker, worker_pool.as_ref(), &mut |stage, path| {
+            on_progress(preparation_progress(stage, path, windows.len(), t0));
+        })?;
+        run.learn(&parts);
+        timings.star_prepare_secs = t_prep.elapsed().as_secs_f64();
+    }
     let mut gpu_stages = 0usize;
     let mut fallback_stages = 0usize;
     let mut gpu_label: Option<String> = None;
@@ -1091,7 +1118,7 @@ pub fn process_sequence_with_masters(
 
             // Detect stars only AFTER image dimensions are verified against prepared_mask
             let t_sd = Instant::now();
-            let stars = if cfg.window_size > 1 || cfg.meteor_export.is_some() {
+            let stars = if cfg.window_size > 1 || cfg.meteor_export.is_some() || correction.is_some() {
                 install_or_run(worker_pool.as_ref(), || {
                     detect_stars(&image, prepared_mask.as_ref(), &cfg.star_detect)
                 })
@@ -1394,7 +1421,7 @@ pub fn process_sequence_with_masters(
             }
 
             // Star shape correction: on the plain stack, before any tool that cleans the noise.
-            if let Some(run) = correction.as_mut().filter(|_| !passthrough) {
+            if let Some(run) = correction.as_mut().filter(|_| cfg.is_starry(ref_frame.stars.len())) {
                 let t_sc = Instant::now();
                 install_or_run(worker_pool.as_ref(), || {
                     run.correct(&mut stacked, prepared_mask.as_ref(), cfg.astro.star_shape_strength)
@@ -1775,7 +1802,7 @@ pub fn process_sequence_with_masters(
         gpu_fallback_warning,
         plate_solutions,
         star_colors,
-        star_correction: correction.map(CorrectionRun::report).or_else(|| cfg.star_correction_left_out()),
+        star_correction: correction.map(CorrectionRun::report).or_else(|| cfg.star_correction_left_out().filter(|_| !is_meteor_only)),
     })
 }
 
@@ -1783,6 +1810,16 @@ fn no_output_error() -> TlError {
     TlError::InvalidConfig(
         "No output enabled: enable image sequence, video export, or meteor layer export.".into(),
     )
+}
+
+/// Progress before the first output frame.
+fn preparation_progress(stage: String, path: &Path, total_outputs: usize, t0: Instant) -> ProgressUpdate {
+    ProgressUpdate {
+        completed_outputs: 0,
+        total_outputs,
+        frames_per_sec: 0.0,
+        ..single_image_progress(stage, 0, 0, path, t0)
+    }
 }
 
 /// Progress while a single image stack loads its `total` frames. The image itself counts as
@@ -1923,6 +1960,164 @@ fn scan_frame_using_ring(
     scanned[target.index] = true;
 }
 
+/// Stacks single ranges of frames, for the preview and for the preparation of an export.
+struct RangeStacker<'a> {
+    frames: &'a [PathBuf],
+    dark: Option<&'a MasterDark>,
+    flat: Option<&'a MasterFlat>,
+    sky_mask: Option<&'a SkyMask>,
+    cfg: &'a StackConfig,
+    /// Brightness gain of each input frame.
+    gain: &'a (dyn Fn(usize) -> f32 + Sync),
+    cancel: Option<&'a AtomicBool>,
+    /// `sky_mask` at the size of the frames, made for the first one.
+    mask: OnceLock<Option<SkyMask>>,
+}
+
+struct RangeStack {
+    image: LinearImage,
+    compute: ComputeRunInfo,
+    reference: LinearImage,
+    ref_stars: Vec<Star>,
+    /// Too few stars to align anything: the image is what the passthrough setting makes of it.
+    passthrough: bool,
+    /// Frames aligned to the reference, with the sums of their matched stars and RMS errors.
+    aligned: usize,
+    matches_sum: usize,
+    rms_sum: f32,
+    failures: usize,
+}
+
+impl RangeStacker<'_> {
+    /// Stack the frames `start..end` aligned to frame `reference`. `starry_only` gives `None` for
+    /// a reference without a night sky, before the other frames are read.
+    fn stack(&self, (start, end): (usize, usize), reference: usize, starry_only: bool) -> Result<Option<RangeStack>> {
+        let cfg = self.cfg;
+        let load = |idx: usize| -> Result<(LinearImage, Vec<Star>)> {
+            if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(TlError::Cancelled);
+            }
+            let (image, _, _) = load_frame(&self.frames[idx], self.dark, self.flat, cfg, (self.gain)(idx))?;
+            // The mask needs the exact size of the frames.
+            let mask = self.mask.get_or_init(|| prepare_mask(self.sky_mask, image.width, image.height, cfg));
+            let stars = if cfg.window_size > 1 || cfg.star_correction_on() {
+                detect_stars(&image, mask.as_ref(), &cfg.star_detect)
+            } else {
+                Vec::new()
+            };
+            Ok((image, stars))
+        };
+        let (ref_image, ref_stars) = load(reference)?;
+        let (w, h) = (ref_image.width, ref_image.height);
+        if starry_only && !cfg.is_starry(ref_stars.len()) {
+            return Ok(None);
+        }
+        let mut others = Vec::with_capacity(end - start);
+        for idx in (start..end).filter(|idx| *idx != reference) {
+            let (image, stars) = load(idx)?;
+            if image.width != w || image.height != h {
+                return Err(TlError::DimensionMismatch {
+                    expected_w: w,
+                    expected_h: h,
+                    got_w: image.width,
+                    got_h: image.height,
+                });
+            }
+            others.push((idx, image, stars));
+        }
+
+        let passthrough = cfg.passthrough.applies(cfg.window_size, ref_stars.len());
+        let (mut aligned, mut matches_sum, mut rms_sum, mut failures) = (0, 0, 0.0f32, 0);
+        let (images, transforms, ref_rel) = if passthrough {
+            let mut images: Vec<&LinearImage> = others.iter().map(|(_, image, _)| image).collect();
+            images.insert(reference - start, &ref_image);
+            passthrough_inputs(cfg.passthrough.mode, &images, reference - start)
+        } else {
+            let mut images = Vec::with_capacity(end - start);
+            let mut transforms = Vec::with_capacity(end - start);
+            let mut ref_rel = None;
+            for (idx, image, stars) in &others {
+                if *idx > reference && ref_rel.is_none() {
+                    ref_rel = Some(images.len());
+                    images.push(&ref_image);
+                    transforms.push(StarTransform::identity());
+                }
+                match align_stars(&ref_stars, stars, w, h, &cfg.align) {
+                    Ok(tf) => {
+                        matches_sum += tf.inlier_count;
+                        rms_sum += tf.rms_error_px;
+                        aligned += 1;
+                        images.push(image);
+                        transforms.push(tf);
+                    }
+                    Err(e) => {
+                        log::warn!("Skipping unaligned frame {idx} (ref {reference}): {e}");
+                        failures += 1;
+                    }
+                }
+            }
+            let ref_rel = ref_rel.unwrap_or_else(|| {
+                images.push(&ref_image);
+                transforms.push(StarTransform::identity());
+                images.len() - 1
+            });
+            (images, transforms, ref_rel)
+        };
+        let mask = self.mask.get().and_then(Option::as_ref);
+        let (image, compute) = stack_window_with_compute(
+            &images,
+            &transforms,
+            ref_rel,
+            mask.filter(|_| !passthrough),
+            &cfg.stack,
+            cfg.compute.compute_mode,
+        );
+        drop(images);
+        Ok(Some(RangeStack {
+            image,
+            compute,
+            reference: ref_image,
+            ref_stars,
+            passthrough,
+            aligned,
+            matches_sum,
+            rms_sum,
+            failures,
+        }))
+    }
+}
+
+/// Learn the lens smear from a few stacks spread over the sequence.
+fn learn_lens_smear(
+    stacker: &RangeStacker<'_>,
+    pool: Option<&rayon::ThreadPool>,
+    on_step: &mut dyn FnMut(String, &Path),
+) -> Result<Vec<PartialMap>> {
+    let ranges = learning_ranges(stacker.frames.len(), stacker.cfg.window_size);
+    let wanted = ranges.len().min(LEARN_STACKS);
+    let mut parts: Vec<PartialMap> = Vec::with_capacity(wanted);
+    for (start, end) in ranges {
+        let useful = parts.iter().filter(|part| part.enough()).count();
+        if useful == wanted {
+            break;
+        }
+        let reference = start + (end - start) / 2;
+        on_step(format!("Learning the lens smear: stack {}/{wanted}", useful + 1), &stacker.frames[reference]);
+        let part = install_or_run(pool, || {
+            let stack = stacker.stack((start, end), reference, true)?;
+            let mask = stacker.mask.get().and_then(Option::as_ref);
+            Ok(stack.map(|s| PartialMap::learn(&SkyFrame::new(&s.image, mask))))
+        });
+        match part {
+            Ok(part) => parts.extend(part),
+            Err(TlError::Cancelled) => return Err(TlError::Cancelled),
+            // The export itself reports a frame that it needs and cannot read.
+            Err(e) => log::warn!("Star shape correction: frames {start} to {end} are left out: {e}"),
+        }
+    }
+    Ok(parts)
+}
+
 /// Fast single-window preview around `center_idx` (for GUI Before/After split inspection).
 pub fn preview_single_window(
     input_frames: &[PathBuf],
@@ -1993,7 +2188,6 @@ fn preview_single_window_in_current_pool(
     let start = center.saturating_sub(half_l);
     let end = (start + cfg.window_size).min(input_frames.len());
     let start = end.saturating_sub(cfg.window_size);
-    let ref_rel = center - start;
     let rc_astro = cfg.open_rc_astro()?;
 
     // Same Holy Grail step compensation as the export, so the preview shows export brightness.
@@ -2001,109 +2195,24 @@ fn preview_single_window_in_current_pool(
         .keyframes
         .exif_compensation
         .then(|| sequence_exif_gains(input_frames));
-    let decode_and_calibrate_frame =
-        |idx: usize, dark: Option<&MasterDark>, flat: Option<&MasterFlat>, cfg: &StackConfig| {
-            decode_and_calibrate_frame(&input_frames[idx], dark, flat, cfg).map(|mut img| {
-                if let Some(gains) = &exif_gains {
-                    apply_gain_in_place(&mut img, gains[idx]);
-                }
-                img
-            })
-        };
-
-    // Decode & calibrate center first to learn exact dimensions & prepare feathered mask
-    let center_img = decode_and_calibrate_frame(center, master_dark, master_flat, cfg)?;
-    let (w, h) = (center_img.width, center_img.height);
-    let prepared_mask = prepare_mask(sky_mask, w, h, cfg);
-    let mut center_img_opt = Some(center_img);
-
-    let mut loaded: Vec<(LinearImage, Vec<Star>)> = Vec::with_capacity(end - start);
-    for idx in start..end {
-        let img = if idx == center {
-            center_img_opt
-                .take()
-                .expect("center frame visited once in window")
-        } else {
-            let im = decode_and_calibrate_frame(idx, master_dark, master_flat, cfg)?;
-            if im.width != w || im.height != h {
-                return Err(TlError::DimensionMismatch {
-                    expected_w: w,
-                    expected_h: h,
-                    got_w: im.width,
-                    got_h: im.height,
-                });
-            }
-            im
-        };
-        let stars = if cfg.window_size > 1 {
-            detect_stars(&img, prepared_mask.as_ref(), &cfg.star_detect)
-        } else {
-            Vec::new()
-        };
-        loaded.push((img, stars));
-    }
-
-    let ref_stars = &loaded[ref_rel].1;
-    let mut aligned_imgs: Vec<&LinearImage> = Vec::with_capacity(loaded.len());
-    let mut aligned_transforms: Vec<StarTransform> = Vec::with_capacity(loaded.len());
-    let mut aligned_ref_rel = 0usize;
-    let mut sum_inliers = 0usize;
-    let mut sum_rms = 0.0f32;
-    let mut neighbors = 0usize;
-    let mut alignment_failures = 0usize;
-
-    let passthrough = cfg.passthrough.applies(cfg.window_size, ref_stars.len());
-    if passthrough {
-        let imgs: Vec<&LinearImage> = loaded.iter().map(|(img, _)| img).collect();
-        (aligned_imgs, aligned_transforms, aligned_ref_rel) =
-            passthrough_inputs(cfg.passthrough.mode, &imgs, ref_rel);
-    }
-
-    for (k, (img, stars)) in loaded.iter().enumerate() {
-        if passthrough {
-            break;
-        }
-        if k == ref_rel {
-            aligned_ref_rel = aligned_imgs.len();
-            aligned_imgs.push(img);
-            aligned_transforms.push(StarTransform::identity());
-        } else {
-            match align_stars(ref_stars, stars, w, h, &cfg.align) {
-                Ok(tf) => {
-                    sum_inliers += tf.inlier_count;
-                    sum_rms += tf.rms_error_px;
-                    neighbors += 1;
-                    aligned_imgs.push(img);
-                    aligned_transforms.push(tf);
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Preview: skipping unaligned frame {} (ref {}): {}",
-                        start + k,
-                        center,
-                        e
-                    );
-                    alignment_failures += 1;
-                }
-            }
-        }
-    }
-
-    let (mut stacked, stack_info) = stack_window_with_compute(
-        &aligned_imgs,
-        &aligned_transforms,
-        aligned_ref_rel,
-        prepared_mask.as_ref().filter(|_| !passthrough),
-        &cfg.stack,
-        cfg.compute.compute_mode,
-    );
-    drop(aligned_imgs);
-    let (reference_image, reference_stars) = loaded.swap_remove(ref_rel);
+    let stacker = RangeStacker {
+        frames: input_frames,
+        dark: master_dark,
+        flat: master_flat,
+        sky_mask,
+        cfg,
+        gain: &|idx| exif_gains.as_ref().map_or(1.0, |gains| gains[idx]),
+        cancel: None,
+        mask: OnceLock::new(),
+    };
+    let stack = stacker.stack((start, end), center, false)?.expect("starless stacks are wanted too");
+    let prepared_mask = stacker.mask.get().and_then(Option::as_ref);
+    let (mut stacked, passthrough) = (stack.image, stack.passthrough);
+    let (w, h) = (stacked.width, stacked.height);
     let star_color_refs = cfg.plate_solve.as_ref().map(|ps| {
         let path = &input_frames[center];
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let mask = prepared_mask.as_ref();
-        solve_window(0, path, name, &stacked, mask, ps, &mut None, &mut None, None)
+        solve_window(0, path, name, &stacked, prepared_mask, ps, &mut None, &mut None, None)
             .result
             .map(|sol| Arc::new(StarColorRefs::new(&sol, &ps.catalog, w, h)))
             .map_err(|e| e.reason)
@@ -2111,9 +2220,9 @@ fn preview_single_window_in_current_pool(
     // At full strength: the viewer mixes both pictures.
     let mut correction = cfg.star_correction_on().then(CorrectionRun::default);
     let mut corrected = None;
-    if let Some(run) = correction.as_mut().filter(|_| !passthrough) {
+    if let Some(run) = correction.as_mut().filter(|_| cfg.is_starry(stack.ref_stars.len())) {
         let mut img = stacked.clone();
-        run.correct(&mut img, prepared_mask.as_ref(), 1.0);
+        run.correct(&mut img, prepared_mask, 1.0);
         corrected = Some(img);
     }
     let star_correction = correction.map(CorrectionRun::report).or_else(|| cfg.star_correction_left_out());
@@ -2121,25 +2230,21 @@ fn preview_single_window_in_current_pool(
         corrected.filter(|_| star_correction.as_ref().is_some_and(|report| report.skipped.is_none()));
     if let Some(rc) = &rc_astro {
         for img in [Some(&mut stacked), corrected_image.as_mut()].into_iter().flatten() {
-            rc.apply(img, prepared_mask.as_ref(), passthrough, None)?;
+            rc.apply(img, prepared_mask, passthrough, None)?;
         }
     }
 
     Ok(PreviewResult {
-        reference_image,
+        reference_image: stack.reference,
         stacked_image: stacked,
-        reference_stars,
-        avg_inliers: sum_inliers.checked_div(neighbors).unwrap_or(0),
-        avg_rms_px: if neighbors > 0 {
-            sum_rms / neighbors as f32
-        } else {
-            0.0
-        },
-        alignment_failures,
+        reference_stars: stack.ref_stars,
+        avg_inliers: stack.matches_sum.checked_div(stack.aligned).unwrap_or(0),
+        avg_rms_px: if stack.aligned > 0 { stack.rms_sum / stack.aligned as f32 } else { 0.0 },
+        alignment_failures: stack.failures,
         elapsed_secs: t0.elapsed().as_secs_f64(),
         passthrough,
-        compute_backend_used: stack_info.backend_label,
-        gpu_fallback_warning: stack_info.fallback_warning,
+        compute_backend_used: stack.compute.backend_label,
+        gpu_fallback_warning: stack.compute.fallback_warning,
         star_color_refs,
         corrected_image,
         star_correction,

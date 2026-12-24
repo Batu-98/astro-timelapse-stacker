@@ -150,7 +150,8 @@ impl PartialMap {
         map
     }
 
-    fn enough(&self) -> bool {
+    /// Whether this stack shows the smear of the whole frame.
+    pub(crate) fn enough(&self) -> bool {
         !self.too_small && 2 * self.stars.iter().filter(|n| **n > 0).count() >= self.sky_regions.max(1)
     }
 
