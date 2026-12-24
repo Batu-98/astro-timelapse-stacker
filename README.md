@@ -47,7 +47,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - **Airplane / Satellite Trail Removal**: Robust MAD-based **Kappa-Sigma Clipping** (plus optional $N=2$ bright-streak guard & per-window sky brightness normalization for twilight/moonrise transitions).
 
 ### Astro Processing, Develop, Holy Grail & Masks
-- **Astro Settings**: Independent ON/OFF toggles for ramp-preserving **Anti-Flicker**, **Star Masking & Saturation**, classical PSF **Star Shape Correction** (rounds elongated corner stars without hallucinating stars), halo-preserving **Star Reduction**, **Star Color Calibration** (catalog-free, or photometric against Gaia star colours), and star-protected **Chroma Denoise**.
+- **Astro Settings**: Independent ON/OFF toggles for ramp-preserving **Anti-Flicker**, **Star Masking & Saturation**, **Star Shape Correction** (learns from the sequence itself how the lens smears stars towards the corners and puts that light back into them; no AI, no catalog), halo-preserving **Star Reduction**, **Star Color Calibration** (catalog-free, or photometric against Gaia star colours), and star-protected **Chroma Denoise**.
 - **RC Astro (optional)**: Runs your own licensed **BlurXTerminator** and **NoiseXTerminator** on every stacked frame. Off by default; see [RC Astro](#rc-astro-optional).
 - **Standalone Develop & Tone Curves**: Global adjustments (`Temp`, `Tint`, `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, `Blacks`, `Texture`, `Clarity`, `Deblur`, `Vibrance`, `Saturation`) plus RGB/channel Tone Curves (monotone cubic Hermite spline + 16-bit LUT).
 - **Holy Grail Keyframes & Sidecars**: Automatic EXIF exposure-step compensation (`ISO` / shutter / aperture jumps) + cubic keyframe interpolation, persisted in non-destructive `sequence.tlstack.xml` sidecars alongside **read-only** Lightroom/ACR `.xmp` import (`--import-xmp`, never modifies source files).
@@ -155,7 +155,7 @@ tlstack stack \
   --window 5 \
   --horizon 0.68 \
   --anti-flicker \
-  --star-shape 0.5 \
+  --star-shape 1.0 \
   --holy-grail \
   --import-xmp \
   --dev-clarity 20 \

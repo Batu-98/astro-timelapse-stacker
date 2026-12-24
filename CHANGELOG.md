@@ -10,7 +10,12 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
 ### Changed
 - The Settings window scrolls when it is taller than the screen.
-- **Star shape correction** reaches the faint stars in the corners. The noise of the whole frame, mostly Milky Way grain, used to hide them; the noise of their own region now counts. Faint stars take their shape from the brighter stars around them, so the tool follows noise far less: round stars in the middle of the frame are mostly left alone now. On a 24 MP Milky Way frame the median elongation of all visible stars went from 0.38 to 0.20 in one corner and from 0.40 to 0.23 in another (before this change: 0.31 in both). It takes about 0.1 s more per 24 MP frame. Bright stars flicker less from frame to frame than before, the faintest corner stars somewhat more. Faint coma wings of bright stars stay.
+- **Star shape correction is a new tool.** The old one only squeezed the bright core of a star. The new one learns from your own sequence how the lens smears stars in each part of the frame, takes that smear out and puts its light back into the star as a round point. It uses no AI, no catalog and no plate solving. On four nights (24 mm f/1.4 on a Nikon Z6 II, three nights; 14 mm f/4 on a Nikon D5300) the light in the wings of clearly smeared stars fell from 0.44-0.61 to 0.08-0.30 of the star's light, with the same total light and colour, no more flicker than before and no change to the ground. Each star is followed through the sequence, so faint stars are corrected too and do not pulse.
+  - It takes about 3 s more per 24 MP frame and up to a minute before the first frame, for learning (measured on a Core i5-14600K).
+  - Stars that are drawn out equally over the whole frame, as by a tracking error, are **no longer** corrected.
+  - Without enough stars, or when no part of the frame is worse than the rest, the frames stay as they are and a message says why. With BlurXTerminator on, the tool is left out.
+  - The *Elongation threshold* setting is gone. Old presets still load, and `--star-shape-threshold` is accepted without effect.
+  - The preview has only one stack, so it corrects fewer faint stars than the export.
 
 ### Notes
 - With RC Astro and star shape correction off, image output is bit-identical to v0.6.0.

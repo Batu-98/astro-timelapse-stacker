@@ -1,8 +1,64 @@
-# Star correction: findings from the test phase
+# Star correction: findings
 
-**Date:** 2026-12-24 | **Status:** throwaway tests finished, design written, no product code
+**Date:** 2026-12-24 | **Status:** built and tested on real nights, not released
 **Roadmap:** section 12, item 7 (own corner star correction close to BlurXTerminator)
 **Design:** `docs/superpowers/specs/2026-12-24-star-correction-design.md` (approved 2026-12-24)
+
+The first section describes the finished tool. The sections after it are the record of the test phase and keep the numbers of that time.
+
+## Acceptance test of the finished tool (2026-12-24)
+
+35 frames per sequence, windows of 5 frames, stride 1, 24 MP, strength 1.0.
+
+| Sequence | Camera and lens | Stars corrected by more than half, per frame |
+| :--- | :--- | :---: |
+| TL02 | Z6 II, 24 mm f/1.4G at f/1.4 | 13,959 |
+| 7 Aug 2026 | Z6 II, 24 mm f/1.4G at f/1.4 | 6,092 |
+| 8 Aug 2026 | Z6 II, 24 mm f/1.4G at f/1.4 | 10,084 |
+| 14 mm night, 12 Aug 2024 | D5300, 14 mm at f/4 | 8,160 |
+| f/3.2 night, 2 Nov 2025 | Z6, 24 mm at f/3.2 | 1,624 (corners are sharp, all stars trail equally) |
+
+**Light in the wings** (3-12 px from the star, as a share of the light within 4 px), smear above 30%, unclipped stars:
+
+| SNR | TL02 | 7 Aug | 8 Aug | 14 mm night |
+| :--- | :---: | :---: | :---: | :---: |
+| 8-15 | 0.28 to 0.05 | 0.37 to 0.10 | 0.61 to 0.16 | 0.30 to 0.16 |
+| 15-40 | 0.49 to 0.17 | 0.44 to 0.10 | 0.61 to 0.12 | 0.44 to 0.26 |
+| 40-200 | 0.56 to 0.18 | 0.47 to 0.10 | 0.57 to 0.08 | 0.54 to 0.30 |
+| above 200 | 0.55 to 0.15 | 0.46 to 0.09 | 0.60 to 0.09 | - |
+
+The 14 mm lens has only 11-12 such stars in each row from SNR 15 on. Most of its corner stars have a smear of 20-30%; there the wings fell from 0.28-0.33 to 0.19-0.23.
+
+| Check | Limit | Result on the first four sequences |
+| :--- | :--- | :--- |
+| Total light, SNR 15 and up | within 5% | 0.976 to 1.031 of the original |
+| Light of clipped stars, groups with smear above 10% | within 5% | medians 0.95 to 1.04, on the f/3.2 night one group of 5 stars 0.92 |
+| Colour of clipped stars, R/G and B/G | - | medians within 5%, single stars mostly within 10% |
+| Added flicker per brightness group | at most 0.3 points | at most 0.05; above SNR 200 the flicker falls (TL02 1.14% to 0.41%, 8 Aug 0.62% to 0.37%) |
+| Bright smeared stars newly above 5% flicker | none | none |
+| Clearly corrected stars, window 1 against 20 | within 10% | within 3.5% |
+| New points not confirmed by two independent stacks | under 3% of the points | at most 0.03% |
+| Star colour, R/G and B/G | within 2% | within 1% |
+| Ground pixels changed | 0 | 0 |
+
+Pieces of a star's wings repeat in every stack, so the check of new points cannot rule them out. Beside bright smeared stars there are 8-55 new points per frame.
+
+**The test and the review changed these rules:**
+
+1. The brightest corner stars of 8 Aug had a dark ring, up to 4-6 times the noise below the sky. Stars are now replaced as a whole from SNR 100-300 on (was 400-800), and an area may not sink more than 0.7 times the noise below the sky.
+2. The 14 mm lens stayed half corrected. A smear of 25% now gets the full correction (was 35%).
+3. The total light is measured over 53 x 53 px. Within 12 px it seems to grow by up to 15% for faint stars, because light from the far wings comes back into the star.
+4. Clipped stars lost up to half of their light and changed colour (B/G by up to 8 times), because their light was estimated from the wings alone. The first acceptance table did not show it: it left out clipped stars. Now the light of clipped and very bright stars is counted as it is seen, and the round star is made as bright as needed to look the same after clipping.
+5. A real faint star in the tail of a bright one was wiped out with the tail. All stars in the area are now drawn again.
+6. The Moon or a lamp in the smeared part of the frame is left alone.
+
+**Speed** (Core i5-14600K, RTX 4070): 3.0 s more per frame (31 frames of TL02, 13,959 corrected stars each) and 43 s before the first frame. The whole run took 183 s against 40 s without the correction. The limit was 5 s per frame.
+
+**Limits**
+
+- Stars that trail equally over the whole frame are not corrected.
+- A few stars at the very edge of the frame, close to the ground, or in regions with few stars stay smeared.
+- Only the lenses in the table were tested. Real thick clouds and stars passing behind trees were not: no sequence had them. The f/3.2 night had thin clouds with 10% change in brightness; the rest rests on synthetic tests.
 
 ## Decisions
 
@@ -63,7 +119,7 @@ Same camera model, lens model and aperture (Z6 II, 24 mm f/1.4G at f/1.4). Each 
 3. **Medium corner stars flicker slightly more:** 1.9% to 2.5% (smear above 30%, SNR 15-40).
 4. **Clipped stars** have their brightness and size estimated from the wings.
 
-## Not tested
+## Not tested in the test phase
 
 - Another lens, focal length or aperture; star trailing separately from lens smear
 - Star colour before and after
@@ -117,12 +173,7 @@ Measured on 2026-12-24 on one TL02 stack (24 MP, 40,700 stars), Core i5-14600K, 
 The result matches the test script: 99.8% of its stars above SNR 8 are found, their light differs by 0.9% (median), and with
 the same input no corrected sky pixel differs by more than half a noise unit.
 
-**Still open after the test of option 2**
-
-1. **Slow start:** the number of well corrected stars grows from 2,757 in the first window to 6,424 in the 20th. Uncorrected, stars would visibly sharpen at the start of a video.
-2. **Wing pieces of the brightest corner stars** can still become small false points: 81 corrected neighbours near 50 such stars, where about 67 are expected.
-3. **Clouds and stars passing behind trees** were not tested; brightness changed only about 4% here.
-4. **Moderately smeared areas** (20-30%) are corrected to about 60% by design.
+**Open after the test of option 2, now solved:** the slow start (the tool now meets the stars of the next five windows before the first frame) and wing pieces of bright stars (faint neighbours with under 2% of a bright star's light are left alone).
 
 ## Files
 

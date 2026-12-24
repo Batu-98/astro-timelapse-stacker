@@ -62,7 +62,7 @@ says so. It never uses a poor map silently.
 It runs on the linear stack, straight after stacking and before the other star tools. The map is learned at the same point.
 
 1. **Find** stars with each region's own smeared shape, brightest first, subtracting what was found.
-2. **Measure** core and wing light per colour. Near clipping, the value blends smoothly into an estimate from the wings.
+2. **Measure** core and wing light per colour. The light of a very bright or clipped star is counted instead, as it is seen; the round star is made as bright as needed to look the same after clipping (changed 2026-12-24: the first version estimated it from the wings, which changed the colour). Areas larger than a star, such as the Moon, are left alone.
 3. **Follow:** match stars to the tracks and update a running average over about 25 frames' worth of windows. A local
    brightness factor follows clouds and twilight. A star missing for a few windows fades out instead of switching off.
 4. **Correct:** subtract the smeared shape, add the round target with the same light. Strength depends on the smear, the

@@ -46,8 +46,11 @@ Reusable verification checklist for the end of each development phase and before
 
 ## 6. Astro Tools
 
-- [x] Enable **Star Shape Correction** and verify elongated corner stars become noticeably rounder in the full-resolution export without spurious artifacts or false stars
-- [ ] Star Shape Correction (v0.7.0): in a full-resolution clip, faint corner stars are rounder too and do not flicker visibly
+- [ ] Star Shape Correction (v0.7.0, new method): in a full-resolution export with a sky mask, corner stars are round at 1:1, without second points or dark spots beside bright ones
+- [ ] Star Shape Correction: in a full-resolution clip, corner stars do not flicker more than without it, also while clouds pass; the first frame looks like the later ones
+- [ ] Star Shape Correction: *Run Preview Window* shows the effect; the strength slider then works without a new preview
+- [ ] Star Shape Correction: with BlurXTerminator on, the card says that the correction is left out
+- [ ] Star Shape Correction: a sequence it cannot learn from (for example 3 frames with few stars) finishes, and a message says why the stars were left alone
 - [ ] Test **Anti-Flicker**, **Star Reduction**, **Star Saturation**, **Star Color Calibration**, and **Chroma Denoise** in both proxy preview and full-resolution export
 - [ ] Switch **Star colour calibration** to **Gaia catalog**, in both themes: without the catalog a note points to Settings; with it, *Run Preview Window* shows the catalog colours, and the export summary counts the frames. Preview and export look the same
 - [ ] **Settings ▸ RC Astro** is off after a fresh start, and *Astro Settings* shows nothing of it. Switch it on, in both themes: version and licences appear, and *Astro Settings* gets the RC Astro group. A wrong program under *Browse…* gives a clear message
