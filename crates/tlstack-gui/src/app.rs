@@ -55,6 +55,10 @@ pub(crate) struct TlStackApp {
     pub(crate) current_frame_idx: usize,
     pub(crate) current_image: Option<LinearImage>,
     pub(crate) stacked_preview: Option<LinearImage>,
+    /// `stacked_preview` with all smeared stars corrected; shown mixed with it by strength.
+    pub(crate) corrected_preview: Option<Arc<LinearImage>>,
+    /// What the star shape correction did for `stacked_preview` (`None`: it was off).
+    pub(crate) preview_star_correction: Option<StarCorrectionReport>,
     /// Catalog stars of `stacked_preview`, or why it has no plate solution (`None`: not tried).
     pub(crate) star_color_refs: Option<Result<Arc<StarColorRefs>, String>>,
     /// Bumped every time `current_image` / `stacked_preview` is replaced; the proxy cache keys on
@@ -267,6 +271,8 @@ impl TlStackApp {
             current_frame_idx: 0,
             current_image: None,
             stacked_preview: None,
+            corrected_preview: None,
+            preview_star_correction: None,
             star_color_refs: None,
             current_image_gen: 0,
             stacked_preview_gen: 0,

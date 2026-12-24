@@ -41,6 +41,8 @@ fn proxy_cache_follows_a_rerun_preview_and_hits_on_orientation_change() {
             compute_backend_used: "CPU".to_string(),
             gpu_fallback_warning: None,
             star_color_refs: None,
+            corrected_image: None,
+            star_correction: None,
         }),
     };
     app.tx.send(preview(10)).unwrap();
@@ -560,12 +562,10 @@ fn brush_strokes_undo_and_redo_without_touching_other_layers() {
 }
 
 #[test]
-fn star_shape_setting_reaches_preset_state_and_the_astro_preview() {
+fn star_shape_setting_reaches_the_preset_and_the_saved_state() {
     let mut app = TlStackApp::new_for_test();
     app.cfg.astro.star_shape_enabled = true;
     app.cfg.astro.star_shape_strength = 0.6;
-    app.cfg.astro.star_shape_threshold = 0.2;
-    assert!(app.cfg.astro.is_active());
     assert!(app.preset_is_modified());
     let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
     let saved: PersistedGuiState = serde_json::from_str(&json).unwrap();
@@ -573,10 +573,103 @@ fn star_shape_setting_reaches_preset_state_and_the_astro_preview() {
     restored.restore_persisted(saved);
     assert_eq!(restored.cfg.astro, app.cfg.astro);
     assert_eq!(restored.build_effective_config().astro, app.cfg.astro);
-    // The setting is part of the astro proxy key, so the preview cannot go stale.
-    let key = app.cfg.astro.cache_key();
-    app.cfg.astro.star_shape_threshold = 0.3;
-    assert_ne!(app.cfg.astro.cache_key(), key);
+}
+
+/// A finished preview whose stack is `plain` everywhere and `corrected` after the correction.
+fn send_star_preview(app: &mut TlStackApp, plain: u16, corrected: Option<u16>, skipped: Option<&str>) {
+    let result = PreviewResult {
+        reference_image: flat_image(plain),
+        stacked_image: flat_image(plain),
+        reference_stars: Vec::new(),
+        avg_inliers: 0,
+        avg_rms_px: 0.0,
+        alignment_failures: 0,
+        elapsed_secs: 0.0,
+        passthrough: false,
+        compute_backend_used: "CPU".to_string(),
+        gpu_fallback_warning: None,
+        star_color_refs: None,
+        corrected_image: corrected.map(flat_image),
+        star_correction: (corrected.is_some() || skipped.is_some()).then(|| StarCorrectionReport {
+            corrected_median: 0,
+            skipped: skipped.map(Into::into),
+        }),
+    };
+    app.tx.send(WorkerMsg::PreviewDone { session_id: app.session_id, result: Ok(result) }).unwrap();
+    app.poll_messages(&egui::Context::default());
+}
+
+#[test]
+fn star_shape_strength_mixes_without_a_new_preview() {
+    let mut app = TlStackApp::new_for_test();
+    app.preview_exposure = 0.0;
+    app.cfg.astro.star_shape_enabled = true;
+    app.cfg.astro.star_shape_strength = 1.0;
+    send_star_preview(&mut app, 1000, Some(9000), None);
+    let shown = |strength: f32, app: &mut TlStackApp| {
+        app.cfg.astro.star_shape_strength = strength;
+        app.stacked_oriented_proxy().unwrap().data[0]
+    };
+    assert_eq!(shown(1.0, &mut app), 9000);
+    assert_eq!(shown(0.5, &mut app), 5000);
+    assert_eq!(shown(0.25, &mut app), 3000);
+    assert_eq!(shown(0.0, &mut app), 1000);
+    assert!(!app.is_previewing);
+
+    // Turned pictures, the picture on screen and the full-size Refresh mix the same way.
+    app.cfg.astro.star_shape_strength = 0.5;
+    app.cfg.orientation.rotate_cw();
+    let turned = app.stacked_oriented_proxy().unwrap();
+    assert_eq!((turned.width, turned.height, turned.data[0]), (4, 8, 5000));
+    let source = app.stacked_preview.clone().unwrap();
+    let want = turned.to_srgb_u8_preview(4096, 0.0).2;
+    assert!(app.build_stacked_preview_rgb(&source, 4096, None).2 == want);
+    app.preview_full_res = true;
+    assert!(app.build_stacked_preview_rgb(&source, 4096, None).2 == want);
+
+    // Off, or left to BlurXTerminator: the plain stack.
+    app.preview_full_res = false;
+    app.rc_astro_on = true;
+    app.cfg.rc_astro.bxt_enabled = true;
+    assert_eq!(app.stacked_oriented_proxy().unwrap().data[0], 1000);
+    app.cfg.rc_astro.bxt_enabled = false;
+    app.cfg.astro.star_shape_enabled = false;
+    assert_eq!(app.stacked_oriented_proxy().unwrap().data[0], 1000);
+}
+
+#[test]
+fn switching_star_shape_on_asks_for_a_new_preview() {
+    let mut app = TlStackApp::new_for_test();
+    app.cfg.astro.star_shape_enabled = true;
+    assert!(!app.star_shape_preview_outdated(), "there is no preview yet");
+    app.cfg.astro.star_shape_enabled = false;
+    send_star_preview(&mut app, 10, None, None);
+    assert!(!app.star_shape_preview_outdated());
+    app.cfg.astro.star_shape_enabled = true;
+    assert!(app.star_shape_preview_outdated());
+    send_star_preview(&mut app, 10, Some(20), None);
+    app.cfg.astro.star_shape_strength = 0.4;
+    assert!(!app.star_shape_preview_outdated(), "strength needs no new preview");
+    // A preview that says why nothing was done is up to date too.
+    send_star_preview(&mut app, 10, None, Some("too few stars to learn the lens smear"));
+    assert!(!app.star_shape_preview_outdated());
+    // BlurXTerminator does the work, so there is nothing to ask for.
+    send_star_preview(&mut app, 10, None, None);
+    app.rc_astro_on = true;
+    app.cfg.rc_astro.bxt_enabled = true;
+    assert!(!app.star_shape_preview_outdated());
+}
+
+#[test]
+fn a_run_says_why_star_shapes_were_not_corrected() {
+    let mut app = single_image_app(24);
+    let report = StarCorrectionReport { corrected_median: 0, skipped: Some("too few stars to learn the lens smear".into()) };
+    app.is_batch_running = true;
+    let done = WorkerMsg::BatchDone { output_dir: PathBuf::from("out"), result: Box::new(Ok(run_report(24, 24, 0, false, Some(report)))) };
+    app.tx.send(done).unwrap();
+    app.poll_messages(&egui::Context::default());
+    let toast = app.toasts.visible().iter().find(|t| t.text.contains("too few stars to learn")).expect("a message");
+    assert!(toast.kind == ToastKind::Warning);
 }
 
 #[test]
@@ -742,6 +835,8 @@ fn preview_done_reports_unaligned_frames() {
                 compute_backend_used: "CPU".to_string(),
                 gpu_fallback_warning: None,
                 star_color_refs: None,
+                corrected_image: None,
+                star_correction: None,
             }),
         })
         .unwrap();
@@ -924,6 +1019,8 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
                 compute_backend_used: "CPU (fallback)".to_string(),
                 gpu_fallback_warning: Some("GPU unavailable — running on CPU (test)".into()),
                 star_color_refs: None,
+                corrected_image: None,
+                star_correction: None,
             }),
         })
         .unwrap();
@@ -962,6 +1059,7 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
                 gpu_fallback_warning: Some("GPU unavailable — running on CPU (batch)".into()),
                 plate_solutions: Vec::new(),
             star_colors: Vec::new(),
+            star_correction: None,
             })),
         })
         .unwrap();
@@ -1276,32 +1374,43 @@ fn single_frame_folder_is_not_queued() {
     assert_eq!(app.batch_queue.len(), 2, "one frame is fine for a timelapse, as before");
 }
 
+fn run_report(
+    input_frames: usize,
+    combined: usize,
+    passthrough_frames: usize,
+    in_parts: bool,
+    star_correction: Option<StarCorrectionReport>,
+) -> RunReport {
+    RunReport {
+        input_frames,
+        output_frames: 1,
+        elapsed_secs: 20.0,
+        avg_matched_stars: 300.0,
+        avg_rms_error_px: 0.4,
+        alignment_failures: input_frames - combined,
+        stage_timings: tlstack_core::StageTimings::default(),
+        peak_rss_mb: None,
+        output_paths: vec![PathBuf::from("out/stack_single_2.tif")],
+        frames_combined: combined,
+        in_parts,
+        meteor_report: None,
+        passthrough_frames,
+        exif_compensated_frames: 0,
+        unmatched_keyframes: Vec::new(),
+        compute_backend_used: "CPU".to_string(),
+        gpu_fallback_warning: None,
+        plate_solutions: Vec::new(),
+        star_colors: Vec::new(),
+        star_correction,
+    }
+}
+
 #[test]
 fn single_image_result_message() {
     let message_of = |combined: usize, passthrough_frames: usize, in_parts: bool| {
         let mut app = single_image_app(24);
         app.is_batch_running = true;
-        let report = RunReport {
-            input_frames: 24,
-            output_frames: 1,
-            elapsed_secs: 20.0,
-            avg_matched_stars: 300.0,
-            avg_rms_error_px: 0.4,
-            alignment_failures: 24 - combined,
-            stage_timings: tlstack_core::StageTimings::default(),
-            peak_rss_mb: None,
-            output_paths: vec![PathBuf::from("out/stack_single_2.tif")],
-            frames_combined: combined,
-            in_parts,
-            meteor_report: None,
-            passthrough_frames,
-            exif_compensated_frames: 0,
-            unmatched_keyframes: Vec::new(),
-            compute_backend_used: "CPU".to_string(),
-            gpu_fallback_warning: None,
-            plate_solutions: Vec::new(),
-            star_colors: Vec::new(),
-        };
+        let report = run_report(24, combined, passthrough_frames, in_parts, None);
         let done = WorkerMsg::BatchDone { output_dir: PathBuf::from("out"), result: Box::new(Ok(report)) };
         app.tx.send(done).unwrap();
         app.poll_messages(&egui::Context::default());
@@ -1333,7 +1442,7 @@ fn queue_reports_skipped_jobs() {
         alignment_failures: 0,
         peak_rss_mb: None,
         skipped: vec!["Orion: Not enough memory".into()],
-        unaligned: Vec::new(),
+        remarks: Vec::new(),
     };
     app.tx.send(WorkerMsg::QueueDone(Ok(summary))).unwrap();
     app.poll_messages(&egui::Context::default());

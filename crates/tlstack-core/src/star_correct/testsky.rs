@@ -3,7 +3,7 @@
 //! Stars are drawn from sums of Gaussians, so their sub-pixel positions are exact and do not
 //! depend on the resampling under test.
 
-use super::{AREA, N, R};
+use super::{median, AREA, N, R};
 use crate::image_buf::{float_to_u16, LinearImage};
 
 /// Noise of one pixel.
@@ -170,4 +170,22 @@ pub(crate) fn side_coma(fx: f32, _fy: f32) -> Shape {
 /// Like [`side_coma`], but even over the right third, so that a map learned there is exact.
 pub(crate) fn edge_coma(fx: f32, _fy: f32) -> Shape {
     Shape::coma((1.2 * fx.powf(1.5)).min(0.6), 0.6)
+}
+
+/// Light of a colour between two distances from a point, without the sky around it.
+pub(crate) fn light(img: &LinearImage, (x, y): (f32, f32), c: usize, from: f32, to: f32) -> f32 {
+    let (mut sum, mut n, mut rim) = (0.0, 0, Vec::new());
+    for yy in (y - 24.0) as usize..(y + 25.0) as usize {
+        for xx in (x - 24.0) as usize..(x + 25.0) as usize {
+            let v = img.data[(yy * img.width as usize + xx) * 3 + c] as f32 / 65535.0;
+            let r = (xx as f32 - x).hypot(yy as f32 - y);
+            if (from..to).contains(&r) {
+                sum += v;
+                n += 1;
+            } else if (16.0..23.0).contains(&r) {
+                rim.push(v);
+            }
+        }
+    }
+    sum - n as f32 * median(&mut rim)
 }

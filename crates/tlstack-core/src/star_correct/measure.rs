@@ -200,6 +200,14 @@ mod tests {
         (frame, map)
     }
 
+    /// Light of the core and of the wings of the shape at a point.
+    fn core_and_wings(map: &SmearMap, x: f32, y: f32, channel: usize) -> [f32; 2] {
+        let mut shape = [0.0; AREA];
+        map.shape_at(x, y, channel, &mut shape);
+        let light = |core: bool| shape.iter().zip(radii()).filter(|(_, r)| (**r < CORE_R) == core).map(|(v, _)| v).sum();
+        [light(true), light(false)]
+    }
+
     /// Signal to noise of a true star, for a filter of its own shape.
     fn true_snr(s: &TrueStar) -> f32 {
         let p = side_coma(s.x / W as f32, 0.0).raster(0.0, 0.0);
@@ -235,7 +243,7 @@ mod tests {
 
     /// Total light of a measured star in a colour.
     fn light(map: &SmearMap, s: &StarMeasure, c: usize) -> f32 {
-        let [core, wings] = map.core_and_wings(s.x, s.y, c + 1);
+        let [core, wings] = core_and_wings(map, s.x, s.y, c + 1);
         s.amps[c][0] * core + s.amps[c][1] * wings
     }
 

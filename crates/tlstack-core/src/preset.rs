@@ -496,6 +496,15 @@ mod tests {
     }
 
     #[test]
+    fn old_presets_with_a_threshold_still_load() {
+        let old = "name = \"Old\"\n[astro]\nstar_shape_enabled = true\nstar_shape_strength = 0.8\nstar_shape_threshold = 0.15";
+        let old = StackPreset::from_toml_str(old).unwrap();
+        assert!(old.astro.star_shape_enabled);
+        assert_eq!(old.astro.star_shape_strength, 0.8, "the saved strength is kept");
+        assert_eq!(StackPreset::default().astro.star_shape_strength, 1.0);
+    }
+
+    #[test]
     fn single_image_preset_round_trip() {
         let preset = StackPreset {
             output_mode: OutputMode::SingleImage,

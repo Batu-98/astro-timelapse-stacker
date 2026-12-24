@@ -1,6 +1,6 @@
 //! The smear map: what a point of light looks like in each region of the frame.
 
-use super::{blur, cut, mad, median, radii, smooth, Mesh, SkyFrame, AREA, CORE_R, N, R};
+use super::{blur, cut, mad, median, radii, smooth, Mesh, SkyFrame, AREA, N, R};
 use crate::kdtree::KdTree;
 use rayon::prelude::*;
 use std::fmt;
@@ -261,17 +261,6 @@ impl SmearMap {
                 out.iter_mut().zip(self.region_shape(k, channel)).for_each(|(o, v)| *o += w * v);
             }
         }
-    }
-
-    /// Light of the core and of the wings of the shape at a point.
-    pub(crate) fn core_and_wings(&self, x: f32, y: f32, channel: usize) -> [f32; 2] {
-        let mut shape = [0.0; AREA];
-        self.shape_at(x, y, channel, &mut shape);
-        let (mut core, mut wings) = (0.0, 0.0);
-        for (v, r) in shape.iter().zip(radii()) {
-            *(if *r < CORE_R { &mut core } else { &mut wings }) += v;
-        }
-        [core, wings]
     }
 
     /// A map from ready shapes (`[region][channel][pixel]`) and the sharp shape.

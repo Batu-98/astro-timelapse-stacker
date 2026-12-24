@@ -370,6 +370,7 @@ impl TlStackApp {
         self.current_frame_idx = 0;
         self.current_image = None;
         self.stacked_preview = None;
+        self.corrected_preview = None;
         self.preview_stars.clear();
         self.preview_stats.clear();
         self.view_mode = PreviewViewMode::Original;
@@ -502,6 +503,7 @@ impl TlStackApp {
         }
         self.preview_full_res = false;
         self.stacked_preview = None;
+        self.corrected_preview = None;
         self.stacked_tex = None;
         self.preview_stars.clear();
         self.view_mode = PreviewViewMode::Original;

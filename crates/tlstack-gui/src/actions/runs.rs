@@ -93,6 +93,7 @@ impl TlStackApp {
                     .and_then(|c| self.input_frames.iter().position(|p| *p == c))
                     .unwrap_or(self.input_frames.len() / 2);
                 self.stacked_preview = None;
+                self.corrected_preview = None;
                 self.stacked_tex = None;
                 self.preview_full_res = false;
                 self.view_mode = PreviewViewMode::Original;
@@ -634,7 +635,7 @@ impl TlStackApp {
                 let mut total_failures = 0usize;
                 let mut peak_rss: Option<f64> = None;
                 let mut skipped: Vec<String> = Vec::new();
-                let mut unaligned: Vec<String> = Vec::new();
+                let mut remarks: Vec<String> = Vec::new();
 
                 for (job_idx, job) in jobs.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
@@ -724,10 +725,14 @@ impl TlStackApp {
                         Err(e) => return Err(format!("Job '{}' ({}): {e}", job.label, job.input_dir.display())),
                     };
                     if report.frames_combined > 0 && report.passthrough_frames > 0 {
-                        unaligned.push(format!(
+                        remarks.push(format!(
                             "{}: {} of {} frames combined, the reference frame has too few stars",
                             job.label, report.frames_combined, report.input_frames
                         ));
+                    }
+
+                    if let Some(stars) = report.star_correction.filter(|s| s.skipped.is_some() && job.cfg.star_correction_on()) {
+                        remarks.push(format!("{}: {stars}", job.label));
                     }
 
                     total_outputs += report.output_frames;
@@ -748,7 +753,7 @@ impl TlStackApp {
                     alignment_failures: total_failures,
                     peak_rss_mb: peak_rss.or_else(|| process_memory_mb().map(|m| m.peak_rss_mb)),
                     skipped,
-                    unaligned,
+                    remarks,
                 })
             })) {
                 Ok(r) => r,

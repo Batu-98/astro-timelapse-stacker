@@ -1,6 +1,7 @@
 use crate::align::{align_stars, AlignConfig, StarTransform};
 use crate::astro::{apply_astro_with_refs, AstroConfig, AstroState, StarColorResult};
 use crate::star_color::StarColorRefs;
+use crate::star_correct::{CorrectionRun, StarCorrectionReport};
 use crate::cache::ScaledRadius;
 use crate::catalog::StarCatalog;
 use crate::develop::{apply_develop, DevelopConfig};
@@ -487,6 +488,20 @@ impl StackConfig {
             || self.meteor_export.is_some()
     }
 
+    /// Whether the star shape correction runs. BlurXTerminator corrects star shapes itself.
+    pub fn star_correction_on(&self) -> bool {
+        self.star_correction_wanted() && !(self.rc_astro.bxt_enabled && self.rc_astro_exe.is_some())
+    }
+
+    fn star_correction_wanted(&self) -> bool {
+        self.astro.star_shape_enabled && self.astro.star_shape_strength > 1e-3
+    }
+
+    /// The report for a correction that was asked for but left to BlurXTerminator.
+    fn star_correction_left_out(&self) -> Option<StarCorrectionReport> {
+        (self.star_correction_wanted() && !self.star_correction_on()).then(StarCorrectionReport::left_to_bxt)
+    }
+
     /// Check the RC Astro program and licences. `None` when no tool is to run.
     fn open_rc_astro(&self) -> Result<Option<RcAstro>> {
         match &self.rc_astro_exe {
@@ -544,6 +559,8 @@ pub struct StageTimings {
     /// Anti-flicker first pass (brightness measurement of every input frame).
     pub flicker_measure_secs: f64,
     pub plate_solve_secs: f64,
+    /// Star shape correction of the output frames.
+    pub star_correct_secs: f64,
     /// BlurXTerminator and NoiseXTerminator together.
     pub rc_astro_secs: f64,
     pub astro_secs: f64,
@@ -600,6 +617,8 @@ pub struct RunReport {
     pub plate_solutions: Vec<WindowSolve>,
     /// Star colour calibration of each stacked window (empty when it is off).
     pub star_colors: Vec<WindowStarColor>,
+    /// What the star shape correction did. `None` when it is off.
+    pub star_correction: Option<StarCorrectionReport>,
 }
 
 /// Result of a fast single-window preview (for instant Before/After GUI inspection).
@@ -621,6 +640,10 @@ pub struct PreviewResult {
     /// Catalog stars of the stacked frame, or why it has no plate solution. `None` when plate
     /// solving is off.
     pub star_color_refs: Option<std::result::Result<Arc<StarColorRefs>, String>>,
+    /// `stacked_image` with the star shape correction at full strength.
+    pub corrected_image: Option<LinearImage>,
+    /// What the star shape correction did. `None` when it is off.
+    pub star_correction: Option<StarCorrectionReport>,
 }
 
 /// Compute the list of `(window_start, window_end_exclusive, ref_idx_in_window)` specs for a sequence.
@@ -901,6 +924,7 @@ pub fn process_sequence_with_masters(
     let mut astro_state = AstroState::default();
     let mut plate_solutions: Vec<WindowSolve> = Vec::new();
     let mut star_colors: Vec<WindowStarColor> = Vec::new();
+    let mut correction = (cfg.star_correction_on() && !is_meteor_only).then(CorrectionRun::default);
     let mut solve_backoff = SolveBackoff::default();
     let mut prev_solve: Option<(PlateSolution, Option<f64>)> = None;
     let mut solved_optics: Option<(Option<f64>, Option<f64>)> = None;
@@ -1369,6 +1393,15 @@ pub fn process_sequence_with_masters(
                 timings.plate_solve_secs += t_ps.elapsed().as_secs_f64();
             }
 
+            // Star shape correction: on the plain stack, before any tool that cleans the noise.
+            if let Some(run) = correction.as_mut().filter(|_| !passthrough) {
+                let t_sc = Instant::now();
+                install_or_run(worker_pool.as_ref(), || {
+                    run.correct(&mut stacked, prepared_mask.as_ref(), cfg.astro.star_shape_strength)
+                });
+                timings.star_correct_secs += t_sc.elapsed().as_secs_f64();
+            }
+
             // RC Astro: on linear data, and before the star tools so that they measure the
             // cleaned picture. Meteor scan and plate solving have used the plain stack.
             if let Some(rc) = &rc_astro {
@@ -1742,6 +1775,7 @@ pub fn process_sequence_with_masters(
         gpu_fallback_warning,
         plate_solutions,
         star_colors,
+        star_correction: correction.map(CorrectionRun::report).or_else(|| cfg.star_correction_left_out()),
     })
 }
 
@@ -2074,8 +2108,21 @@ fn preview_single_window_in_current_pool(
             .map(|sol| Arc::new(StarColorRefs::new(&sol, &ps.catalog, w, h)))
             .map_err(|e| e.reason)
     });
+    // At full strength: the viewer mixes both pictures.
+    let mut correction = cfg.star_correction_on().then(CorrectionRun::default);
+    let mut corrected = None;
+    if let Some(run) = correction.as_mut().filter(|_| !passthrough) {
+        let mut img = stacked.clone();
+        run.correct(&mut img, prepared_mask.as_ref(), 1.0);
+        corrected = Some(img);
+    }
+    let star_correction = correction.map(CorrectionRun::report).or_else(|| cfg.star_correction_left_out());
+    let mut corrected_image =
+        corrected.filter(|_| star_correction.as_ref().is_some_and(|report| report.skipped.is_none()));
     if let Some(rc) = &rc_astro {
-        rc.apply(&mut stacked, prepared_mask.as_ref(), passthrough, None)?;
+        for img in [Some(&mut stacked), corrected_image.as_mut()].into_iter().flatten() {
+            rc.apply(img, prepared_mask.as_ref(), passthrough, None)?;
+        }
     }
 
     Ok(PreviewResult {
@@ -2094,6 +2141,8 @@ fn preview_single_window_in_current_pool(
         compute_backend_used: stack_info.backend_label,
         gpu_fallback_warning: stack_info.fallback_warning,
         star_color_refs,
+        corrected_image,
+        star_correction,
     })
 }
 

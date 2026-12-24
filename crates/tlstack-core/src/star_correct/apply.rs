@@ -233,8 +233,8 @@ fn ridge_fade(sky: &[bool], w: usize, h: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::super::measure::measure_stars;
-    use super::super::testsky::{draw, edge_coma, sky, Shape, TestSky, TrueStar, NOISE};
-    use super::super::{median, PartialMap};
+    use super::super::testsky::{draw, edge_coma, light, sky, Shape, TestSky, TrueStar, NOISE};
+    use super::super::PartialMap;
     use super::*;
     use crate::image_buf::SkyMask;
 
@@ -250,24 +250,6 @@ mod tests {
         let mut out = img.clone();
         apply_fixes(&mut out, &frame, map, &fixes_from_one_frame(&measure_stars(&frame, map)));
         out
-    }
-
-    /// Light of a colour between two distances from a point, without the sky around it.
-    fn light(img: &LinearImage, (x, y): (f32, f32), c: usize, from: f32, to: f32) -> f32 {
-        let (mut sum, mut n, mut rim) = (0.0, 0, Vec::new());
-        for yy in (y - 24.0) as usize..(y + 25.0) as usize {
-            for xx in (x - 24.0) as usize..(x + 25.0) as usize {
-                let v = img.data[(yy * img.width as usize + xx) * 3 + c] as f32 / 65535.0;
-                let r = (xx as f32 - x).hypot(yy as f32 - y);
-                if (from..to).contains(&r) {
-                    sum += v;
-                    n += 1;
-                } else if (16.0..23.0).contains(&r) {
-                    rim.push(v);
-                }
-            }
-        }
-        sum - n as f32 * median(&mut rim)
     }
 
     /// Lone stars in the smeared part of a sky, brighter than `least`.

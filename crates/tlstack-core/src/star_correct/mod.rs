@@ -3,20 +3,20 @@
 //! The lens draws the same star differently in each part of the frame. [`SmearMap`] holds that
 //! shape for a grid of regions, learned from the good stars of the sequence itself.
 
-// Until the pipeline uses the module.
-#![allow(dead_code)]
-
 mod apply;
 mod draw;
 mod find;
 mod map;
 mod measure;
+mod run;
 #[cfg(test)]
 mod testsky;
 
 pub use apply::{apply_fixes, blend, fixes_from_one_frame, strength, StarFix};
 pub use map::{NoMap, PartialMap, SmearMap};
 pub use measure::{measure_stars, StarMeasure};
+pub use run::{StarCorrectionReport, StarCorrector};
+pub(crate) use run::CorrectionRun;
 
 use crate::image_buf::{LinearImage, SkyMask};
 use rayon::prelude::*;

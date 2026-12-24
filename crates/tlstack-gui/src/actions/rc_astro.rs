@@ -80,6 +80,17 @@ impl TlStackApp {
         self.stacked_preview.is_some() && self.preview_rc_astro != self.rc_astro_in_use()
     }
 
+    /// Whether the star shape correction works now. BlurXTerminator does the same itself.
+    pub(crate) fn star_shape_in_use(&self) -> bool {
+        let astro = &self.cfg.astro;
+        astro.star_shape_enabled && astro.star_shape_strength > 1e-3 && !self.rc_astro_in_use().bxt_enabled
+    }
+
+    /// The stacked preview was made without the star shape correction that is on now.
+    pub(crate) fn star_shape_preview_outdated(&self) -> bool {
+        self.stacked_preview.is_some() && self.star_shape_in_use() && self.preview_star_correction.is_none()
+    }
+
     /// Tell the user when a chosen preset wants tools that the switch keeps off.
     pub(crate) fn note_rc_astro_left_out(&mut self) {
         if self.cfg.rc_astro.is_active() && !self.rc_astro_on {

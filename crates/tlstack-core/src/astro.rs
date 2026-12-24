@@ -1,5 +1,6 @@
-//! Astro stage: star shape correction, star saturation, star reduction, star
-//! colour calibration and star-protected chroma denoise. Every option is an independent ON/OFF switch.
+//! Astro stage: star saturation, star reduction, star colour calibration and star-protected
+//! chroma denoise. Every option is an independent ON/OFF switch. The settings also hold the star
+//! shape correction, which runs earlier: see [`crate::star_correct`].
 //!
 //! The stage runs on the stacked output frame, in place, before orientation. All spatial sizes
 //! go through [`ScaledRadius`], so a 1600 px proxy and a 6000 px export look the same. The
@@ -10,8 +11,7 @@ use crate::cache::{downsample_proxy, ScaledRadius, MAX_PROXY_DIM};
 use crate::calibration::fast_median;
 use crate::image_buf::{float_to_u16, LinearImage, SkyMask};
 use crate::star_color::{fit_cast, StarColorRefs};
-use crate::star_shape::correct_star_shapes;
-use crate::stars::{detect_stars, detect_stars_local_noise, Star, StarDetectConfig};
+use crate::stars::{detect_stars, Star, StarDetectConfig};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -47,12 +47,11 @@ pub struct AstroConfig {
     pub star_saturation: f32,
     /// Soft edge of the star mask, in pixels at a 1600 px short edge.
     pub star_mask_feather: f32,
-    /// Star Shape Correction: make elongated stars round.
+    /// Star Shape Correction: put the light smeared by the lens back into the star. Runs before
+    /// the astro stage.
     pub star_shape_enabled: bool,
-    /// `0.0..=1.0`: how far an elongated star is pulled towards round.
+    /// `0.0..=1.0`: mix of the plain and the corrected frame.
     pub star_shape_strength: f32,
-    /// Ellipticity (`1 - short axis / long axis`) from which a star is corrected.
-    pub star_shape_threshold: f32,
     /// Star Reduction.
     pub star_reduction_enabled: bool,
     /// `0.0..=1.0`: how far star halos are pulled in.
@@ -74,8 +73,7 @@ impl Default for AstroConfig {
             star_saturation: 1.5,
             star_mask_feather: 3.0,
             star_shape_enabled: false,
-            star_shape_strength: 0.8,
-            star_shape_threshold: 0.15,
+            star_shape_strength: 1.0,
             star_reduction_enabled: false,
             star_reduction_strength: 0.5,
             color_calibration_enabled: false,
@@ -87,10 +85,10 @@ impl Default for AstroConfig {
 }
 
 impl AstroConfig {
-    /// True when at least one option would change the image.
+    /// True when at least one option of the astro stage would change the image. The star shape
+    /// correction does not count: it is not part of the stage.
     pub fn is_active(&self) -> bool {
         (self.star_saturation_enabled && (self.star_saturation - 1.0).abs() > 1e-3)
-            || (self.star_shape_enabled && self.star_shape_strength > 1e-3)
             || (self.star_reduction_enabled && self.star_reduction_strength > 1e-3)
             || self.color_calibration_enabled
             || (self.chroma_denoise_enabled && self.chroma_denoise_strength > 1e-3)
@@ -101,7 +99,7 @@ impl AstroConfig {
         self.color_calibration_enabled && self.star_color_mode == StarColorMode::Photometric
     }
 
-    /// Stable key for proxy caching (`f32` fields hashed by bit pattern).
+    /// Stable key of the astro stage for proxy caching (`f32` fields hashed by bit pattern).
     pub fn cache_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -114,9 +112,6 @@ impl AstroConfig {
             self.color_calibration_enabled,
             self.chroma_denoise_enabled,
             self.chroma_denoise_strength.to_bits(),
-            self.star_shape_enabled,
-            self.star_shape_strength.to_bits(),
-            self.star_shape_threshold.to_bits(),
             self.star_color_mode,
         )
             .hash(&mut h);
@@ -366,28 +361,13 @@ pub(crate) fn sample_bilinear(img: &LinearImage, x: f32, y: f32) -> [f32; 3] {
 /// accepts compact peaks, and at full resolution a bright star is wider than it allows. It
 /// also means the preview proxy and the export pick the same stars.
 pub(crate) fn detect_astro_stars(img: &LinearImage, mask: Option<&SkyMask>) -> Vec<AstroStar> {
-    detect_on_proxy(img, mask, 20_000, detect_stars)
-}
-
-/// Stars for the shape correction: also the faint, smeared ones in the corners, which the
-/// frame-wide noise of [`detect_astro_stars`] hides.
-pub(crate) fn detect_shape_stars(img: &LinearImage, mask: Option<&SkyMask>) -> Vec<AstroStar> {
-    detect_on_proxy(img, mask, 60_000, detect_stars_local_noise)
-}
-
-fn detect_on_proxy(
-    img: &LinearImage,
-    mask: Option<&SkyMask>,
-    max_stars: usize,
-    detect: fn(&LinearImage, Option<&SkyMask>, &StarDetectConfig) -> Vec<Star>,
-) -> Vec<AstroStar> {
     let cfg = StarDetectConfig {
         threshold_sigma: 5.0,
-        max_stars,
+        max_stars: 20_000,
         min_mask_alpha: 0.7,
     };
     if img.width.max(img.height) <= MAX_PROXY_DIM {
-        return detect(img, mask, &cfg)
+        return detect_stars(img, mask, &cfg)
             .into_iter()
             .map(|star| AstroStar { star, search: 0 })
             .collect();
@@ -396,7 +376,7 @@ fn detect_on_proxy(
     let sx = img.width as f32 / proxy.width as f32;
     let sy = img.height as f32 / proxy.height as f32;
     let search = sx.max(sy).ceil() as i32 + 1;
-    detect(&proxy, mask, &cfg)
+    detect_stars(&proxy, mask, &cfg)
         .into_iter()
         .map(|mut star| {
             star.x = (star.x + 0.5) * sx - 0.5;
@@ -462,24 +442,6 @@ pub fn apply_astro_with_refs(
     if cfg.chroma_denoise_enabled && cfg.chroma_denoise_strength > 1e-3 {
         let protect = build_star_mask(img, &shapes, cfg.star_mask_feather);
         chroma_denoise(img, &protect, cfg.chroma_denoise_strength.clamp(0.0, 1.0));
-    }
-    // Shape first: star reduction and saturation then work on stars that are already round.
-    let mut shapes = shapes;
-    if cfg.star_shape_enabled && cfg.star_shape_strength > 1e-3 {
-        let shape_stars = detect_shape_stars(img, mask);
-        let measured = measure_stars(img, &shape_stars, rmax);
-        let corrected = correct_star_shapes(
-            img,
-            &shape_stars,
-            &measured,
-            rmax,
-            cfg.star_shape_strength,
-            cfg.star_shape_threshold,
-        );
-        if corrected > 0 && cfg.star_reduction_enabled {
-            // Widths changed: measure again for the reduction that follows.
-            shapes = measure_stars(img, &stars, rmax);
-        }
     }
     if cfg.star_reduction_enabled && cfg.star_reduction_strength > 1e-3 {
         reduce_stars(img, &stars, &shapes, rmax, cfg.star_reduction_strength.clamp(0.0, 1.0));

@@ -149,8 +149,9 @@ pub(crate) struct QueueSummary {
     pub(crate) peak_rss_mb: Option<f64>,
     /// Jobs left out because they did not fit in memory: one line each.
     pub(crate) skipped: Vec<String>,
-    /// Single images whose reference frame had too few stars to align the others: one line each.
-    pub(crate) unaligned: Vec<String>,
+    /// Single images whose reference frame had too few stars to align the others, and jobs whose
+    /// star shapes could not be corrected: one line each.
+    pub(crate) remarks: Vec<String>,
 }
 
 /// A single image stack that needs more memory than is free.

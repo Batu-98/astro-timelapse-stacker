@@ -168,6 +168,7 @@ impl TlStackApp {
                         }
                         if has_stack && icon_button(ui, ph::ERASER, "Clear stacked preview", false).clicked() {
                             self.stacked_preview = None;
+                            self.corrected_preview = None;
                             self.stacked_tex = None;
                             self.preview_stars.clear();
                             self.view_mode = PreviewViewMode::Original;

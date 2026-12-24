@@ -28,7 +28,7 @@ pub(crate) use tlstack_core::{
     PresetStackMode, PreviewResult, ProcessMemoryMb, ProgressUpdate, RunReport, SkyMask,
     available_memory_bytes, fits_in_memory, fits_on_disk, free_disk_bytes, single_image_disk_bytes,
     single_image_required_bytes, TlError,
-    StackConfig, StackPreset, StageCache, StageId, Star, StarColorMode, StarColorRefs, VideoAspect, VideoCodec, VideoFitMode,
+    StackConfig, StackPreset, StageCache, StageId, Star, StarColorMode, StarColorRefs, StarCorrectionReport, VideoAspect, VideoCodec, VideoFitMode,
     VideoQuality, VideoResolution, WatermarkAnchor,
     WatermarkConfig, WatermarkPreset,
 };

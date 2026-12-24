@@ -58,7 +58,7 @@ impl TlStackApp {
             );
         }
         toggle_row(ui, "Star shape correction", &mut self.cfg.astro.star_shape_enabled).on_hover_text(
-            "Makes stars drawn out by tracking drift, wind or lens coma round again. Only stars that are clearly elongated are changed, only inside their own outline, and close double stars are left alone",
+            "Puts the light that the lens smears towards the edges and corners back into the star. Stars that are drawn out equally over the whole frame, as by a tracking error, are not changed",
         );
         if self.cfg.astro.star_shape_enabled {
             slider_row(
@@ -67,21 +67,22 @@ impl TlStackApp {
                 &mut self.cfg.astro.star_shape_strength,
                 0.0..=1.0,
                 "",
-                Some("How far an elongated star is pulled towards round: 1 = fully round"),
+                Some("Mixes the original (0) and the corrected stars (1)"),
             );
-            slider_row(
-                ui,
-                "Elongation threshold",
-                &mut self.cfg.astro.star_shape_threshold,
-                0.05..=0.6,
-                "",
-                Some("How elongated a star must be before it is corrected: 0 = round, 0.5 = twice as long as wide. Lower corrects more stars"),
-            );
-            info_box(
-                ui,
-                ph::INFO,
-                "Stars only a pixel or two wide cannot be measured and are skipped, so the small preview shows less of this than the full-size export.",
-            );
+            let skipped = self.preview_star_correction.as_ref().filter(|s| s.skipped.is_some());
+            if self.rc_astro_in_use().bxt_enabled {
+                info_box(ui, ph::INFO, "Star shape correction is skipped: BlurXTerminator already corrects star shapes.");
+            } else if self.star_shape_preview_outdated() {
+                info_box(ui, ph::INFO, "Run Preview Window again to see the corrected stars.");
+            } else if let Some(report) = skipped.filter(|_| self.stacked_preview.is_some()) {
+                info_box(ui, ph::WARNING, report.to_string());
+            } else {
+                info_box(
+                    ui,
+                    ph::INFO,
+                    "Learns the lens smear from this sequence first (adds a short step at the start). The preview has only one stack, so it corrects fewer faint stars than the export.",
+                );
+            }
         }
         toggle_row(ui, "Star reduction", &mut self.cfg.astro.star_reduction_enabled)
             .on_hover_text("Pulls star halos in towards the core; cores keep their brightness and no dark ring is created");
@@ -133,7 +134,7 @@ impl TlStackApp {
         if self.cfg.astro != before {
             self.schedule_preview_refresh();
         }
-        if self.cfg.astro.is_active() && self.stacked_preview.is_none() {
+        if (self.cfg.astro.is_active() || self.star_shape_in_use()) && self.stacked_preview.is_none() {
             ui.add_space(4.0);
             info_box(ui, ph::INFO, "Run Preview Window to see these on the stacked frame.");
         }

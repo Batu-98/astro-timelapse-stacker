@@ -151,12 +151,12 @@ struct DevelopArgs {
     #[arg(long)]
     save_sidecar: bool,
 
-    /// Enable star shape correction (round elongated stars) with this strength 0.0..1.0
+    /// Put the light smeared by the lens back into the stars, with this strength 0.0..1.0
     #[arg(long)]
     star_shape: Option<f32>,
 
-    /// Ellipticity (1 - short/long axis) from which a star is corrected, 0.05..0.6 [default: 0.15]
-    #[arg(long)]
+    /// Without effect since the star shape correction learns the smear itself
+    #[arg(long, hide = true)]
     star_shape_threshold: Option<f32>,
 }
 
@@ -1417,8 +1417,8 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 active_preset.astro.star_shape_enabled = true;
                 active_preset.astro.star_shape_strength = v.clamp(0.0, 1.0);
             }
-            if let Some(v) = dev.star_shape_threshold {
-                active_preset.astro.star_shape_threshold = v.clamp(0.05, 0.6);
+            if dev.star_shape_threshold.is_some() {
+                eprintln!("Warning: --star-shape-threshold no longer does anything; the correction finds smeared stars itself.");
             }
             if let Some(v) = star_reduction {
                 active_preset.astro.star_reduction_enabled = true;
@@ -1687,6 +1687,9 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     t.flicker_measure_secs, t.astro_secs
                 );
             }
+            if t.star_correct_secs > 0.0 {
+                println!("         star shapes={:.2}s", t.star_correct_secs);
+            }
             if t.rc_astro_secs > 0.0 {
                 println!("         RC Astro={:.2}s", t.rc_astro_secs);
             }
@@ -1735,6 +1738,11 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     report.alignment_failures
                 );
             }
+            match &report.star_correction {
+                Some(stars) if stars.skipped.is_some() => eprintln!("Warning: {stars}"),
+                Some(stars) => println!("{stars}"),
+                None => {}
+            }
             if photometric {
                 println!("{}", format_star_colors(&report.star_colors));
             }
@@ -1776,6 +1784,15 @@ mod tests {
             Commands::Stack { rc, .. } => Ok(rc),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn the_old_star_shape_threshold_is_accepted_but_hidden() {
+        use clap::CommandFactory;
+        let args = ["tlstack", "stack", "-i", "in", "-o", "out", "--star-shape", "0.7", "--star-shape-threshold", "0.2"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        let help = Cli::command().find_subcommand_mut("stack").unwrap().render_long_help().to_string();
+        assert!(help.contains("--star-shape ") && !help.contains("--star-shape-threshold"));
     }
 
     #[test]

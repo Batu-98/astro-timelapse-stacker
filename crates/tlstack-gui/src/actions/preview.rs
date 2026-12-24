@@ -1,6 +1,7 @@
 //! Preview images: proxies, the astro / develop / mask stages, textures.
 
 use crate::prelude::*;
+use tlstack_core::star_correct::blend;
 
 impl TlStackApp {
     /// Schedule a debounced (~180 ms) proxy preview refresh when `Auto` is enabled,
@@ -76,17 +77,21 @@ impl TlStackApp {
             .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky)
     }
 
+    /// The stack `stk` as shown: with the star corrected picture mixed in by strength.
+    fn stacked_source<'a>(&'a self, stk: &'a LinearImage) -> StackedSource<'a> {
+        StackedSource::new(stk, self.corrected_preview.as_deref(), self.star_mix(), self.stacked_preview_gen)
+    }
+
+    fn star_mix(&self) -> f32 {
+        if self.star_shape_in_use() { self.cfg.astro.star_shape_strength.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
     /// Oriented proxy of the stacked frame `stk`, with the astro stage applied when it is on.
     pub(super) fn stacked_proxy_with_astro(&mut self, stk: &LinearImage, max_dim: u32) -> Arc<LinearImage> {
+        let mix = self.star_mix();
+        let source = StackedSource::new(stk, self.corrected_preview.as_deref(), mix, self.stacked_preview_gen);
         if !self.cfg.astro.is_active() {
-            return oriented_proxy(
-                &mut self.stage_cache,
-                StageId::StackedProxy,
-                self.stacked_preview_gen,
-                max_dim,
-                self.cfg.orientation,
-                stk,
-            );
+            return source.proxy(&mut self.stage_cache, max_dim, self.cfg.orientation);
         }
         // Hashing a full-resolution mask is too slow to repeat on every slider step.
         if self.mask_tex_dirty {
@@ -114,10 +119,9 @@ impl TlStackApp {
         };
         astro_oriented_proxy(
             &mut self.stage_cache,
-            self.stacked_preview_gen,
             max_dim,
             self.cfg.orientation,
-            stk,
+            &source,
             (&self.cfg.astro, mask, mask_key, refs),
             &self.compute,
         )
@@ -275,19 +279,10 @@ impl TlStackApp {
         max_tex_side: u32,
         wm_loaded: Option<&LoadedWatermark>,
     ) -> (u32, u32, Vec<u8>) {
-        if !self.cfg.astro.is_active() {
-            return self.build_preview_rgb(
-                StageId::StackedProxy,
-                self.stacked_preview_gen,
-                source,
-                max_tex_side,
-                wm_loaded,
-            );
-        }
         let wm_cfg = self.cfg.watermark.clone();
         let (w, h, mut rgb) = if self.preview_full_res {
             // Full-resolution Refresh: nothing full-size enters the StageCache.
-            let mut img = source.clone();
+            let mut img = self.stacked_source(source).full_size();
             let astro = self.cfg.astro;
             let mask = self.astro_mask();
             let refs = self.color_refs();
@@ -305,7 +300,7 @@ impl TlStackApp {
             let proxy = self.stacked_proxy_with_astro(source, max_dim);
             let key = hash_stage_key(&(
                 StageId::AstroProxy,
-                self.stacked_preview_gen,
+                self.stacked_source(source).key,
                 max_dim,
                 self.cfg.orientation,
                 self.cfg.astro.cache_key(),
@@ -448,6 +443,46 @@ impl TlStackApp {
     }
 }
 
+/// What the stacked preview shows before the astro stage.
+pub(super) struct StackedSource<'a> {
+    plain: &'a LinearImage,
+    /// The star corrected version and its share.
+    corrected: Option<(&'a LinearImage, f32)>,
+    /// Identifies the stack.
+    gen: u64,
+    /// Identifies the stack together with the share of the correction.
+    key: u64,
+}
+
+impl<'a> StackedSource<'a> {
+    fn new(plain: &'a LinearImage, corrected: Option<&'a LinearImage>, mix: f32, gen: u64) -> Self {
+        let corrected = corrected.filter(|_| mix > 0.0).map(|img| (img, mix));
+        let key = if corrected.is_some() { hash_stage_key(&(gen, mix.to_bits())) } else { gen };
+        StackedSource { plain, corrected, gen, key }
+    }
+
+    fn full_size(&self) -> LinearImage {
+        match self.corrected {
+            Some((img, mix)) => blend(self.plain, img, mix),
+            None => self.plain.clone(),
+        }
+    }
+
+    /// Both reduced pictures stay in the cache, so moving the strength only mixes them again.
+    fn proxy(&self, cache: &mut StageCache, max_dim: u32, orient: Orientation) -> Arc<LinearImage> {
+        let stage = StageId::StackedProxy;
+        let Some((corrected, mix)) = self.corrected else {
+            return oriented_proxy(cache, stage, self.gen, max_dim, orient, self.plain);
+        };
+        oriented_from(cache, stage, self.key, max_dim, orient, |cache| {
+            let mut reduced =
+                |key, img: &LinearImage| oriented_proxy(cache, stage, key, max_dim, Orientation::IDENTITY, img);
+            let plain = reduced(self.gen, self.plain);
+            blend(&plain, &reduced(hash_stage_key(&(self.gen, "corrected")), corrected), mix)
+        })
+    }
+}
+
 /// Downsampled + oriented proxy of `source`, served from `cache` when possible.
 ///
 /// `image_gen` identifies the pixels in `source` (it changes whenever the owning slot is
@@ -461,12 +496,24 @@ pub(super) fn oriented_proxy(
     orient: Orientation,
     source: &LinearImage,
 ) -> Arc<LinearImage> {
+    oriented_from(cache, stage, image_gen, max_dim, orient, |_| downsample_proxy(source, max_dim))
+}
+
+/// [`oriented_proxy`] of any picture: `reduce` makes the reduced one when the cache has none.
+fn oriented_from(
+    cache: &mut StageCache,
+    stage: StageId,
+    image_gen: u64,
+    max_dim: u32,
+    orient: Orientation,
+    reduce: impl FnOnce(&mut StageCache) -> LinearImage,
+) -> Arc<LinearImage> {
     let base_key = hash_stage_key(&(stage, image_gen, max_dim));
     if orient.is_identity() {
         if let Some(hit) = cache.get(stage, base_key) {
             return hit;
         }
-        let ds = Arc::new(downsample_proxy(source, max_dim));
+        let ds = Arc::new(reduce(cache));
         cache.insert(stage, base_key, Arc::clone(&ds));
         return ds;
     }
@@ -477,7 +524,7 @@ pub(super) fn oriented_proxy(
     let base_proxy = if let Some(hit) = cache.get(stage, base_key) {
         hit
     } else {
-        let ds = Arc::new(downsample_proxy(source, max_dim));
+        let ds = Arc::new(reduce(cache));
         cache.insert(stage, base_key, Arc::clone(&ds));
         ds
     };
@@ -493,14 +540,13 @@ pub(super) fn oriented_proxy(
 /// and only an astro control (or the mask) recomputes it.
 pub(super) fn astro_oriented_proxy(
     cache: &mut StageCache,
-    image_gen: u64,
     max_dim: u32,
     orient: Orientation,
-    source: &LinearImage,
+    source: &StackedSource<'_>,
     (astro, mask, mask_key, refs): (&AstroConfig, Option<&SkyMask>, Option<u64>, Option<&StarColorRefs>),
     compute: &ComputeSettings,
 ) -> Arc<LinearImage> {
-    let astro_key = hash_stage_key(&(StageId::AstroProxy, image_gen, max_dim, astro.cache_key(), mask_key));
+    let astro_key = hash_stage_key(&(StageId::AstroProxy, source.key, max_dim, astro.cache_key(), mask_key));
     let oriented_key = hash_stage_key(&(astro_key, orient));
     if !orient.is_identity() {
         if let Some(hit) = cache.get(StageId::OrientedProxy, oriented_key) {
@@ -510,14 +556,7 @@ pub(super) fn astro_oriented_proxy(
     let processed = if let Some(hit) = cache.get(StageId::AstroProxy, astro_key) {
         hit
     } else {
-        let base = oriented_proxy(
-            cache,
-            StageId::StackedProxy,
-            image_gen,
-            max_dim,
-            Orientation::IDENTITY,
-            source,
-        );
+        let base = source.proxy(cache, max_dim, Orientation::IDENTITY);
         let mut img = (*base).clone();
         compute.run_in_pool(|| apply_astro_with_refs(&mut img, mask, astro, &mut AstroState::default(), refs));
         let img = Arc::new(img);

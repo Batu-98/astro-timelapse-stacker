@@ -35,7 +35,6 @@ pub mod stack;
 pub mod star_color;
 pub mod star_correct;
 pub mod star_patterns;
-pub mod star_shape;
 pub mod stars;
 pub mod synthetic;
 pub mod sysinfo;
@@ -66,7 +65,7 @@ pub use develop::{
 };
 pub use error::{Result, TlError};
 pub use star_color::StarColorRefs;
-pub use star_shape::mean_star_ellipticity;
+pub use star_correct::StarCorrectionReport;
 pub use masks::{
     apply_masks, BrushMask, LocalAdjust, MaskLayer, MaskPlanes, MaskShape, MaskStack, RadialMask,
 };

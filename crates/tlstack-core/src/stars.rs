@@ -42,25 +42,6 @@ pub fn detect_stars(
     mask: Option<&SkyMask>,
     cfg: &StarDetectConfig,
 ) -> Vec<Star> {
-    detect(image, mask, cfg, false)
-}
-
-/// [`detect_stars`] with the noise of each part of the picture where that is lower than the
-/// noise of the whole. Milky Way grain then no longer hides faint stars in calm corners.
-pub(crate) fn detect_stars_local_noise(
-    image: &LinearImage,
-    mask: Option<&SkyMask>,
-    cfg: &StarDetectConfig,
-) -> Vec<Star> {
-    detect(image, mask, cfg, true)
-}
-
-fn detect(
-    image: &LinearImage,
-    mask: Option<&SkyMask>,
-    cfg: &StarDetectConfig,
-    local_noise: bool,
-) -> Vec<Star> {
     let w = image.width as usize;
     let h = image.height as usize;
     if w < 16 || h < 16 {
@@ -127,7 +108,7 @@ fn detect(
             }
         });
 
-    let sample_grid = |grid: &[f32], x: usize, y: usize| -> f32 {
+    let sample_bg = |x: usize, y: usize| -> f32 {
         let fx = (x as f32 + 0.5) / (cell as f32) - 0.5;
         let fy = (y as f32 + 0.5) / (cell as f32) - 0.5;
         let x0 = (fx.floor().max(0.0) as usize).min(gx - 1);
@@ -136,10 +117,10 @@ fn detect(
         let y1 = (y0 + 1).min(gy - 1);
         let wx = (fx - x0 as f32).clamp(0.0, 1.0);
         let wy = (fy - y0 as f32).clamp(0.0, 1.0);
-        let v00 = grid[y0 * gx + x0];
-        let v10 = grid[y0 * gx + x1];
-        let v01 = grid[y1 * gx + x0];
-        let v11 = grid[y1 * gx + x1];
+        let v00 = bg_grid[y0 * gx + x0];
+        let v10 = bg_grid[y0 * gx + x1];
+        let v01 = bg_grid[y1 * gx + x0];
+        let v11 = bg_grid[y1 * gx + x1];
         let top = v00 + (v10 - v00) * wx;
         let bot = v01 + (v11 - v01) * wx;
         top + (bot - top) * wy
@@ -148,7 +129,7 @@ fn detect(
     // 3. Subtract local background in-place to avoid a duplicate full-frame f32 allocation
     luma.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, pixel) in row.iter_mut().enumerate().take(w) {
-            *pixel -= sample_grid(&bg_grid, x, y);
+            *pixel -= sample_bg(x, y);
         }
     });
     let sub = luma;
@@ -173,31 +154,6 @@ fn detect(
     let sigma = (1.4826 * mad).max(1e-5);
     let threshold = (cfg.threshold_sigma * sigma).max(3e-4);
 
-    // Noise of each background cell, never above that of the whole picture.
-    let noise_grid: Option<Vec<f32>> = local_noise.then(|| {
-        (0..gx * gy)
-            .into_par_iter()
-            .map(|ci| {
-                let (x0, y0) = ((ci % gx) * cell, (ci / gx) * cell);
-                let mut samples = Vec::with_capacity(cell * cell / 2);
-                for y in y0..(y0 + cell).min(h) {
-                    // Every second pixel, like a chessboard.
-                    for x in (x0 + y % 2..(x0 + cell).min(w)).step_by(2) {
-                        if mask.is_none_or(|m| m.alpha[y * w + x] >= cfg.min_mask_alpha) {
-                            samples.push(sub[y * w + x]);
-                        }
-                    }
-                }
-                if samples.len() < 64 {
-                    return sigma;
-                }
-                let med = fast_median(&mut samples);
-                samples.iter_mut().for_each(|v| *v = (*v - med).abs());
-                (1.4826 * fast_median(&mut samples)).clamp(1e-5, sigma)
-            })
-            .collect()
-    });
-
     // 5. Parallel row-wise local maxima detection + hot-pixel/blob rejection + sub-pixel centroid
     let margin = 5usize;
     let candidates: Vec<Star> = (margin..(h - margin))
@@ -212,15 +168,6 @@ fn detect(
                     }
                 }
                 let peak = sub[idx];
-                let (sigma, threshold) = match &noise_grid {
-                    // Most pixels are below every possible threshold.
-                    Some(_) if peak < 3e-4 => continue,
-                    Some(grid) => {
-                        let s = sample_grid(grid, x, y);
-                        (s, (cfg.threshold_sigma * s).max(3e-4))
-                    }
-                    None => (sigma, threshold),
-                };
                 if peak < threshold {
                     continue;
                 }

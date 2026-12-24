@@ -166,6 +166,8 @@ impl TlStackApp {
                     self.current_image = Some(res.reference_image);
                     self.current_image_gen = self.current_image_gen.wrapping_add(1);
                     self.stacked_preview = Some(res.stacked_image);
+                    self.corrected_preview = res.corrected_image.map(Arc::new);
+                    self.preview_star_correction = res.star_correction;
                     self.preview_rc_astro = self.preview_rc_astro_pending;
                     self.star_color_refs = res.star_color_refs;
                     self.stacked_preview_gen = self.stacked_preview_gen.wrapping_add(1);
@@ -330,6 +332,11 @@ impl TlStackApp {
                         actions.push(ToastAction::NewSession);
                         self.status_line.clear();
                         self.notify_with(kind, summary, actions);
+                        // With BlurXTerminator on, the panel already says that this tool is left out.
+                        if let Some(stars) = report.star_correction.filter(|_| !self.rc_astro_in_use().bxt_enabled) {
+                            let kind = if stars.skipped.is_some() { ToastKind::Warning } else { ToastKind::Info };
+                            self.notify(kind, stars.to_string());
+                        }
                         if let Some(warn) = report.gpu_fallback_warning {
                             self.notify(ToastKind::Warning, warn);
                         }
@@ -406,7 +413,7 @@ impl TlStackApp {
                         String::new()
                     };
                     let notes: String = (sum.skipped.iter().map(|s| format!("\nNot run: {s}")))
-                        .chain(sum.unaligned.iter().map(|s| format!("\nCheck {s}")))
+                        .chain(sum.remarks.iter().map(|s| format!("\nCheck {s}")))
                         .collect();
                     let summary = format!(
                         "Queue done! {} job(s), {} frames in {:.2}s ({:.2} fps{}){}{}{notes}",
