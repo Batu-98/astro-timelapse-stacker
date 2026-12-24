@@ -33,6 +33,7 @@ pub mod single_image;
 mod single_stack;
 pub mod stack;
 pub mod star_color;
+pub mod star_correct;
 pub mod star_patterns;
 pub mod star_shape;
 pub mod stars;
