@@ -6,11 +6,17 @@
 // Until the pipeline uses the module.
 #![allow(dead_code)]
 
+mod apply;
+mod draw;
+mod find;
 mod map;
+mod measure;
 #[cfg(test)]
 mod testsky;
 
+pub use apply::{apply_fixes, blend, fixes_from_one_frame, strength, StarFix};
 pub use map::{NoMap, PartialMap, SmearMap};
+pub use measure::{measure_stars, StarMeasure};
 
 use crate::image_buf::{LinearImage, SkyMask};
 use rayon::prelude::*;
@@ -21,6 +27,8 @@ use std::sync::OnceLock;
 pub(crate) const R: usize = 22;
 pub(crate) const N: usize = 2 * R + 1;
 pub(crate) const AREA: usize = N * N;
+/// The core of a star reaches this far, the wings start here.
+pub(crate) const CORE_R: f32 = 4.0;
 /// Width of a cell of the background and noise mesh.
 const CELL: usize = 48;
 /// Brightness from which a pixel may be clipped.

@@ -1,0 +1,303 @@
+//! Measures the light of every star, core and wings apart, in each colour.
+
+use super::draw::drawn_value;
+use super::find::{draw_found, find_stars, subtract, Filters, Found};
+use super::map::SmearMap;
+use super::{cut, radii, smooth, SkyFrame, AREA, CORE_R, N, R};
+use crate::kdtree::KdTree;
+use nalgebra::{Matrix2, Matrix3, Vector2, Vector3};
+use rayon::prelude::*;
+
+/// Stars with less smear are left alone, so their wings need not be measured.
+const LEAST_SMEAR: f32 = 0.10;
+
+/// One star on one stack.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StarMeasure {
+    pub x: f32,
+    pub y: f32,
+    /// Light in luminance.
+    pub flux: f32,
+    pub snr: f32,
+    /// Share of its light that the lens smears here.
+    pub smear: f32,
+    /// Its own peak against the light of other stars at the same place.
+    pub near: f32,
+    /// 0 for a star that is not clipped, 1 for one that is, between when it is close to that.
+    pub clip: f32,
+    /// How many times the shape of the map it holds: core and wings for red, green and blue.
+    pub amps: [[f32; 2]; 3],
+}
+
+/// Find and measure all stars, the brightest first.
+pub fn measure_stars(frame: &SkyFrame, map: &SmearMap) -> Vec<StarMeasure> {
+    let size = (frame.w, frame.h);
+    let (found, noise) = find_stars(frame, map);
+    let pixel = |s: &Found| {
+        ((s.x.round().max(0.0) as usize).min(size.0 - 1), (s.y.round().max(0.0) as usize).min(size.1 - 1))
+    };
+    let mut stars: Vec<(Found, f32)> = found
+        .into_iter()
+        .map(|s| {
+            let (x, y) = pixel(&s);
+            (s, s.flux / noise.at(x, y).max(1e-9))
+        })
+        .collect();
+    stars.sort_by(|(a, _), (b, _)| b.flux.total_cmp(&a.flux).then(a.y.total_cmp(&b.y)).then(a.x.total_cmp(&b.x)));
+    drop_wing_pieces(&mut stars, map);
+    let found: Vec<Found> = stars.iter().map(|(s, _)| *s).collect();
+
+    let model = draw_found(size, map, 0, &found);
+    let mut out: Vec<StarMeasure> = stars
+        .par_iter()
+        .map(|(s, snr)| {
+            let (px, py) = pixel(s);
+            let mut shape = [0.0; AREA];
+            map.shape_at(s.x, s.y, 0, &mut shape);
+            let own = s.flux * drawn_value(&shape, (s.x, s.y), (px, py));
+            let others = model[py * frame.w + px] - own;
+            let peak = (py.saturating_sub(2)..(py + 3).min(frame.h))
+                .flat_map(|y| (px.saturating_sub(2)..(px + 3).min(frame.w)).map(move |x| y * frame.w + x))
+                .map(|i| frame.peak(i))
+                .fold(0.0, f32::max);
+            StarMeasure {
+                x: s.x,
+                y: s.y,
+                flux: s.flux,
+                snr: *snr,
+                smear: map.smear_at(s.x, s.y),
+                near: own / others.max(1e-3 * own).max(1e-9),
+                clip: smooth(0.75, 0.95, peak),
+                amps: [[0.0; 2]; 3],
+            }
+        })
+        .collect();
+    for c in 0..3 {
+        let amps = measure_colour(frame, map, c, &out);
+        out.iter_mut().zip(amps).for_each(|(s, a)| s.amps[c] = a);
+    }
+    out
+}
+
+/// Take out faint "stars" that are pieces of the wings of a very bright one.
+fn drop_wing_pieces(stars: &mut Vec<(Found, f32)>, map: &SmearMap) {
+    let tree = KdTree::new(stars.iter().map(|(s, _)| [s.x as f64, s.y as f64]).collect());
+    let mut keep = vec![true; stars.len()];
+    let mut shape = [0.0; AREA];
+    for (bright, _) in stars.iter().filter(|(_, snr)| *snr > 600.0) {
+        map.shape_at(bright.x, bright.y, 0, &mut shape);
+        let top = shape.iter().copied().fold(0.0, f32::max);
+        for j in tree.within(&[bright.x as f64, bright.y as f64], 20.0) {
+            let faint = stars[j].0;
+            if faint.flux >= bright.flux / 8.0 {
+                continue;
+            }
+            let (dx, dy) = ((faint.x - bright.x).round() as isize, (faint.y - bright.y).round() as isize);
+            let wing = (-2..=2)
+                .flat_map(|j| (-2..=2).map(move |i| (dx + i + R as isize, dy + j + R as isize)))
+                .filter(|(x, y)| (0..N as isize).contains(x) && (0..N as isize).contains(y))
+                .map(|(x, y)| shape[y as usize * N + x as usize])
+                .fold(0.0, f32::max);
+            if bright.flux * wing > 0.3 * faint.flux * top {
+                keep[j] = false;
+            }
+        }
+    }
+    let mut kept = keep.iter();
+    stars.retain(|_| *kept.next().expect("one flag per star"));
+}
+
+fn measure_colour(frame: &SkyFrame, map: &SmearMap, c: usize, stars: &[StarMeasure]) -> Vec<[f32; 2]> {
+    let size = (frame.w, frame.h);
+    let mut plane = vec![0.0f32; frame.w * frame.h];
+    plane.par_chunks_mut(frame.w).enumerate().for_each(|(y, line)| {
+        frame.level[c].row(y, line);
+        let row = y * frame.w;
+        for (x, v) in line.iter_mut().enumerate() {
+            *v = if frame.sky[row + x] { frame.rgb[c][row + x] - *v } else { 0.0 };
+        }
+    });
+    let filters = Filters::new(map, c + 1);
+    let mut light: Vec<Found> = stars.iter().map(|s| Found { x: s.x, y: s.y, flux: 0.0 }).collect();
+    let mut rest = plane.clone();
+    for step in [1.0, 0.8, 0.8] {
+        light.par_iter_mut().for_each(|s| s.flux = (s.flux + step * filters.sample(&rest, size, s.x, s.y)).max(0.0));
+        rest = subtract(frame, &plane, &draw_found(size, map, c + 1, &light));
+    }
+    stars
+        .par_iter()
+        .zip(&light)
+        .map(|(star, light)| {
+            let sure = smooth(30.0, 60.0, star.snr);
+            if sure <= 0.0 || star.smear <= LEAST_SMEAR {
+                return [light.flux; 2];
+            }
+            // The star alone: what is left without any star, plus its own light.
+            let (mut shape, mut alone) = ([0.0; AREA], [0.0; AREA]);
+            map.shape_at(star.x, star.y, c + 1, &mut shape);
+            cut(&rest, size, star.x, star.y, &mut alone);
+            alone.iter_mut().zip(&shape).for_each(|(a, p)| *a += light.flux * p);
+            let mut fit = [0.0f32; 2];
+            if star.clip < 1.0 {
+                let [core, wings] = fit_core_and_wings(&shape, &alone);
+                let core = core.max(0.0);
+                fit = [core, wings.clamp(0.4 * core, 1.8 * core)].map(|v| (1.0 - star.clip) * v);
+            }
+            if star.clip > 0.0 {
+                let wings = fit_wings(frame, star, &shape, &alone).max(0.0);
+                fit = fit.map(|v| v + star.clip * wings);
+            }
+            fit.map(|v| (1.0 - sure) * light.flux + sure * v)
+        })
+        .collect()
+}
+
+/// Least squares: how much of the core and of the wings of `shape` is in `star`, on a level
+/// background.
+fn fit_core_and_wings(shape: &[f32; AREA], star: &[f32; AREA]) -> [f32; 2] {
+    let (mut m, mut v) = (Matrix3::<f64>::zeros(), Vector3::<f64>::zeros());
+    for (i, r) in radii().iter().enumerate().filter(|(_, r)| **r < (R - 2) as f32) {
+        let p = shape[i] as f64;
+        let row = if *r < CORE_R { Vector3::new(p, 0.0, 1.0) } else { Vector3::new(0.0, p, 1.0) };
+        m += row * row.transpose();
+        v += row * star[i] as f64;
+    }
+    m.lu().solve(&v).map_or([0.0; 2], |s| [s[0] as f32, s[1] as f32])
+}
+
+/// The amount of `shape` in the wings of `star` alone, without clipped pixels.
+fn fit_wings(frame: &SkyFrame, at: &StarMeasure, shape: &[f32; AREA], star: &[f32; AREA]) -> f32 {
+    let (mut m, mut v) = (Matrix2::<f64>::zeros(), Vector2::<f64>::zeros());
+    for i in (0..AREA).filter(|i| (CORE_R..(R - 2) as f32).contains(&radii()[*i])) {
+        let x = at.x + (i % N) as f32 - R as f32;
+        let y = at.y + (i / N) as f32 - R as f32;
+        if x < 0.0 || y < 0.0 || x > (frame.w - 1) as f32 || y > (frame.h - 1) as f32 {
+            continue;
+        }
+        if frame.clipped_near(x.round() as usize, y.round() as usize, 2) {
+            continue;
+        }
+        let row = Vector2::new(shape[i] as f64, 1.0);
+        m += row * row.transpose();
+        v += row * star[i] as f64;
+    }
+    m.lu().solve(&v).map_or(0.0, |s| s[0] as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testsky::{draw, side_coma, sky, TestSky, TrueStar, NOISE};
+    use super::super::PartialMap;
+    use super::*;
+    use crate::image_buf::LinearImage;
+
+    const W: u32 = 1344;
+    const H: u32 = 1008;
+
+    fn learned(img: &LinearImage) -> (SkyFrame, SmearMap) {
+        let frame = SkyFrame::new(img, None);
+        let map = SmearMap::merge(&[PartialMap::learn(&frame)]).unwrap();
+        (frame, map)
+    }
+
+    /// Signal to noise of a true star, for a filter of its own shape.
+    fn true_snr(s: &TrueStar) -> f32 {
+        let p = side_coma(s.x / W as f32, 0.0).raster(0.0, 0.0);
+        let near: Vec<f32> = p.iter().zip(radii()).filter(|(_, r)| **r < 9.0).map(|(v, _)| *v).collect();
+        let mean = near.iter().sum::<f32>() / near.len() as f32;
+        // The noise of three colours mixed to luminance.
+        let noise = NOISE * (0.2126f32.powi(2) + 0.7152f32.powi(2) + 0.0722f32.powi(2)).sqrt();
+        s.flux * near.iter().map(|v| (v - mean).powi(2)).sum::<f32>().sqrt() / noise
+    }
+
+    /// The found star at the place of a true one.
+    fn match_of<'a>(found: &'a [StarMeasure], s: &TrueStar, reach: f32) -> Option<&'a StarMeasure> {
+        found
+            .iter()
+            .map(|f| ((f.x - s.x).hypot(f.y - s.y), f))
+            .filter(|(d, _)| *d < reach)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, f)| f)
+    }
+
+    #[test]
+    fn finds_faint_smeared_stars() {
+        let TestSky { image, stars } = sky(W, H, 21, side_coma);
+        let (frame, map) = learned(&image);
+        let found = measure_stars(&frame, &map);
+        let visible: Vec<&TrueStar> = stars.iter().filter(|s| true_snr(s) > 8.0).collect();
+        let hits = visible.iter().filter(|s| match_of(&found, s, 0.7).is_some()).count();
+        assert!(hits * 10 >= visible.len() * 9, "{hits} of {}", visible.len());
+        let wrong = found.iter().filter(|f| stars.iter().all(|s| (f.x - s.x).hypot(f.y - s.y) > 2.0)).count();
+        assert!(wrong * 50 <= found.len(), "{wrong} of {} are no stars", found.len());
+        assert!(found.windows(2).all(|p| p[0].flux >= p[1].flux));
+    }
+
+    /// Total light of a measured star in a colour.
+    fn light(map: &SmearMap, s: &StarMeasure, c: usize) -> f32 {
+        let [core, wings] = map.core_and_wings(s.x, s.y, c + 1);
+        s.amps[c][0] * core + s.amps[c][1] * wings
+    }
+
+    #[test]
+    fn measures_light_within_five_percent() {
+        let TestSky { image, stars } = sky(W, H, 22, side_coma);
+        let (frame, map) = learned(&image);
+        let found = measure_stars(&frame, &map);
+        for c in 0..3 {
+            let mut off: Vec<f32> = stars
+                .iter()
+                .filter(|s| true_snr(s) > 40.0)
+                .filter_map(|s| match_of(&found, s, 1.0).map(|f| (light(&map, f, c) / s.rgb[c] - 1.0).abs()))
+                .collect();
+            assert!(off.len() > 80);
+            let middle = super::super::median(&mut off);
+            assert!(middle < 0.05, "colour {c}: {middle}");
+        }
+    }
+
+    #[test]
+    fn clipped_stars_have_no_jump() {
+        let (_, map) = learned(&sky(W, H, 23, side_coma).image);
+        let (x, y) = (560.4, 420.7);
+        let shape = |_: f32, _: f32| side_coma(0.85, 0.5);
+        // A map for the whole frame, but only a small piece of sky around the star.
+        let top = shape(0.0, 0.0).at(0.4, 0.3);
+        let mut last: Option<(f32, f32)> = None;
+        for step in 0..=30 {
+            let peak = 0.70 + 0.02 * step as f32;
+            let flux = peak / top;
+            let star = TrueStar::new(x + 600.0, y, flux, [1.0; 3]);
+            let img = draw(W, H, &[star], 23, shape);
+            let found = measure_stars(&SkyFrame::new(&img, None), &map);
+            let f = match_of(&found, &star, 1.5).unwrap_or_else(|| panic!("lost at a peak of {peak}"));
+            let ratio = light(&map, f, 1) / flux;
+            if let Some((before, _)) = last {
+                assert!((ratio / before - 1.0).abs() < 0.03, "peak {peak}: {before} to {ratio}");
+            }
+            last = Some((ratio, peak));
+        }
+    }
+
+    #[test]
+    fn same_result_for_any_thread_count() {
+        let image = sky(W, H, 24, side_coma).image;
+        let run = |threads: usize| {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                let (frame, map) = learned(&image);
+                measure_stars(&frame, &map)
+            })
+        };
+        let one = run(1);
+        assert!(one.len() > 300);
+        assert!(one == run(8));
+    }
+
+    #[test]
+    fn a_frame_without_stars_gives_none() {
+        let (_, map) = learned(&sky(W, H, 25, side_coma).image);
+        let found = measure_stars(&SkyFrame::new(&draw(W, H, &[], 25, side_coma), None), &map);
+        // Noise alone passes 5 sigma now and then.
+        assert!(found.len() < 5, "{}", found.len());
+    }
+}

@@ -166,3 +166,8 @@ pub(crate) fn sky(w: u32, h: u32, seed: u64, smear: impl Fn(f32, f32) -> Shape) 
 pub(crate) fn side_coma(fx: f32, _fy: f32) -> Shape {
     Shape::coma(0.7 * fx.powf(1.5), 0.6)
 }
+
+/// Like [`side_coma`], but even over the right third, so that a map learned there is exact.
+pub(crate) fn edge_coma(fx: f32, _fy: f32) -> Shape {
+    Shape::coma((1.2 * fx.powf(1.5)).min(0.6), 0.6)
+}

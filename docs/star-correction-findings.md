@@ -110,7 +110,14 @@ The entries for options 2 and 3 are expectations, not measurements.
 - **New peaks above 5 sigma:** 981 with tracking, 249 without. 81% of the 981 were already fainter peaks in the same frame, and 98% were found in five earlier stacks that share no frames with it (7% for random spots). That check cannot rule out wing pieces, which repeat in every frame.
 - **Smooth limits alone did not remove the flicker.** Tracking did.
 
-**Still open after this test**
+## Speed of the Rust code
+
+Measured on 2026-12-24 on one TL02 stack (24 MP, 40,700 stars), Core i5-14600K, median of three runs: **1.70 s per frame**
+(prepare 0.11 s, find and measure 1.18 s, correct 0.42 s). Learning a map from one stack takes about 0.5 s. The goal was 5 s.
+The result matches the test script: 99.8% of its stars above SNR 8 are found, their light differs by 0.9% (median), and with
+the same input no corrected sky pixel differs by more than half a noise unit.
+
+**Still open after the test of option 2**
 
 1. **Slow start:** the number of well corrected stars grows from 2,757 in the first window to 6,424 in the 20th. Uncorrected, stars would visibly sharpen at the start of a video.
 2. **Wing pieces of the brightest corner stars** can still become small false points: 81 corrected neighbours near 50 such stars, where about 67 are expected.
