@@ -446,6 +446,22 @@ impl TlStackApp {
         canvas_rect
     }
 
+    /// The calibration folder of the previous run with its frames. Says so when they are gone:
+    /// the next result would be uncalibrated without a word.
+    fn restore_calibration(&mut self, kind: &str, dir: Option<PathBuf>) -> Option<(PathBuf, Vec<PathBuf>)> {
+        let dir = dir?;
+        match discover_frames_in_dir(&dir) {
+            Ok(frames) if !frames.is_empty() => Some((dir, frames)),
+            _ => {
+                self.notify(
+                    ToastKind::Warning,
+                    format!("No {kind} frames found in {}. Stacking runs without them.", dir.display()),
+                );
+                None
+            }
+        }
+    }
+
     /// Applies the state saved by the previous run.
     pub(crate) fn restore_persisted(&mut self, saved: PersistedGuiState) {
         self.apply_stack_preset(&saved.preset);
@@ -518,21 +534,13 @@ impl TlStackApp {
             self.output_dir = saved.last_output_dir;
             self.output_dir_is_auto = false;
         }
-        if let Some(ddir) = saved.last_dark_dir.filter(|d| d.is_dir()) {
-            if let Ok(fs) = discover_frames_in_dir(&ddir) {
-                if !fs.is_empty() {
-                    self.dark_dir = Some(ddir);
-                    self.dark_frames = fs;
-                }
-            }
+        if let Some((dir, frames)) = self.restore_calibration("dark", saved.last_dark_dir) {
+            self.dark_dir = Some(dir);
+            self.dark_frames = frames;
         }
-        if let Some(fdir) = saved.last_flat_dir.filter(|d| d.is_dir()) {
-            if let Ok(fs) = discover_frames_in_dir(&fdir) {
-                if !fs.is_empty() {
-                    self.flat_dir = Some(fdir);
-                    self.flat_frames = fs;
-                }
-            }
+        if let Some((dir, frames)) = self.restore_calibration("flat", saved.last_flat_dir) {
+            self.flat_dir = Some(dir);
+            self.flat_frames = frames;
         }
         self.catalog_path = saved.catalog_path;
         self.catalog_licence_accepted = saved.catalog_licence_accepted;

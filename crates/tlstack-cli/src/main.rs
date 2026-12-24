@@ -707,6 +707,23 @@ fn searched_places(configured: Option<&Path>) -> Vec<PathBuf> {
     places
 }
 
+/// The frames of a calibration folder. A given folder without frames is an error: the result would
+/// look finished but be uncalibrated.
+fn calibration_frames(option: &str, dir: Option<&Path>) -> tlstack_core::Result<Vec<PathBuf>> {
+    let Some(dir) = dir else {
+        return Ok(Vec::new());
+    };
+    let frames = discover_frames_in_dir(dir)
+        .map_err(|e| TlError::InvalidConfig(format!("{option}: cannot read {}: {e}", dir.display())))?;
+    if frames.is_empty() {
+        return Err(TlError::InvalidConfig(format!(
+            "{option}: no supported RAW/FITS/TIFF/PNG/JPEG images found in {}",
+            dir.display()
+        )));
+    }
+    Ok(frames)
+}
+
 /// Refuse solver options that would have no effect. Checked after parsing, because photometric
 /// star colour can also come from a preset.
 fn check_solve_options(solving: bool, options_given: bool) -> tlstack_core::Result<()> {
@@ -1514,6 +1531,9 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 )));
             }
 
+            let dark_paths = calibration_frames("--darks", darks.as_deref())?;
+            let flat_paths = calibration_frames("--flats", flats.as_deref())?;
+
             // Develop sidecars. Order: preset, then the sequence's .tlstack.xml, then
             // imported .xmp values, then anything given on the command line.
             let sidecar_file = match (&dev.sidecar, dev.no_sidecar) {
@@ -1584,15 +1604,6 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     every_window: plate_solve,
                 });
             }
-            let dark_paths = match darks {
-                Some(d) => discover_frames_in_dir(&d)?,
-                None => Vec::new(),
-            };
-            let flat_paths = match flats {
-                Some(f) => discover_frames_in_dir(&f)?,
-                None => Vec::new(),
-            };
-
             let sky_mask = if let Some(mpath) = mask {
                 Some(SkyMask::load_png(&mpath)?)
             } else if let Some(hfrac) = horizon {
@@ -1908,6 +1919,24 @@ mod tests {
         assert_eq!(catalog_dir(Some(&dir)), None);
         std::fs::write(dir.join("manifest.json"), "").unwrap();
         assert_eq!(catalog_dir(Some(&dir)), Some(dir.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_calibration_folder_without_frames_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("tlstack_cli_calibration_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(calibration_frames("--darks", None).unwrap().is_empty());
+
+        std::fs::write(dir.join("notes.txt"), "").unwrap();
+        let empty = calibration_frames("--darks", Some(&dir)).unwrap_err().to_string();
+        assert!(empty.contains("--darks") && empty.contains(&dir.display().to_string()), "{empty}");
+        let missing = calibration_frames("--flats", Some(&dir.join("typo"))).unwrap_err().to_string();
+        assert!(missing.contains("--flats") && missing.contains("typo"), "{missing}");
+
+        std::fs::write(dir.join("dark_1.tif"), "").unwrap();
+        assert_eq!(calibration_frames("--darks", Some(&dir)).unwrap(), [dir.join("dark_1.tif")]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

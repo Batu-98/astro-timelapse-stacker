@@ -318,6 +318,30 @@ fn sidecar_is_loaded_with_the_folder_and_saved_only_on_request() {
 }
 
 #[test]
+fn missing_calibration_frames_of_the_last_run_are_reported() {
+    let darks = temp_frames_dir("restore_darks", &["d1.png", "d2.png"]);
+    let flats = temp_frames_dir("restore_flats", &[]);
+    let mut saved = TlStackApp::new_for_test().to_persisted_state();
+    saved.last_dark_dir = Some(darks.clone());
+    saved.last_flat_dir = Some(flats.clone());
+    let mut app = TlStackApp::new_for_test();
+    app.restore_persisted(saved);
+
+    assert_eq!((app.dark_frames.len(), app.dark_dir.as_ref()), (2, Some(&darks)));
+    assert!(app.flat_frames.is_empty() && app.flat_dir.is_none());
+    let warnings: Vec<_> = app.toasts.visible().iter().filter(|t| t.kind == ToastKind::Warning).collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].text.contains("No flat frames") && warnings[0].text.contains(&flats.display().to_string()));
+
+    // A folder that is gone, for example on an unplugged drive.
+    let mut saved = TlStackApp::new_for_test().to_persisted_state();
+    saved.last_dark_dir = Some(darks.join("gone"));
+    let mut app = TlStackApp::new_for_test();
+    app.restore_persisted(saved);
+    assert!(app.toasts.visible().iter().any(|t| t.text.contains("No dark frames")));
+}
+
+#[test]
 fn keyframes_follow_the_exported_frames_and_survive_reset_and_bad_sidecars() {
     let dir = temp_frames_dir("kf_excluded", &["a1.png", "a2.png", "a3.png", "a4.png", "a5.png"]);
     let mut app = TlStackApp::new_for_test();
