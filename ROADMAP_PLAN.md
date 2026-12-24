@@ -16,6 +16,7 @@
 | Phase 5 | `v0.5.0` | Profile-guided `wgpu` GPU acceleration | **Done** |
 | Phase 6 | `v0.6.0` | Bundled Gaia catalog, ray-based plate solving & photometric star color | **Done** |
 | Phase 7 | `v0.7.0` | Optional RC Astro tools (NoiseXTerminator, BlurXTerminator) | **In progress** |
+| Later | not set | Own corner star correction close to BlurXTerminator (section 12, item 7) | **Built, not released** |
 
 ---
 
@@ -350,6 +351,20 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
    - Proper motion to the capture date and masking of the Moon and bright planets are not built. Proper motion is far below a pixel for nearly all stars at these scales, and a planet is one outlier among thousands of stars.
    - No camera spectral response is modelled. On real frames `ln(B/G)` rises only 0.45-0.8 times as fast as black-body colours; a colour matrix per camera could correct that.
    - The preview solves its own window, and the export smooths the gains over time, so the two can differ slightly.
+7. **Own Corner Star Correction Close to BlurXTerminator (decided 2026-12-23, built 2026-12-24):**
+   - *Built:* every sequence learns its own smear map, and each star is followed through the sequence. Design: `docs/superpowers/specs/2026-12-24-star-correction-design.md`. Results and limits: `docs/star-correction-findings.md`.
+   - *Why:* `Star shape correction` rounds only the bright core of a star. The faint coma wings, which the eye sees at 1:1, mostly stay. Median of the 25 brightest stars in two corners of a TL02 stack (5 frames, 24 MP), relative to the uncorrected light within 4 px:
+
+     | | Light 3-12 px out (left / right corner) | Light within 3 px (left / right corner) | Extra time per frame |
+     | :--- | :---: | :---: | :---: |
+     | Uncorrected | 0.50 / 0.64 | 0.82 / 0.78 | - |
+     | Star shape correction 0.8 | 0.37 / 0.41 | 0.62 / 0.58 | about 0.3 s |
+     | BlurXTerminator, sharpen 0 | 0.07 / 0.09 | 1.02 / 0.89 | about 12 s |
+
+   - *Goal:* put the light of the wings back into the star for users without RC Astro, instead of only squeezing the star.
+   - *First idea, not tested:* measure the mean star of each region (its PSF) from bright single stars, then deconvolve towards a round star, limited by the noise and by the sky mask.
+   - *Limits that stay:* classical and deterministic (no AI model, see *AI Modules* above), written from published methods and not from RC Astro's software or its output, no invented stars, ground untouched, no visible flicker in a sequence.
+   - *Judge it by:* the light in the wings and a 1:1 view, not only by ellipticity. Ellipticity of the core fell from 0.38 to 0.20 while the picture hardly changed.
 
 ---
 
