@@ -7,7 +7,7 @@
 //!   (`crs:Temperature`, `crs:Tint`, `crs:Exposure2012`, `crs:ToneCurvePV2012*`) are imported.
 //!   Nothing in this module ever opens an `.xmp` for writing.
 
-use crate::develop::{CurvePoints, DevelopConfig};
+use crate::develop::{hermite, monotone_tangents, CurvePoints, DevelopConfig};
 use crate::error::{Result, TlError};
 use crate::io::is_supported_image_path;
 use crate::keyframes::{frame_key, Keyframe, KeyframeConfig};
@@ -541,10 +541,17 @@ fn parse_curve_pair(text: &str) -> Option<[f32; 2]> {
 /// Parse the text of an `.xmp` packet. Both serialisations are understood: values as
 /// attributes of `rdf:Description` and values as child elements; tone curves are an
 /// `rdf:Seq` of `"x, y"` entries.
+///
+/// Only the photo's own settings count: those directly in an `rdf:Description` of the
+/// `rdf:RDF` block. Structures inside it, such as the profile in `crs:Look`, repeat the same
+/// names with values that are not the photo's.
 pub fn parse_xmp(text: &str) -> Result<XmpSettings> {
     let mut reader = Reader::from_str(text);
     let mut out = XmpSettings::default();
-    let mut field: Option<XmpField> = None;
+    // Names of the open elements, outermost first.
+    let mut open: Vec<Vec<u8>> = Vec::new();
+    // The setting being read and the number of elements open around it.
+    let mut field: Option<(XmpField, usize)> = None;
     let mut in_li = false;
     let mut points: Vec<[f32; 2]> = Vec::new();
 
@@ -570,7 +577,11 @@ pub fn parse_xmp(text: &str) -> Result<XmpSettings> {
             _ => {}
         }
     }
-    let read_attributes = |e: &BytesStart, out: &mut XmpSettings| {
+    let is = |name: Option<&Vec<u8>>, want: &[u8]| name.is_some_and(|n| n == want);
+    let read_attributes = |e: &BytesStart, open: &[Vec<u8>], out: &mut XmpSettings| {
+        if e.name().as_ref() != b"rdf:Description" || !is(open.last(), b"rdf:RDF") {
+            return;
+        }
         for (key, value) in attributes(e) {
             if let Some(f) = xmp_field(key.as_bytes()) {
                 set_scalar(out, f, &value);
@@ -581,18 +592,20 @@ pub fn parse_xmp(text: &str) -> Result<XmpSettings> {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                read_attributes(&e, &mut out);
+                read_attributes(&e, &open, &mut out);
                 let name = e.name();
-                if let Some(f) = xmp_field(name.as_ref()) {
-                    field = Some(f);
+                let in_photo = is(open.last(), b"rdf:Description") && is(open.iter().rev().nth(1), b"rdf:RDF");
+                if let Some(f) = xmp_field(name.as_ref()).filter(|_| in_photo) {
+                    field = Some((f, open.len()));
                     points.clear();
                 } else if name.as_ref() == b"rdf:li" {
                     in_li = true;
                 }
+                open.push(name.as_ref().to_vec());
             }
-            Ok(Event::Empty(e)) => read_attributes(&e, &mut out),
+            Ok(Event::Empty(e)) => read_attributes(&e, &open, &mut out),
             Ok(Event::Text(t)) => {
-                let Some(f) = field else { continue };
+                let Some((f, _)) = field else { continue };
                 let value = t
                     .unescape()
                     .map(|v| v.into_owned())
@@ -613,10 +626,10 @@ pub fn parse_xmp(text: &str) -> Result<XmpSettings> {
                 }
             }
             Ok(Event::End(e)) => {
-                let name = e.name();
-                if name.as_ref() == b"rdf:li" {
+                open.pop();
+                if e.name().as_ref() == b"rdf:li" {
                     in_li = false;
-                } else if let Some(f) = xmp_field(name.as_ref()) {
+                } else if let Some((f, _)) = field.filter(|(_, depth)| *depth == open.len()) {
                     set_curve(&mut out, f, std::mem::take(&mut points));
                     field = None;
                 }
@@ -625,6 +638,9 @@ pub fn parse_xmp(text: &str) -> Result<XmpSettings> {
             Ok(_) => {}
             Err(e) => return Err(xml_err("Failed to parse XMP", e)),
         }
+    }
+    if !open.is_empty() {
+        return Err(xml_err("Failed to parse XMP", "the file ends too early"));
     }
     Ok(out)
 }
@@ -663,12 +679,81 @@ pub struct XmpImport {
     pub keyframes: Vec<Keyframe>,
 }
 
+/// Largest difference between a sidecar's value and the one played back from the keyframes:
+/// exposure in stops (Lightroom writes hundredths), then temperature and tint on our sliders
+/// (its own steps are about 0.2 and 0.7 there).
+const KEYFRAME_TOLERANCE: [f32; 3] = [0.01, 0.2, 0.35];
+
+/// Positions in `found` (frame index and settings) that need a keyframe, ascending.
+///
+/// Starts with both ends and every change of the master curve, then adds the worst frame of
+/// each stretch until playback, which is a smooth curve and not a line, meets every sidecar.
+fn keyframe_positions(found: &[(usize, DevelopConfig)]) -> Vec<usize> {
+    // Ramps need far fewer passes. Flicker can put the worst frame next to a keyframe every
+    // time; halving the stretches as well then keeps the number of passes small.
+    const PLAIN_PASSES: usize = 40;
+    let mut pass = 0;
+    let last = found.len() - 1;
+    let curve = |i: usize| &found[i].1.curves.rgb;
+    let mut keys: Vec<usize> = (0..=last)
+        .filter(|&i| i == 0 || i == last || curve(i) != curve(i - 1) || curve(i) != curve(i + 1))
+        .collect();
+    let value = |i: usize| {
+        let d = &found[i].1;
+        [d.exposure, d.temperature, d.tint]
+    };
+    loop {
+        let xs: Vec<f32> = keys.iter().map(|&i| found[i].0 as f32).collect();
+        let columns: [_; 3] = std::array::from_fn(|c| {
+            let ys: Vec<f32> = keys.iter().map(|&i| value(i)[c]).collect();
+            let tangents = monotone_tangents(&xs, &ys);
+            (ys, tangents)
+        });
+        // Error of playback at `i`, in tolerances.
+        let error = |i: usize, seg: usize| {
+            let want = value(i);
+            (0..3)
+                .map(|c| {
+                    let (ys, tangents) = &columns[c];
+                    (hermite(&xs, ys, tangents, seg, found[i].0 as f32) - want[c]).abs() / KEYFRAME_TOLERANCE[c]
+                })
+                .fold(0.0, f32::max)
+        };
+        let worst: Vec<usize> = keys
+            .windows(2)
+            .enumerate()
+            .filter_map(|(seg, w)| {
+                (w[0] + 1..w[1])
+                    .map(|i| (i, error(i, seg)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .filter(|(_, e)| *e > 1.0)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if worst.is_empty() {
+            return keys;
+        }
+        pass += 1;
+        if pass > PLAIN_PASSES {
+            let halves = worst.iter().map(|i| {
+                let right = keys.partition_point(|k| k < i);
+                (keys[right - 1] + keys[right]) / 2
+            });
+            let halves: Vec<usize> = halves.collect();
+            keys.extend(halves);
+        }
+        keys.extend(worst);
+        keys.sort_unstable();
+        keys.dedup();
+    }
+}
+
 /// Import the `.xmp` sidecars next to `frames`.
 ///
 /// When all sidecars agree, their values become the global develop settings. When they
 /// differ from frame to frame (a ramp prepared in another program), keyframes are created
-/// on the first and last frame and wherever a value leaves the straight line between its
-/// neighbours. Returns `Ok(None)` when no frame has a usable sidecar.
+/// on the first and last frame and wherever they are needed for every frame to get the values
+/// of its own sidecar. Returns `Ok(None)` when no frame has a usable sidecar.
 pub fn import_xmp_sequence(frames: &[PathBuf], base: &DevelopConfig) -> Result<Option<XmpImport>> {
     let mut found: Vec<(usize, DevelopConfig)> = Vec::new();
     for (idx, frame) in frames.iter().enumerate() {
@@ -691,26 +776,14 @@ pub fn import_xmp_sequence(frames: &[PathBuf], base: &DevelopConfig) -> Result<O
 
     let keyed = |d: &DevelopConfig| (d.exposure, d.temperature, d.tint, d.curves.rgb.clone());
     let all_same = found.windows(2).all(|w| keyed(&w[0].1) == keyed(&w[1].1));
-    let mut keyframes = Vec::new();
-    if !all_same {
-        for (pos, (idx, d)) in found.iter().enumerate() {
-            let is_end = pos == 0 || pos + 1 == found.len();
-            let keep = is_end || {
-                let ((prev_idx, prev), (next_idx, next)) = (&found[pos - 1], &found[pos + 1]);
-                // Frames without a sidecar leave gaps, so weight by the real frame distance.
-                let t = (idx - prev_idx) as f32 / (next_idx - prev_idx) as f32;
-                let on_line = |a: f32, b: f32, c: f32, tol: f32| (b - (a + (c - a) * t)).abs() <= tol;
-                !(on_line(prev.exposure, d.exposure, next.exposure, 0.005)
-                    && on_line(prev.temperature, d.temperature, next.temperature, 0.1)
-                    && on_line(prev.tint, d.tint, next.tint, 0.1)
-                    && d.curves.rgb == prev.curves.rgb
-                    && d.curves.rgb == next.curves.rgb)
-            };
-            if keep {
-                keyframes.push(Keyframe::capture(&frame_key(&frames[*idx]), d));
-            }
-        }
-    }
+    let keyframes = if all_same {
+        Vec::new()
+    } else {
+        keyframe_positions(&found)
+            .into_iter()
+            .map(|pos| Keyframe::capture(&frame_key(&frames[found[pos].0]), &found[pos].1))
+            .collect()
+    };
     Ok(Some(XmpImport {
         files_read: found.len(),
         develop,
@@ -1072,9 +1145,13 @@ mod tests {
         assert!(import.develop.enabled);
         assert_eq!(import.develop.exposure, 0.0);
         assert!(!import.develop.curves.rgb.is_identity());
-        // Keyframes only where the ramp bends: start, the knee at frame 5, and the end.
+        // Start, the knee at frame 5 and the end; frame 4 keeps the smooth playback curve from
+        // rounding the ramp off before the knee.
         let keyed: Vec<(&str, f32)> = import.keyframes.iter().map(|k| (k.frame.as_str(), k.exposure)).collect();
-        assert_eq!(keyed, vec![("DSC_0001.NEF", 0.0), ("DSC_0005.NEF", 1.0), ("DSC_0007.NEF", 1.0)]);
+        assert_eq!(
+            keyed,
+            vec![("DSC_0001.NEF", 0.0), ("DSC_0004.NEF", 0.75), ("DSC_0005.NEF", 1.0), ("DSC_0007.NEF", 1.0)]
+        );
 
         // Source frames and sidecars: same files, same bytes, same timestamps.
         assert!(before == snapshot(&dir), "import must not create, change or touch any file");
@@ -1121,5 +1198,160 @@ mod tests {
         let err = import_xmp_sequence(&frames, &DevelopConfig::default()).unwrap_err().to_string();
         assert!(err.contains("IMG_0010.xmp"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Import a sequence whose sidecars hold `values` (exposure, Kelvin, tint) and check that
+    /// playback gives every frame what its own sidecar says. Returns the number of keyframes.
+    fn assert_import_plays_back(name: &str, values: &[Option<(f32, f32, f32)>]) -> usize {
+        let dir = temp_dir(name);
+        let mut frames = Vec::new();
+        for (i, value) in values.iter().enumerate() {
+            let frame = dir.join(format!("A_{i:04}.NEF"));
+            std::fs::write(&frame, b"raw").unwrap();
+            if let Some((ev, kelvin, tint)) = value {
+                let text = XMP_ATTRIBUTES
+                    .replace("\"+0.65\"", &format!("\"{ev:+.2}\""))
+                    .replace("\"3850\"", &format!("\"{kelvin:.0}\""))
+                    .replace("\"+12\"", &format!("\"{tint:+.0}\""));
+                std::fs::write(frame.with_extension("xmp"), text).unwrap();
+            }
+            frames.push(frame);
+        }
+        let base = DevelopConfig::default();
+        let import = import_xmp_sequence(&frames, &base).unwrap().unwrap();
+        let count = import.keyframes.len();
+        let config = KeyframeConfig {
+            exif_compensation: false,
+            keyframes: import.keyframes,
+        };
+        let resolved = config.resolve(&frames);
+        for (i, frame) in frames.iter().enumerate().filter(|(i, _)| values[*i].is_some()) {
+            let mut want = base.clone();
+            read_xmp(&frame.with_extension("xmp")).unwrap().apply_to(&mut want);
+            let got = resolved.develop_for(&import.develop, i);
+            assert!(
+                (got.exposure - want.exposure).abs() < 0.0101
+                    && (got.temperature - want.temperature).abs() < 0.201
+                    && (got.tint - want.tint).abs() < 0.351,
+                "{name}, frame {i}: got {:?}, sidecar says {:?}",
+                (got.exposure, got.temperature, got.tint),
+                (want.exposure, want.temperature, want.tint)
+            );
+            assert_eq!(got.curves.rgb, want.curves.rgb, "{name}, frame {i}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        count
+    }
+
+    #[test]
+    fn imported_ramps_play_back_as_the_sidecars_say() {
+        use std::f32::consts::PI;
+        let ev = |v: f32| Some((v, 5000.0, 0.0));
+        // Every step of a slow ramp is small; only the whole of it is not.
+        let smooth: Vec<_> = (0..100).map(|i| ev(1.0 - (2.0 * PI * i as f32 / 99.0).cos())).collect();
+        let keys = assert_import_plays_back("ramp_smooth", &smooth);
+        assert!((3..=30).contains(&keys), "{keys} keyframes for a smooth ramp");
+
+        let triangle: Vec<_> = (0..101).map(|i| ev(2.0 - (i as f32 - 50.0).abs() / 25.0)).collect();
+        let keys = assert_import_plays_back("ramp_triangle", &triangle);
+        assert!((3..=30).contains(&keys), "{keys} keyframes for a triangle");
+
+        let step: Vec<_> = (0..60).map(|i| ev(if i < 30 { 0.0 } else { 1.5 })).collect();
+        assert_eq!(assert_import_plays_back("ramp_step", &step), 4);
+
+        let straight: Vec<_> = (0..100).map(|i| ev(i as f32 * 0.02)).collect();
+        assert_eq!(assert_import_plays_back("ramp_straight", &straight), 2);
+
+        // White balance moves on its own, exposure stays; every third frame has no sidecar.
+        let colour: Vec<_> = (0..120)
+            .map(|i| {
+                let s = (PI * i as f32 / 119.0).sin();
+                (i % 3 != 1).then_some((0.5, 5200.0 - 1700.0 * s, 20.0 * s))
+            })
+            .collect();
+        let keys = assert_import_plays_back("ramp_colour", &colour);
+        assert!((3..=60).contains(&keys), "{keys} keyframes for a colour ramp");
+    }
+
+    #[test]
+    fn flicker_over_a_long_sequence_is_reduced_quickly() {
+        let found: Vec<(usize, DevelopConfig)> = (0..5000)
+            .map(|i| {
+                let exposure = if i % 2 == 0 { 0.0 } else { 0.03 };
+                (i, DevelopConfig { exposure, ..Default::default() })
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let keys = keyframe_positions(&found);
+        eprintln!("{} keyframes in {:?}", keys.len(), start.elapsed());
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!((keys[0], *keys.last().unwrap()), (0, 4999));
+        // Each value differs from both neighbours, so nearly every frame is needed.
+        assert!(keys.len() > 4000);
+        // One or two sidecars leave nothing to reduce.
+        assert_eq!(keyframe_positions(&found[..1]), vec![0]);
+        assert_eq!(keyframe_positions(&found[..2]), vec![0, 1]);
+    }
+
+    #[test]
+    fn unusable_xmp_values_and_cut_off_files_are_not_imported() {
+        for bad in ["NaN", "inf", "-inf", "", "abc"] {
+            let text = XMP_ATTRIBUTES.replace("\"+0.65\"", &format!("\"{bad}\""));
+            assert_eq!(parse_xmp(&text).unwrap().exposure, None, "{bad}");
+        }
+        for end in ["</rdf:Description>", "</crs:ToneCurvePV2012>", "</rdf:RDF>"] {
+            let cut = XMP_ATTRIBUTES.find(end).unwrap();
+            assert!(parse_xmp(&XMP_ATTRIBUTES[..cut]).is_err(), "cut before {end}");
+        }
+    }
+
+    /// A profile (`crs:Look`) carries settings of its own; they are not the photo's.
+    #[test]
+    fn xmp_settings_nested_in_a_look_are_ignored() {
+        let curve = |tag: &str, y: u32| {
+            format!("<crs:{tag}><rdf:Seq><rdf:li>0, {y}</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:{tag}>")
+        };
+        let nested_values = r#"crs:Exposure2012="-3.00" crs:Temperature="9000" crs:Tint="-40" crs:WhiteBalance="Daylight""#;
+        let nested_elements = "<crs:Exposure2012>-3.00</crs:Exposure2012><crs:Temperature>9000</crs:Temperature>";
+        let curves = curve("ToneCurvePV2012", 90) + &curve("ToneCurvePV2012Red", 90);
+        let looks = [
+            format!(
+                r#"<crs:Look><rdf:Description crs:Name="Adobe Color"><crs:Parameters><rdf:Description {nested_values}>{curves}</rdf:Description></crs:Parameters></rdf:Description></crs:Look>"#
+            ),
+            format!(
+                r#"<crs:Look rdf:parseType="Resource"><crs:Parameters rdf:parseType="Resource">{nested_elements}{curves}</crs:Parameters></crs:Look>"#
+            ),
+            format!("<crs:Look {nested_values}/>"),
+        ];
+        let packet = |attrs: &str, body: &str| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="r" xmlns:crs="c"><rdf:Description rdf:about="" {attrs}>{body}</rdf:Description></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        let own_attrs = r#"crs:WhiteBalance="Custom" crs:Temperature="4000" crs:Exposure2012="+1.00""#;
+        let own_elements = "<crs:WhiteBalance>Custom</crs:WhiteBalance><crs:Temperature>4000</crs:Temperature>\
+                            <crs:Exposure2012>+1.00</crs:Exposure2012>";
+        let own_curve = curve("ToneCurvePV2012", 10);
+        for look in &looks {
+            for text in [
+                packet(own_attrs, &format!("{look}{own_curve}")),
+                packet(own_attrs, &format!("{own_curve}{look}")),
+                packet("", &format!("{look}{own_elements}{own_curve}")),
+                packet("", &format!("{own_elements}{own_curve}{look}")),
+            ] {
+                let got = parse_xmp(&text).unwrap();
+                assert_eq!((got.exposure, got.temperature_k), (Some(1.0), Some(4000.0)), "{text}");
+                assert_eq!(got.white_balance.as_deref(), Some("Custom"), "{text}");
+                assert!((got.curve_rgb.unwrap().0[0][1] - 10.0 / 255.0).abs() < 1e-6, "{text}");
+                // Only the profile has these: the photo's own value stays unset.
+                assert_eq!((got.tint, got.curve_red), (None, None), "{text}");
+            }
+            assert!(parse_xmp(&packet("", look)).unwrap().is_empty());
+        }
+
+        // Settings may be split over several blocks, self-closing or not, without a wrapper.
+        let split = r#"<rdf:RDF xmlns:rdf="r" xmlns:crs="c"><rdf:Description crs:Exposure2012="+1.00"/>
+            <rdf:Description><crs:Tint>+5</crs:Tint></rdf:Description></rdf:RDF>"#;
+        let got = parse_xmp(split).unwrap();
+        assert_eq!((got.exposure, got.tint), (Some(1.0), Some(5.0)));
     }
 }

@@ -20,6 +20,8 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 ### Fixed
 - **Frames of other stars are no longer stacked.** Any four star pairs used to count as an alignment, so a frame with unrelated stars (gaps in clouds, or far apart in time) could be warped to the wrong place and stacked without a word. A frame now needs more matches than chance gives; otherwise it is skipped and counted. This also applies to the preview and the meteor layers.
 - **A satellite or aircraft trail in the reference frame** no longer spoils the alignment of its window. The false stars along the trail could move the neighbour frames by up to 100 px.
+- **Lightroom `.xmp` import** no longer takes the settings stored inside a profile (`crs:Look`) for the photo's own exposure, white balance and tone curve.
+- **A slow ramp imported from `.xmp` files** is no longer lost. Keyframes were dropped when each step was small, so a ramp from 0 to +2 EV and back could end up flat. Now every frame gets the values of its own `.xmp`, within 0.01 EV.
 
 ### Notes
 - With RC Astro and star shape correction off, image output is bit-identical to v0.6.0, except in windows where the two alignment fixes above apply.
