@@ -545,6 +545,28 @@ impl StackConfig {
         }))
     }
 
+    /// The files a run over `frames` input frames writes in `output_dir` or at the paths of its
+    /// video and meteor layers, replacing what is there. Empty for a single image, which always
+    /// takes a free name. The meteor file is only written when there are trails.
+    pub fn output_files(&self, frames: usize, output_dir: &Path) -> Result<Vec<PathBuf>> {
+        if self.single_image.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut files = Vec::new();
+        if self.write_sequence || self.video_export.is_some() {
+            let count = self.windows(frames)?.len();
+            let count = if self.write_sequence { count } else { 0 };
+            files.extend((0..count).map(|i| output_dir.join(self.sequence_file_name(i))));
+        }
+        files.extend(self.video_export.as_ref().map(|v| v.output_path.clone()));
+        files.extend(self.meteor_export.as_ref().map(|m| m.output_path.clone()));
+        Ok(files)
+    }
+
+    fn sequence_file_name(&self, out_idx: usize) -> String {
+        format!("{}{:05}.{}", self.output_prefix, out_idx + 1, self.output_format.extension())
+    }
+
     fn windows(&self, frames: usize) -> Result<Vec<(usize, usize, usize)>> {
         match &self.single_image {
             Some(single) => Ok(vec![(0, frames, single.ref_index.unwrap_or(frames / 2))]),
@@ -1608,13 +1630,7 @@ pub fn process_sequence_with_masters(
                 output_paths.push(out_path);
             }
             if cfg.write_sequence {
-                let fname = format!(
-                    "{}{:05}.{}",
-                    cfg.output_prefix,
-                    out_idx + 1,
-                    cfg.output_format.extension()
-                );
-                let out_path = output_dir.join(fname);
+                let out_path = output_dir.join(cfg.sequence_file_name(out_idx));
                 install_or_run(worker_pool.as_ref(), || {
                     save(&out_path)
                 })?;

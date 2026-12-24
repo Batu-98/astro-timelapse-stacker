@@ -4,6 +4,7 @@ mod catalog_dialog;
 mod frames;
 pub(crate) mod layer_canvas;
 mod memory_dialog;
+mod overwrite_dialog;
 mod settings_window;
 pub(crate) mod sidebar;
 mod shortcuts_window;

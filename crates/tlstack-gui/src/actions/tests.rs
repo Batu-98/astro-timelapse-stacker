@@ -2133,3 +2133,126 @@ fn the_frames_panel_keeps_its_width_and_can_be_resized() {
     let (_, slim) = draw_main_area(&mut app, &ctx, 1500.0, &drag(1500.0 - wide, 1270.0));
     assert!((slim - 230.0).abs() < 12.0, "narrower: {slim}");
 }
+
+/// A timelapse of three small frames that writes an image sequence.
+fn small_timelapse_app(tag: &str) -> TlStackApp {
+    let mut app = small_sequence_app(tag);
+    app.output_mode = OutputMode::Timelapse;
+    app.cfg.write_sequence = true;
+    app.enable_video = false;
+    app.enable_meteor_tiff = false;
+    app
+}
+
+fn planned_files(app: &TlStackApp) -> Vec<PathBuf> {
+    let out = app.output_dir.clone().unwrap();
+    app.build_effective_config_for_output(Some(&out)).output_files(3, &out).unwrap()
+}
+
+#[test]
+fn a_timelapse_asks_before_it_replaces_files() {
+    let mut app = small_timelapse_app("overwrite_run");
+    app.start_batch_stack();
+    assert!(app.is_batch_running && app.overwrite_dialog.is_none(), "nothing to replace yet");
+    wait_for_batch(&mut app);
+    let files = planned_files(&app);
+    let out = app.output_dir.clone().unwrap();
+    let mut on_disk: Vec<PathBuf> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().path()).collect();
+    on_disk.sort();
+    assert_eq!(files, on_disk, "the check knows exactly the files a run writes");
+
+    std::fs::write(&files[0], b"keep me").unwrap();
+    app.start_batch_stack();
+    assert!(!app.is_batch_running);
+    let ask = app.overwrite_dialog.clone().expect("the dialog opens");
+    assert_eq!((ask.files.clone(), ask.existing, ask.shared), (files.clone(), files.len(), 0));
+    assert_eq!(std::fs::read(&files[0]).unwrap(), b"keep me");
+
+    // Another file is at risk by the time the user agrees: ask again.
+    app.cfg.output_prefix = "other_".into();
+    let other = planned_files(&app).remove(0);
+    std::fs::write(&other, b"new").unwrap();
+    app.replace_files_and_run();
+    assert!(!app.is_batch_running);
+    assert_eq!(app.overwrite_dialog.as_ref().unwrap().files, vec![other.clone()]);
+    app.replace_files_and_run();
+    assert!(app.is_batch_running && app.overwrite_dialog.is_none());
+    wait_for_batch(&mut app);
+    assert_ne!(std::fs::read(&other).unwrap(), b"new");
+    assert_eq!(std::fs::read(&files[0]).unwrap(), b"keep me");
+}
+
+#[test]
+fn video_and_meteor_files_are_checked_too() {
+    let mut app = small_timelapse_app("overwrite_video");
+    app.cfg.write_sequence = false;
+    app.enable_video = true;
+    app.enable_meteor_tiff = true;
+    let files = planned_files(&app);
+    assert_eq!(files.len(), 2);
+    std::fs::create_dir_all(app.output_dir.as_ref().unwrap()).unwrap();
+    for file in &files {
+        std::fs::write(file, b"old").unwrap();
+    }
+    app.start_batch_stack();
+    assert!(!app.is_batch_running);
+    assert_eq!(app.overwrite_dialog.as_ref().unwrap().files, files);
+}
+
+#[test]
+fn the_queue_asks_about_old_files_and_about_jobs_that_share_files() {
+    let mut app = small_timelapse_app("overwrite_queue");
+    app.add_current_to_queue();
+    app.add_current_to_queue();
+    let files = planned_files(&app);
+    app.start_batch_queue();
+    let ask = app.overwrite_dialog.clone().expect("both jobs write the same files");
+    assert_eq!((ask.files.len(), ask.existing, ask.shared, ask.queue), (files.len(), 0, files.len(), true));
+
+    // Another spelling of the folder is still the same folder.
+    if cfg!(windows) {
+        let job = app.batch_queue.last_mut().unwrap();
+        job.output_dir = PathBuf::from(job.output_dir.to_string_lossy().to_uppercase());
+        app.start_batch_queue();
+        assert_eq!(app.overwrite_dialog.as_ref().unwrap().shared, files.len());
+    }
+
+    // A question that is still open goes away once a run needs none.
+    app.batch_queue.pop();
+    app.start_batch_queue();
+    assert!(app.is_batch_running && app.overwrite_dialog.is_none(), "one job, no old files");
+    wait_for_batch(&mut app);
+    app.start_batch_queue();
+    assert!(!app.is_batch_running);
+    assert_eq!(app.overwrite_dialog.as_ref().unwrap().existing, files.len());
+    app.replace_files_and_run();
+    assert!(app.is_batch_running);
+    wait_for_batch(&mut app);
+}
+
+#[test]
+fn a_run_never_writes_over_the_photos_it_stacks() {
+    let mut app = small_timelapse_app("overwrite_input");
+    let dir = app.input_dir.clone().unwrap();
+    app.output_dir = Some(dir.clone());
+    let clash = planned_files(&app).remove(0);
+    std::fs::rename(dir.join("f0.tif"), &clash).unwrap();
+    app.input_frames[0] = clash.clone();
+    let before = std::fs::read(&clash).unwrap();
+    app.start_batch_stack();
+    assert!(!app.is_batch_running && app.overwrite_dialog.is_none());
+    let (kind, text) = last_toast(&app);
+    assert!(kind == ToastKind::Error && text.contains("photo that is being stacked"), "{text}");
+    assert_eq!(std::fs::read(&clash).unwrap(), before);
+}
+
+#[test]
+fn a_single_image_never_asks() {
+    let mut app = small_sequence_app("overwrite_single");
+    for _ in 0..2 {
+        app.start_batch_stack();
+        assert!(app.is_batch_running && app.overwrite_dialog.is_none());
+        wait_for_batch(&mut app);
+    }
+    assert_eq!(std::fs::read_dir(app.output_dir.as_ref().unwrap()).unwrap().count(), 2);
+}

@@ -135,6 +135,8 @@ pub(crate) struct TlStackApp {
     pub(crate) show_settings: bool,
     /// Open "Not enough memory" dialog.
     pub(crate) memory_dialog: Option<MemoryShortfall>,
+    /// Open "Replace existing files?" dialog.
+    pub(crate) overwrite_dialog: Option<OverwriteQuestion>,
     /// Last free RAM reading and the egui time it was taken at.
     pub(crate) free_ram_read: Option<(f64, Option<u64>)>,
     /// Performance profile, thread override, proxy resolution and StageCache budget.
@@ -343,6 +345,7 @@ impl TlStackApp {
             show_about: false,
             show_settings: false,
             memory_dialog: None,
+            overwrite_dialog: None,
             free_ram_read: None,
             compute: ComputeSettings::default(),
             stage_cache: StageCache::new(ComputeSettings::default().effective_cache_budget_mb()),

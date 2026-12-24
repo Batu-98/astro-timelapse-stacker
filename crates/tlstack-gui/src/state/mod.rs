@@ -158,6 +158,18 @@ pub(crate) struct QueueSummary {
     pub(crate) remarks: Vec<String>,
 }
 
+/// Files that the run the user asked for would write over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OverwriteQuestion {
+    /// Every file at risk, in the order they are written.
+    pub(crate) files: Vec<PathBuf>,
+    /// How many of them exist now, and how many are written by more than one queued job.
+    pub(crate) existing: usize,
+    pub(crate) shared: usize,
+    /// The question is about the queue, not the current sequence.
+    pub(crate) queue: bool,
+}
+
 /// A single image stack that needs more memory than is free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryShortfall {
