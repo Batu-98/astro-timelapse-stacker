@@ -57,6 +57,20 @@ pub fn with_forced_gpu_failure_for_test<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Test helper: lose the GPU device the way a driver crash does. It stays lost for the whole
+/// process, so only a test binary of its own may call this. `false` when no GPU was in use.
+#[doc(hidden)]
+pub fn lose_gpu_for_test() -> bool {
+    #[cfg(feature = "gpu")]
+    {
+        imp::lose_device()
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        false
+    }
+}
+
 /// Information about the active or detected GPU compute adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuDeviceInfo {
@@ -102,6 +116,15 @@ pub fn gpu_device_info() -> GpuDeviceInfo {
     }
 }
 
+const GPU_LOST: &str = "the GPU stopped responding";
+
+/// Runs `work` on the GPU. wgpu panics when the device is lost, for example after a driver crash;
+/// that becomes an error here, so that the caller goes on with the CPU. The panic leaves the locks
+/// of the GPU context poisoned: later calls fail at once with the same error.
+fn catch_gpu_loss<R>(work: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err(GPU_LOST.to_string()))
+}
+
 /// Decide whether a stage on an image with `pixels` pixels should try the GPU.
 pub fn should_attempt_gpu(mode: ComputeMode, pixels: usize) -> bool {
     match mode {
@@ -144,7 +167,7 @@ pub fn apply_develop_and_masks_with_compute(
                     fallback_warning: Some(reason),
                 };
             }
-            match imp::run_develop_and_masks_gpu(img, develop, masks) {
+            match catch_gpu_loss(|| imp::run_develop_and_masks_gpu(img, develop, masks)) {
                 Ok(label) => {
                     return ComputeRunInfo {
                         used_gpu: true,
@@ -236,7 +259,7 @@ pub fn stack_window_with_compute(
                     },
                 );
             }
-            match imp::run_stack_window_gpu(frames, transforms, ref_idx, sky_mask, params) {
+            match catch_gpu_loss(|| imp::run_stack_window_gpu(frames, transforms, ref_idx, sky_mask, params)) {
                 Ok((out, label)) => {
                     return (
                         out,
@@ -344,11 +367,7 @@ impl BandCombiner for AutoCombiner {
             } else if FORCE_GPU_FAILURE.load(Ordering::SeqCst) {
                 Err("simulated GPU error".to_string())
             } else {
-                // wgpu panics when it waits for a lost device.
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    (self.gpu)(samples, frames, rule, out)
-                }))
-                .unwrap_or_else(|_| Err("the GPU stopped responding".to_string()))
+                catch_gpu_loss(|| (self.gpu)(samples, frames, rule, out))
             };
             match result {
                 Ok(label) => {
@@ -385,7 +404,7 @@ mod imp {
     use rayon::prelude::*;
     use std::borrow::Cow;
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use wgpu::util::DeviceExt;
 
     const DEV_STRIP_H: u32 = 1024;
@@ -520,14 +539,39 @@ mod imp {
         combine_pipelines: Mutex<HashMap<usize, wgpu::ComputePipeline>>,
         /// Serialize GPU submissions cleanly across concurrent callers (e.g. preview + tests).
         lock: Mutex<()>,
+        /// Set by wgpu when the device is lost.
+        lost: Arc<AtomicBool>,
+    }
+
+    impl GpuContext {
+        /// wgpu reports a loss with a panic, which poisons the lock, or with an error.
+        fn is_lost(&self) -> bool {
+            self.lost.load(Ordering::SeqCst) || self.lock.is_poisoned()
+        }
     }
 
     static GPU_CONTEXT: OnceLock<Result<GpuContext, String>> = OnceLock::new();
     static GPU_PROBE_INFO: OnceLock<GpuDeviceInfo> = OnceLock::new();
 
     pub(super) fn probe_device_info() -> GpuDeviceInfo {
-        if let Some(Ok(ctx)) = GPU_CONTEXT.get() {
-            return ctx.info.clone();
+        match GPU_CONTEXT.get() {
+            Some(Ok(ctx)) if ctx.is_lost() => {
+                return GpuDeviceInfo {
+                    available: false,
+                    error: Some(GPU_LOST.to_string()),
+                    ..ctx.info.clone()
+                }
+            }
+            Some(Ok(ctx)) => return ctx.info.clone(),
+            Some(Err(e)) => {
+                return GpuDeviceInfo {
+                    available: false,
+                    name: String::new(),
+                    backend: "None".to_string(),
+                    error: Some(e.clone()),
+                }
+            }
+            None => {}
         }
         GPU_PROBE_INFO
             .get_or_init(|| {
@@ -558,6 +602,14 @@ mod imp {
                         error: Some(format!("Only software adapter '{}' found", info.name)),
                     };
                 }
+                if let Err(e) = check_limits(&adapter.limits()) {
+                    return GpuDeviceInfo {
+                        available: false,
+                        name: info.name,
+                        backend: format!("{:?}", info.backend),
+                        error: Some(e),
+                    };
+                }
                 GpuDeviceInfo {
                     available: true,
                     name: info.name,
@@ -569,10 +621,56 @@ mod imp {
     }
 
     pub(super) fn get_context() -> Result<&'static GpuContext, String> {
-        GPU_CONTEXT
-            .get_or_init(init_context)
+        let ctx = GPU_CONTEXT
+            .get_or_init(|| catch_gpu_loss(init_context))
             .as_ref()
-            .map_err(Clone::clone)
+            .map_err(Clone::clone)?;
+        if ctx.is_lost() {
+            return Err(GPU_LOST.to_string());
+        }
+        Ok(ctx)
+    }
+
+    pub(super) fn lose_device() -> bool {
+        match GPU_CONTEXT.get() {
+            Some(Ok(ctx)) => {
+                ctx.device.destroy();
+                // After a driver crash wgpu reports the loss at once, after `destroy` only later.
+                ctx.lost.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Storage buffers of the largest shader, `develop_and_mask.wgsl`. WebGPU promises only 8.
+    const STORAGE_BUFFERS: u32 = 10;
+
+    fn check_limits(limits: &wgpu::Limits) -> Result<(), String> {
+        let found = limits.max_storage_buffers_per_shader_stage;
+        if found < STORAGE_BUFFERS {
+            return Err(format!("this GPU allows {found} storage buffers, {STORAGE_BUFFERS} are needed"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_gpu_with_too_few_storage_buffers_is_refused() {
+        let used = |shader: &str| shader.matches("var<storage").count() as u32;
+        let most = [
+            include_str!("shaders/box_blur.wgsl"),
+            include_str!("shaders/combine_u16.wgsl"),
+            include_str!("shaders/develop_and_mask.wgsl"),
+            include_str!("shaders/luma_sqrt.wgsl"),
+            include_str!("shaders/warp_and_stack.wgsl"),
+        ]
+        .map(used)
+        .into_iter()
+        .max();
+        assert_eq!(most, Some(STORAGE_BUFFERS));
+        let limits = |n| wgpu::Limits { max_storage_buffers_per_shader_stage: n, ..Default::default() };
+        assert!(check_limits(&limits(STORAGE_BUFFERS)).is_ok());
+        assert!(check_limits(&limits(8)).unwrap_err().contains('8'));
     }
 
     fn init_context() -> Result<GpuContext, String> {
@@ -597,6 +695,7 @@ mod imp {
 
         // Request adapter's own limits so 24-60 MP buffers exceed the 128 MB wgpu default limit.
         let limits = adapter.limits();
+        check_limits(&limits)?;
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("tlstack-gpu-compute"),
@@ -608,6 +707,13 @@ mod imp {
         ))
         .map_err(|e| format!("Failed creating GPU device: {e}"))?;
 
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&lost);
+        device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::SeqCst));
+        // Without these scopes wgpu panics on a shader or pipeline that the driver refuses.
+        device.push_error_scope(wgpu::ErrorFilter::Internal);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let luma_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("luma_sqrt.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/luma_sqrt.wgsl").into()),
@@ -666,6 +772,13 @@ mod imp {
             cache: None,
         });
 
+        let oom_err = pollster::block_on(device.pop_error_scope());
+        let val_err = pollster::block_on(device.pop_error_scope());
+        let internal_err = pollster::block_on(device.pop_error_scope());
+        if let Some(e) = oom_err.or(val_err).or(internal_err) {
+            return Err(format!("GPU pipeline error: {e}"));
+        }
+
         let backend = format!("{:?}", adapter_info.backend);
         let info = GpuDeviceInfo {
             available: true,
@@ -684,6 +797,7 @@ mod imp {
             stack_pipeline,
             combine_pipelines: Mutex::new(HashMap::new()),
             lock: Mutex::new(()),
+            lost,
         })
     }
 
@@ -865,7 +979,7 @@ mod imp {
         let _guard = ctx
             .lock
             .lock()
-            .map_err(|_| "GPU context lock poisoned".to_string())?;
+            .map_err(|_| GPU_LOST.to_string())?;
 
         ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -1393,7 +1507,7 @@ mod imp {
         let mut pipelines = ctx
             .combine_pipelines
             .lock()
-            .map_err(|_| "GPU pipeline lock poisoned".to_string())?;
+            .map_err(|_| GPU_LOST.to_string())?;
         if let Some(found) = pipelines.get(&size) {
             return Ok(found.clone());
         }
@@ -1439,7 +1553,7 @@ mod imp {
         let _guard = ctx
             .lock
             .lock()
-            .map_err(|_| "GPU context lock poisoned".to_string())?;
+            .map_err(|_| GPU_LOST.to_string())?;
         let pipeline = combine_pipeline(ctx, frames)?;
 
         ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -1551,7 +1665,7 @@ mod imp {
         let _guard = ctx
             .lock
             .lock()
-            .map_err(|_| "GPU context lock poisoned".to_string())?;
+            .map_err(|_| GPU_LOST.to_string())?;
 
         ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
         ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
