@@ -14,6 +14,8 @@ pub(crate) enum WorkerMsg {
     },
     PreviewDone {
         session_id: u64,
+        /// The frame that was on screen when the preview started.
+        index: usize,
         result: Result<PreviewResult, String>,
     },
     BatchProgress(ProgressUpdate),
@@ -157,10 +159,19 @@ impl TlStackApp {
                 }
                 WorkerMsg::PreviewDone {
                     session_id,
+                    index,
                     result: Ok(res),
                 } => {
                     self.is_previewing = false;
                     if session_id != self.session_id {
+                        continue;
+                    }
+                    // Another frame is on screen by now; its picture must stay.
+                    if index != self.current_frame_idx {
+                        self.notify(ToastKind::Info, format!(
+                            "Preview of frame {} finished, but another frame is shown now. Click Preview to stack this one.",
+                            index + 1
+                        ));
                         continue;
                     }
                     self.current_image = Some(res.reference_image);
@@ -200,6 +211,7 @@ impl TlStackApp {
                 WorkerMsg::PreviewDone {
                     session_id,
                     result: Err(e),
+                    ..
                 } => {
                     self.is_previewing = false;
                     if session_id == self.session_id {

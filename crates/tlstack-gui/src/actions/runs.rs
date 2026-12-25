@@ -247,6 +247,7 @@ impl TlStackApp {
             self.current_frame_idx + 1
         ));
         let session_id = self.session_id;
+        let index = self.current_frame_idx;
         let mask = self.sky_mask.clone();
         let mut cfg = self.build_effective_config();
         cfg.window_size = count;
@@ -287,6 +288,7 @@ impl TlStackApp {
             };
             let _ = tx.send(WorkerMsg::PreviewDone {
                 session_id,
+                index,
                 result: res,
             });
         });

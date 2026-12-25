@@ -29,6 +29,7 @@ fn proxy_cache_follows_a_rerun_preview_and_hits_on_orientation_change() {
     let mut app = TlStackApp::new_for_test();
     let preview = |v: u16| WorkerMsg::PreviewDone {
         session_id: 1,
+        index: 0,
         result: Ok(tlstack_core::pipeline::PreviewResult {
             reference_image: flat_image(v),
             stacked_image: flat_image(v + 1),
@@ -619,7 +620,7 @@ fn send_star_preview(app: &mut TlStackApp, plain: u16, corrected: Option<u16>, s
             skipped: skipped.map(Into::into),
         }),
     };
-    app.tx.send(WorkerMsg::PreviewDone { session_id: app.session_id, result: Ok(result) }).unwrap();
+    app.tx.send(WorkerMsg::PreviewDone { session_id: app.session_id, index: app.current_frame_idx, result: Ok(result) }).unwrap();
     app.poll_messages(&egui::Context::default());
 }
 
@@ -863,6 +864,59 @@ fn rescan_keeps_mask_and_exclusions() {
 }
 
 #[test]
+fn a_late_preview_does_not_replace_the_frame_chosen_meanwhile() {
+    let dir = std::env::temp_dir().join(format!("tlstack_late_preview_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..5u16 {
+        let mut img = tlstack_core::image_buf::LinearImage::new_zeroed(64, 48);
+        img.data.fill(1000 * (i + 1));
+        let path = dir.join(format!("f{i}.tif"));
+        tlstack_core::io::save_image(&img, &path, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+    }
+    // The frame on screen when the preview ends: another one, or the same one again.
+    for (last, shown) in [(4, false), (2, true)] {
+        let mut app = TlStackApp::new_for_test();
+        TlStackApp::spawn_frame_loader_worker(Arc::clone(&app.frame_loader_slot), app.tx.clone());
+        app.cfg.input_color = tlstack_core::io::InputColorSpace::Linear;
+        app.load_input_dir(dir.clone());
+        assert_eq!(app.current_frame_idx, 2);
+        app.request_preview_stack();
+        assert!(app.is_previewing);
+        app.select_frame(4);
+        app.select_frame(last);
+        let start = std::time::Instant::now();
+        while app.is_previewing || app.is_loading_frame {
+            assert!(start.elapsed().as_secs() < 60, "the preview did not end");
+            app.poll_messages(&egui::Context::default());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let texts: Vec<&str> = app.toasts.visible().iter().map(|t| t.text.as_str()).collect();
+        assert!(!texts.iter().any(|t| t.contains("error")), "{texts:?}");
+        assert_eq!(app.current_image.as_ref().unwrap().data[0], 1000 * (last as u16 + 1), "frame on screen");
+        assert_eq!(app.stacked_preview.is_some(), shown, "going to {last}");
+        assert_eq!(app.view_mode == PreviewViewMode::Split, shown);
+        assert_eq!(texts.iter().any(|t| t.contains("Preview of frame 3 ")), !shown, "{texts:?}");
+        app.frame_loader_slot.0.lock().unwrap().shutdown = true;
+        app.frame_loader_slot.1.notify_one();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_preview_error_is_shown_on_another_frame_too() {
+    let mut app = TlStackApp::new_for_test();
+    app.is_previewing = true;
+    app.current_frame_idx = 4;
+    let failed = WorkerMsg::PreviewDone { session_id: app.session_id, index: 2, result: Err("no stars".into()) };
+    app.tx.send(failed).unwrap();
+    app.poll_messages(&egui::Context::default());
+    assert!(!app.is_previewing);
+    let toast = app.toasts.visible().iter().find(|t| t.text == "Preview error: no stars").expect("error toast");
+    assert!(toast.kind == crate::ui::toast::ToastKind::Error);
+}
+
+#[test]
 fn preview_done_reports_unaligned_frames() {
     let mut app = TlStackApp::new_for_test();
     app.is_previewing = true;
@@ -870,6 +924,7 @@ fn preview_done_reports_unaligned_frames() {
     app.tx
         .send(WorkerMsg::PreviewDone {
             session_id: app.session_id,
+            index: 0,
             result: Ok(tlstack_core::pipeline::PreviewResult {
                 reference_image: img(),
                 stacked_image: img(),
@@ -1054,6 +1109,7 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
     app2.tx
         .send(WorkerMsg::PreviewDone {
             session_id: app2.session_id,
+            index: 0,
             result: Ok(PreviewResult {
                 reference_image: tiny(),
                 stacked_image: tiny(),
