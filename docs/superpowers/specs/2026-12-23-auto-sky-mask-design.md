@@ -17,7 +17,8 @@ from the sequence itself; the brush corrects it. Approved by the user on 2026-12
 - Core module `auto_mask`. Up to 12 included frames, spread evenly plus the open one, reduced to 1,512 px on the long side
   and turned the way the user sees them, so "bottom" means the bottom of the picture on screen.
 - Ground = fine detail that stays, plus dark areas joined to it, reaching the bottom edge or the lower third of a side.
-  A dark area without detail of its own is a dim corner of the lens. Everything else joined to the top is sky.
+  A dark area without detail of its own is ground when most of its border is sharp (a black silhouette), else a dim corner of the lens.
+  Everything else joined to the top is sky.
 - The boundary moves to the strongest edge within 8 px (watershed on the median picture).
 - Fewer than 3 frames, or a camera that moved (the ground of a frame does not match the median): the open frame alone.
   The user is told to check the mask, also when two halves of the frames give different masks.

@@ -30,6 +30,8 @@ const MIN_SIDE: usize = 300;
 const DARK: f32 = 0.6;
 /// Share of a ground area that must have detail; a dim corner of the lens has none.
 const MIN_DETAIL_SHARE: f32 = 0.05;
+/// A large black silhouette has less, but most of its border is sharp.
+const MIN_SHARP_BORDER: f32 = 0.5;
 /// The boundary may move this far to reach the edge in the picture.
 const EDGE_REACH: usize = 8;
 /// Smaller shares of ground or sky are noise at the border.
@@ -415,17 +417,21 @@ fn label_sky(picture: &Plane) -> Option<Labels> {
     let at_top = |i: &usize| i / w == 0 || (on_side(*i) && i / w < h / 3);
 
     let base = keep_components(&detailed, w, h, |p| p.iter().any(at_bottom));
-    let rest = picture.data.iter().zip(&base).filter(|(_, &g)| !g);
-    let sky_level = quantile(rest.map(|(&v, _)| v).collect(), 0.5);
-    let candidate: Vec<bool> = picture
-        .data
-        .iter()
-        .zip(&detailed)
-        .map(|(&v, &d)| d || v < DARK * sky_level)
-        .collect();
+    let level = |rows: usize| {
+        let rest = picture.data[..rows * w].iter().zip(&base).filter(|(_, &g)| !g);
+        quantile(rest.map(|(&v, _)| v).collect(), 0.5)
+    };
+    // Black ground without detail can fill more than half of the picture, but not its top.
+    let sky_level = level(h).max(level(h.div_ceil(3)));
+    let dark: Vec<bool> = picture.data.iter().map(|&v| v < DARK * sky_level).collect();
+    let candidate: Vec<bool> = dark.iter().zip(&detailed).map(|(&k, &d)| k || d).collect();
     let ground = keep_components(&candidate, w, h, |p| {
         let with_detail = p.iter().filter(|&&i| detailed[i]).count();
-        with_detail as f32 > MIN_DETAIL_SHARE * p.len() as f32 && p.iter().any(at_bottom)
+        let border = p.iter().filter(|&&i| dark[i] && neighbors(i, w, h).any(|n| !dark[n]));
+        let (sharp, all) = border.fold((0, 0), |(sharp, all), &i| (sharp + detailed[i] as usize, all + 1));
+        p.iter().any(at_bottom)
+            && (with_detail as f32 > MIN_DETAIL_SHARE * p.len() as f32
+                || sharp as f32 > MIN_SHARP_BORDER * all as f32)
     });
     let not_ground: Vec<bool> = ground.iter().map(|g| !g).collect();
     let sky = keep_components(&not_ground, w, h, |p| p.iter().any(at_top));
@@ -660,6 +666,44 @@ mod tests {
         let (sky, note) = sky_of(planes).unwrap();
         assert_eq!(note, None);
         assert!(!sky.data[100 * W + 20] && !sky.data[300 * W + 75] && sky.data[40 * W + 20]);
+    }
+
+    /// Frame `k` of a large picture: `lower(x, y)` is the brightness as a share of the sky.
+    fn large(k: usize, lower: impl Fn(usize, usize) -> f32) -> Plane {
+        let (width, height) = (1512, 1008);
+        let data = (0..width * height).map(|i| {
+            let (x, y) = (i % width, i / width);
+            let star = if hash(x + 5 * k, y + 2 * k, 2) > 0.997 { 2.0 } else { 0.0 };
+            let share = lower(x, y);
+            0.1 * share * if share > 0.1 { 1.0 + star } else { 1.0 } + 0.002 * share * hash(x, y, 100 + k)
+        });
+        Plane { width, height, data: data.collect() }
+    }
+
+    #[test]
+    fn a_large_black_silhouette_without_detail_is_ground() {
+        for share in [0.1, 0.25, 0.4, 0.55, 0.7, 0.8] {
+            let ridge = |x: usize| 1008.0 * (1.0 - share) + 20.0 * (x as f32 / 90.0).sin();
+            let black = |x: usize, y: usize| if y as f32 > ridge(x) { 0.02 } else { 1.0 };
+            for count in [1, 6] {
+                let (sky, _) = sky_of((0..count).map(|k| large(k, black)).collect()).unwrap();
+                let wrong = (0..1512 * 1008).filter(|&i| sky.data[i] == (black(i % 1512, i / 1512) < 0.5)).count();
+                assert!(wrong < 1512 * 4, "{share} of ground, {count} frames: {wrong} wrong pixels");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dark_sky_without_an_edge_is_not_ground() {
+        // It gets darker towards the bottom or the corners, down to a tenth.
+        let down = |_: usize, y: usize| 1.0 - 0.9 * ((y as f32 - 300.0) / 600.0).clamp(0.0, 1.0);
+        let corners = |x: usize, y: usize| 1.0 - 0.9 * ((x as f32 - 756.0).hypot(y as f32 - 504.0) / 900.0).powi(3);
+        for (name, (sky, note)) in [
+            ("bottom", sky_of((0..6).map(|k| large(k, down)).collect()).unwrap()),
+            ("corners", sky_of((0..6).map(|k| large(k, corners)).collect()).unwrap()),
+        ] {
+            assert_eq!((note, sky.sky_share()), (Some(AutoMaskNote::AllSky), 1.0), "{name}");
+        }
     }
 
     #[test]
