@@ -1,6 +1,6 @@
 # Star correction: findings
 
-**Date:** 2026-12-24 | **Status:** built and tested on real nights, not released
+**Date:** 2026-12-24 | **Status:** built and tested on real nights, released in `v0.7.0`
 **Roadmap:** section 12, item 7 (own corner star correction close to BlurXTerminator)
 **Design:** `docs/superpowers/specs/2026-12-24-star-correction-design.md` (approved 2026-12-24)
 

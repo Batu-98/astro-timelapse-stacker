@@ -2,7 +2,7 @@
 
 All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
-## [Unreleased]
+## [0.7.0] — 2026-12-25
 
 ### Added
 - **RC Astro (optional):** BlurXTerminator and NoiseXTerminator can run on every stacked frame, right after stacking, for image sequence, video, single image, queue and *Run Preview Window*. The program calls the `rc-astro` command line tool that you installed and licensed yourself; nothing of RC Astro is included or downloaded. Off by default: switch it on in **Settings ▸ RC Astro**, then choose the tools in **Astro Settings**. BlurXTerminator changes the sky only when there is a sky mask, and skips starless frames. A missing licence stops a run before it starts, and a failure stops it with the name of the frame, so processed and unprocessed frames are never mixed.

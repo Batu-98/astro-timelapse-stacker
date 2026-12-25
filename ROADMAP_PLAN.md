@@ -1,7 +1,7 @@
 # Astro Timelapse Stacker — Long-Term Development Roadmap (v0.3.0 – v0.7.0)
 
 **Source:** [GitHub Issue #2 (`improvements`)](https://github.com/Batu-98/astro-timelapse-stacker/issues/2) + technical evaluation + [Fable review feedback](https://github.com/Batu-98/astro-timelapse-stacker/issues/2#issuecomment-7763170553)  
-**Current Base:** `v0.6.0` (Phases 0–6 shipped; open hand checks in §12 item 4)  
+**Current Base:** `v0.7.0` (Phases 0–7 shipped; open hand checks in §12 item 4)  
 **Working Style:** Primary roadmap for local development and rapid iteration. Each release is delivered in small, verifiable, backwards-compatible steps.
 
 ## Phase Status Summary
@@ -15,8 +15,8 @@
 | Phase 4 | `v0.4.5` | Streamlined layered masks & classical PSF star shape correction | **Done** |
 | Phase 5 | `v0.5.0` | Profile-guided `wgpu` GPU acceleration | **Done** |
 | Phase 6 | `v0.6.0` | Bundled Gaia catalog, ray-based plate solving & photometric star color | **Done** |
-| Phase 7 | `v0.7.0` | Optional RC Astro tools (NoiseXTerminator, BlurXTerminator) | **In progress** |
-| Later | not set | Own corner star correction close to BlurXTerminator (section 12, item 7) | **Built, not released** |
+| Phase 7 | `v0.7.0` | Optional RC Astro tools (NoiseXTerminator, BlurXTerminator) | **Done** |
+| Extra | `v0.7.0` | Own corner star correction close to BlurXTerminator (section 12, item 7) | **Done** |
 
 ---
 
@@ -300,7 +300,7 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
 
 ---
 
-## 10. Phase 7 (`v0.7.0`) — Optional RC Astro Tools (In Progress)
+## 10. Phase 7 (`v0.7.0`) — Optional RC Astro Tools (Shipped)
 
 **Focus:** NoiseXTerminator and BlurXTerminator on every stacked frame, without a new dependency. Design: `docs/superpowers/specs/2026-12-23-rc-astro-design.md`.
 
@@ -342,7 +342,7 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
    - *Options:* (A) keep it, so one look can be used on several folders; (B) start every new folder neutral, and use a preset to carry a look over.
 4. **Still to Check by Hand (2026-12-23):**
    - `[` / `]` with the physical AltGr key on a Turkish Q keyboard, and star saturation in the GUI preview (both fixed and tested without the GUI).
-   - The message and the output when no GPU is available, and *Find sky* (section 10 of the [manual checklist](docs/manual-test-checklist.md)).
+   - The message and the output when no GPU is available (section 7 of the [manual checklist](docs/manual-test-checklist.md)).
    - The status bar showed the same text for a long time during runs in parts. Not reproduced; the GUI already asks for a repaint every 33 ms during a run.
 5. **FITS Files Not Tested Yet (2026-12-23):**
    - Checked with real colour frames: N.I.N.A. (ToupTek ATR585C, `ROWORDER = 'TOP-DOWN'`) and ZWO Seestar S30 Pro (no `ROWORDER`). Both are upright, not mirrored and have the right colours, so frames with `BAYERPAT` and no `ROWORDER` are rightly taken as top row first.
