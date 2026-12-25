@@ -18,7 +18,7 @@ use tlstack_core::{
     load_watermark_preset, process_sequence, read_frame_meta, read_sequence_meta, relative_ev,
     resolve_optics, save_image, ComputeMode, DecodedFrame, DevelopConfig, EdgeHandling, FrameMeta,
     GroundMode, InputColorSpace, LinearImage, MeteorCoordMode, MeteorExportConfig,
-    MeteorSensitivity, OpticsOverride, Orientation, OutputFormat, OutputGamma, PassthroughMode,
+    MeteorSensitivity, OpticsOverride, Orientation, OutputFormat, OutputGamma, OutputMode, PassthroughMode,
     PerformanceProfile, PlateSolveConfig, PresetStackMode, RcAstroSettings, Sidecar, SkyMask, StackPreset,
     StarColorMode, TlError,
     VideoAspect, VideoCodec, VideoExportConfig, VideoFitMode, VideoQuality, VideoResolution,
@@ -140,7 +140,7 @@ struct DevelopArgs {
     sidecar: Option<PathBuf>,
 
     /// Do not load `sequence.tlstack.xml` from the input folder
-    #[arg(long)]
+    #[arg(long, conflicts_with = "sidecar")]
     no_sidecar: bool,
 
     /// Import Lightroom / Camera Raw .xmp sidecars found next to the frames (read only)
@@ -254,7 +254,7 @@ enum Commands {
         mask: Option<PathBuf>,
 
         /// Quick flat horizon line as fraction of height from top (e.g. 0.68 = top 68% sky)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "mask")]
         horizon: Option<f32>,
 
         /// Sky mask boundary feather radius in pixels (default: 12.0)
@@ -290,7 +290,7 @@ enum Commands {
         gamma: Option<GammaArg>,
 
         /// Output exposure adjustment in EV stops (default: 0.0)
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         exposure: Option<f32>,
 
         /// Output filename prefix (default: stacked_)
@@ -345,8 +345,8 @@ enum Commands {
         #[arg(long)]
         meteor_ref_frame: Option<usize>,
 
-        /// Shorthand: scan for meteor trails without writing stacked sequence frames
-        #[arg(long)]
+        /// Shorthand: scan for meteor trails without writing stacked sequence frames or a video
+        #[arg(long, conflicts_with = "video")]
         meteor_only: bool,
 
         /// Non-destructive output rotation in clockwise degrees (0, 90, 180, 270)
@@ -731,6 +731,19 @@ fn check_solve_options(solving: bool, options_given: bool) -> tlstack_core::Resu
         return Err(TlError::InvalidConfig(
             "--catalog, --focal-length and --pixel-pitch need --plate-solve or --star-color photometric.".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Refuse timelapse options when the preset makes one image of all frames, which ignores them.
+/// `options` holds each option and whether it was given.
+fn check_single_image_options(single: bool, options: &[(&str, bool)]) -> tlstack_core::Result<()> {
+    let given: Vec<&str> = options.iter().filter(|(_, given)| *given).map(|(name, _)| *name).collect();
+    if single && !given.is_empty() {
+        return Err(TlError::InvalidConfig(format!(
+            "The preset makes a single image of all frames, so {} would have no effect. Leave it out, or use a timelapse preset.",
+            given.join(", ")
+        )));
     }
     Ok(())
 }
@@ -1222,6 +1235,18 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 Some(ref p) => StackPreset::load_from_file(p)?,
                 None => StackPreset::default(),
             };
+            check_single_image_options(
+                active_preset.output_mode == OutputMode::SingleImage,
+                &[
+                    ("--window", window.is_some()),
+                    ("--stride", stride.is_some()),
+                    ("--edge", edge.is_some()),
+                    ("--video", video.is_some()),
+                    ("--meteor-tiff", meteor_tiff.is_some()),
+                    ("--meteor-only", meteor_only),
+                    ("--anti-flicker", anti_flicker),
+                ],
+            )?;
 
             if let Some(w) = window {
                 active_preset.window_size = w;
@@ -1295,6 +1320,10 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
             }
             if no_sequence || meteor_only {
                 active_preset.write_sequence = false;
+            }
+            if meteor_only {
+                // The preset may ask for a video, which needs every stacked frame.
+                active_preset.enable_video = false;
             }
             if let Some(ms) = meteor_sensitivity {
                 active_preset.meteor_sensitivity = match ms {
@@ -1376,10 +1405,10 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 );
             }
             if flip_h {
-                active_preset.orientation.toggle_flip_h();
+                active_preset.orientation.flip_h = true;
             }
             if flip_v {
-                active_preset.orientation.toggle_flip_v();
+                active_preset.orientation.flip_v = true;
             }
             if let Some(ref wp_name) = watermark_preset {
                 let loaded = load_watermark_preset(wp_name)?;
@@ -1920,6 +1949,72 @@ mod tests {
         std::fs::write(dir.join("manifest.json"), "").unwrap();
         assert_eq!(catalog_dir(Some(&dir)), Some(dir.clone()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn options_that_contradict_each_other_are_refused() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(["tlstack", "stack", "-i", "in", "-o", "out"].iter().chain(extra))
+        };
+        for pair in [
+            ["--meteor-only", "--video=a.mp4"],
+            ["--mask=m.png", "--horizon=0.6"],
+            ["--sidecar=s.xml", "--no-sidecar"],
+        ] {
+            assert!(parse(&pair).is_err(), "{pair:?}");
+            assert!(parse(&pair[..1]).is_ok() && parse(&pair[1..]).is_ok(), "{pair:?}");
+        }
+        assert!(parse(&["--exposure", "-1.5"]).is_ok());
+    }
+
+    /// The preset that `stack` makes of `preset` and the options `extra`, or its error.
+    fn resolved(tag: &str, preset: &StackPreset, extra: &[&str]) -> Result<StackPreset, String> {
+        let dir = std::env::temp_dir().join(format!("tlstack_cli_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let (from, to) = (path("from.toml"), path("to.toml"));
+        preset.save_to_file(Path::new(&from)).unwrap();
+        let (input, output) = (path(""), path("out"));
+        let args = ["tlstack", "stack", "-i", &input, "-o", &output, "--preset", &from, "--save-preset", &to];
+        // There are no frames: it stops after the preset is saved.
+        let error = run(Cli::try_parse_from(args.iter().chain(extra)).unwrap()).unwrap_err().to_string();
+        let saved = StackPreset::load_from_file(Path::new(&to));
+        let _ = std::fs::remove_dir_all(&dir);
+        saved.map_err(|_| error)
+    }
+
+    #[test]
+    fn flip_options_switch_on_what_the_preset_may_have_on_already() {
+        for on in [false, true] {
+            let mut preset = StackPreset::default();
+            (preset.orientation.flip_h, preset.orientation.flip_v) = (on, on);
+            let got = resolved("flip", &preset, &["--flip-h"]).unwrap().orientation;
+            assert_eq!((got.flip_h, got.flip_v), (true, on));
+            let got = resolved("flip", &preset, &["--flip-v"]).unwrap().orientation;
+            assert_eq!((got.flip_h, got.flip_v), (on, true));
+        }
+    }
+
+    #[test]
+    fn meteor_only_leaves_out_the_video_of_the_preset() {
+        let preset = StackPreset { enable_video: true, ..Default::default() };
+        assert!(resolved("meteor", &preset, &[]).unwrap().enable_video);
+        let got = resolved("meteor", &preset, &["--meteor-only"]).unwrap();
+        assert!(!got.enable_video && !got.write_sequence && got.enable_meteor_tiff);
+    }
+
+    #[test]
+    fn a_single_image_preset_refuses_timelapse_options() {
+        let preset = StackPreset { output_mode: OutputMode::SingleImage, ..Default::default() };
+        assert!(resolved("single", &preset, &["--kappa", "3", "--format", "png16"]).is_ok());
+        let error = resolved("single", &preset, &["--window", "5", "--anti-flicker"]).unwrap_err();
+        assert!(error.contains("--window, --anti-flicker would"), "{error}");
+        for option in ["--stride=2", "--edge=keep", "--video=a.mp4", "--meteor-tiff", "--meteor-only"] {
+            let error = resolved("single", &preset, &[option]).unwrap_err();
+            assert!(error.contains(option.split('=').next().unwrap()), "{error}");
+            assert!(resolved("single", &StackPreset::default(), &[option]).is_ok(), "{option}");
+        }
     }
 
     #[test]
