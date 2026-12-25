@@ -5,7 +5,7 @@ use crate::ui::widgets::*;
 impl TlStackApp {
     pub(crate) fn section_mask(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Ground handling").weak());
-        segmented(
+        let mode = segmented(
             ui,
             &mut self.cfg.stack.ground_mode,
             &[
@@ -17,6 +17,10 @@ impl TlStackApp {
         .on_hover_text(
             "Freeze + Stack: stack the foreground without star warping. Ref only: take the foreground from the reference frame (keeps moving lights/water). All sky: no ground mask.",
         );
+        if mode.changed() {
+            // The astro stage and the sky layers follow the mask, which All sky leaves out.
+            self.schedule_preview_refresh();
+        }
         if self.cfg.stack.ground_mode == GroundMode::AllSky {
             self.tool = CanvasTool::Pan;
             info_box(ui, ph::INFO, "All-sky mode aligns and stacks the entire frame as sky; no mask is needed.");

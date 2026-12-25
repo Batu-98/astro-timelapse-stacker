@@ -244,7 +244,7 @@ Press `?` in the app for the full list. Single-letter keys are ignored while a t
 | `L` / `S` / `M` | Frames panel / alignment stars / sky mask overlay |
 | `P` / `B` / `E` / `H` | Pan / Paint Sky / Erase Ground / Horizon Line (`B`, `E`, `H` open the mask tools) |
 | `[` / `]` | Decrease / Increase brush size (sky mask or active mask layer) |
-| `Ctrl+Z` | Undo mask edit (sky mask, or the mask layer being edited) |
+| `Ctrl+Z` | Undo mask edit (the mask layers while the Photo Adjustments & Masks card is open, else the sky mask) |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo mask layer edit |
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | New session / Open input folder / Save preset as… |
 | `?` / `Esc` | Show / close the shortcuts window |

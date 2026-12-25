@@ -160,29 +160,16 @@ impl TlStackApp {
     /// Oriented proxy of the stacked frame `stk`, with the astro stage applied when it is on.
     pub(super) fn stacked_proxy_with_astro(&mut self, stk: &LinearImage, max_dim: u32) -> Arc<LinearImage> {
         let mix = self.star_mix();
+        // Hashing a full-resolution mask is too slow to repeat on every slider step.
+        let mask_key = if self.cfg.astro.is_active() { self.sky_mask_key() } else { None };
         let source = StackedSource::new(stk, self.corrected_preview.as_deref(), mix, self.stacked_preview_gen);
         if !self.cfg.astro.is_active() {
             return source.proxy(&mut self.stage_cache, max_dim, self.cfg.orientation);
-        }
-        // Hashing a full-resolution mask is too slow to repeat on every slider step.
-        if self.mask_tex_dirty {
-            self.astro_mask_key = None;
         }
         let mask = self
             .sky_mask
             .as_ref()
             .filter(|_| self.cfg.stack.ground_mode != GroundMode::AllSky);
-        let mask_key = mask.map(|m| {
-            *self.astro_mask_key.get_or_insert_with(|| {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                (m.width, m.height).hash(&mut h);
-                for a in &m.alpha {
-                    h.write_u32(a.to_bits());
-                }
-                h.finish()
-            })
-        });
         // The stars belong to `stacked_preview_gen`, which is part of the cache key.
         let refs = match &self.star_color_refs {
             Some(Ok(refs)) => Some(refs.as_ref()),
@@ -372,13 +359,14 @@ impl TlStackApp {
         } else {
             let max_dim = self.compute.effective_proxy_max_dim().min(max_tex_side.max(64));
             let proxy = self.stacked_proxy_with_astro(source, max_dim);
+            let mask_key = if self.cfg.astro.is_active() { self.sky_mask_key() } else { None };
             let key = hash_stage_key(&(
                 StageId::AstroProxy,
                 self.stacked_source(source).key,
                 max_dim,
                 self.cfg.orientation,
                 self.cfg.astro.cache_key(),
-                self.astro_mask_key,
+                mask_key,
             ));
             match self.developed(&proxy, Some((1, key)), self.cfg.orientation) {
                 Some(img) => img.to_srgb_u8_preview(max_dim, self.preview_exposure),

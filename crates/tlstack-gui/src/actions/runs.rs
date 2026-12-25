@@ -137,6 +137,12 @@ impl TlStackApp {
         }
         self.current_frame_idx = idx;
         self.sync_develop_to_frame();
+        self.queue_current_frame();
+    }
+
+    /// Have the current frame read in the background.
+    pub(crate) fn queue_current_frame(&mut self) {
+        let idx = self.current_frame_idx;
         self.is_loading_frame = true;
         let session_id = self.session_id;
         let path = self.input_frames[idx].clone();
@@ -248,6 +254,7 @@ impl TlStackApp {
         ));
         let session_id = self.session_id;
         let index = self.current_frame_idx;
+        let input_color = self.cfg.input_color;
         let mask = self.sky_mask.clone();
         let mut cfg = self.build_effective_config();
         cfg.window_size = count;
@@ -289,6 +296,7 @@ impl TlStackApp {
             let _ = tx.send(WorkerMsg::PreviewDone {
                 session_id,
                 index,
+                input_color,
                 result: res,
             });
         });

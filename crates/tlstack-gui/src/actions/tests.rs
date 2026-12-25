@@ -30,6 +30,7 @@ fn proxy_cache_follows_a_rerun_preview_and_hits_on_orientation_change() {
     let preview = |v: u16| WorkerMsg::PreviewDone {
         session_id: 1,
         index: 0,
+        input_color: InputColorSpace::Srgb,
         result: Ok(tlstack_core::pipeline::PreviewResult {
             reference_image: flat_image(v),
             stacked_image: flat_image(v + 1),
@@ -620,7 +621,7 @@ fn send_star_preview(app: &mut TlStackApp, plain: u16, corrected: Option<u16>, s
             skipped: skipped.map(Into::into),
         }),
     };
-    app.tx.send(WorkerMsg::PreviewDone { session_id: app.session_id, index: app.current_frame_idx, result: Ok(result) }).unwrap();
+    app.tx.send(WorkerMsg::PreviewDone { session_id: app.session_id, index: app.current_frame_idx, input_color: InputColorSpace::Srgb, result: Ok(result) }).unwrap();
     app.poll_messages(&egui::Context::default());
 }
 
@@ -908,7 +909,7 @@ fn a_preview_error_is_shown_on_another_frame_too() {
     let mut app = TlStackApp::new_for_test();
     app.is_previewing = true;
     app.current_frame_idx = 4;
-    let failed = WorkerMsg::PreviewDone { session_id: app.session_id, index: 2, result: Err("no stars".into()) };
+    let failed = WorkerMsg::PreviewDone { session_id: app.session_id, index: 2, input_color: InputColorSpace::Srgb, result: Err("no stars".into()) };
     app.tx.send(failed).unwrap();
     app.poll_messages(&egui::Context::default());
     assert!(!app.is_previewing);
@@ -925,6 +926,7 @@ fn preview_done_reports_unaligned_frames() {
         .send(WorkerMsg::PreviewDone {
             session_id: app.session_id,
             index: 0,
+            input_color: InputColorSpace::Srgb,
             result: Ok(tlstack_core::pipeline::PreviewResult {
                 reference_image: img(),
                 stacked_image: img(),
@@ -1110,6 +1112,7 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
         .send(WorkerMsg::PreviewDone {
             session_id: app2.session_id,
             index: 0,
+            input_color: InputColorSpace::Srgb,
             result: Ok(PreviewResult {
                 reference_image: tiny(),
                 stacked_image: tiny(),
@@ -2601,4 +2604,153 @@ fn frames_panel_keeps_its_width_and_shift_click_excludes_a_range() {
     let off: Vec<usize> = (0..40).filter(|&i| !app.frame_enabled[i]).collect();
     assert_eq!(off.len(), 5, "{off:?}");
     assert_eq!(off[4] - off[0], 4);
+}
+
+/// Clicks the text `label` in what `ui` draws.
+fn click_text(app: &mut TlStackApp, label: &str, mut ui: impl FnMut(&mut TlStackApp, &mut egui::Ui)) {
+    let ctx = egui::Context::default();
+    crate::ui::icons::install_fonts(&ctx);
+    let mut time = 0.0;
+    let mut frame = |events: Vec<egui::Event>| {
+        time += 0.1;
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 1200.0)));
+        let input = egui::RawInput { screen_rect, time: Some(time), events, ..Default::default() };
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |u| ui(app, u));
+        })
+    };
+    frame(vec![]);
+    let at = frame(vec![])
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() / 2.0),
+            _ => None,
+        })
+        .expect("the label is drawn");
+    frame(vec![egui::Event::PointerMoved(at)]);
+    frame(vec![mouse(at, true)]);
+    frame(vec![mouse(at, false)]);
+}
+
+#[test]
+fn a_new_ground_mode_redraws_the_preview() {
+    let mut app = TlStackApp::new_for_test();
+    // Stars on a dark sky, all of it masked as ground.
+    let mut img = LinearImage::new_zeroed(160, 160);
+    for (i, px) in img.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let (dx, dy) = ((i % 160 % 32) as f32 - 16.0, (i / 160 % 32) as f32 - 16.0);
+        px.fill(3000 + (40000.0 * (-(dx * dx + dy * dy) / 8.0).exp()) as u16);
+    }
+    app.sky_mask = Some(SkyMask::empty(160, 160));
+    app.stacked_preview = Some(img);
+    app.cfg.astro.star_reduction_enabled = true;
+    app.cfg.astro.star_reduction_strength = 1.0;
+    app.cfg.develop.enabled = true;
+    app.cfg.develop.clarity = 60.0;
+    app.cfg.masks.enabled = true;
+    app.add_layer(LayerKind::Sky);
+    app.cfg.masks.layers[0].adjust.exposure = 1.0;
+    let ctx = egui::Context::default();
+    app.rebuild_textures_if_needed(&ctx);
+    app.pending_preview_since = None;
+    let shown = |app: &mut TlStackApp| {
+        let source = app.stacked_preview.clone().unwrap();
+        app.build_stacked_preview_rgb(&source, 4096, None).2
+    };
+    let masked = shown(&mut app);
+    click_text(&mut app, "All sky", |app, ui| app.section_mask(ui));
+    assert!(app.cfg.stack.ground_mode == GroundMode::AllSky);
+    assert!(app.pending_preview_since.is_some(), "a refresh is due");
+    let all_sky = shown(&mut app);
+    assert!(all_sky != masked);
+    // Nothing left in a cache from the other mode.
+    app.stage_cache.clear();
+    app.layer_planes = None;
+    app.astro_mask_key = None;
+    assert!(shown(&mut app) == all_sky);
+
+    app.pending_preview_since = None;
+    click_text(&mut app, "Ref only", |app, ui| app.section_mask(ui));
+    assert!(app.pending_preview_since.is_some());
+    assert!(shown(&mut app) == masked);
+}
+
+#[test]
+fn a_new_input_gamma_reads_the_frame_again() {
+    let waiting = |app: &TlStackApp| app.frame_loader_slot.0.lock().unwrap().pending.take().map(|p| (p.1, p.3));
+    let open = |name: &str| {
+        let mut app = TlStackApp::new_for_test();
+        app.input_frames = vec!["a.tif".into(), name.into()];
+        app.frame_enabled = vec![true; 2];
+        app.current_frame_idx = 1;
+        app.current_image = Some(flat_image(1));
+        app.stacked_preview = Some(flat_image(2));
+        app
+    };
+    let mut app = open("b.tif");
+    click_text(&mut app, "Linear", |app, ui| app.section_sequence(ui));
+    assert_eq!(waiting(&app), Some((1, InputColorSpace::Linear)));
+    assert!(app.is_loading_frame && app.stacked_preview.is_none());
+
+    // Reset brings sRGB back; a preset with the same gamma reads nothing.
+    app.reset_settings_to_defaults();
+    assert_eq!(waiting(&app), Some((1, InputColorSpace::Srgb)));
+    app.reset_settings_to_defaults();
+    assert_eq!(waiting(&app), None);
+
+    // RAW and FITS files do not use this setting.
+    for name in ["b.nef", "b.fits"] {
+        let mut app = open(name);
+        click_text(&mut app, "Linear", |app, ui| app.section_sequence(ui));
+        assert_eq!(app.cfg.input_color, InputColorSpace::Linear);
+        assert!(waiting(&app).is_none() && app.stacked_preview.is_some(), "{name}");
+    }
+}
+
+#[test]
+fn a_preview_with_the_old_input_gamma_is_not_shown() {
+    for (name, shown) in [("a.tif", false), ("a.nef", true)] {
+        let mut app = TlStackApp::new_for_test();
+        app.input_frames = vec![name.into()];
+        app.is_previewing = true;
+        app.cfg.input_color = InputColorSpace::Linear;
+        // Started while the setting was sRGB.
+        send_star_preview(&mut app, 1000, None, None);
+        assert!(!app.is_previewing);
+        assert_eq!(app.stacked_preview.is_some(), shown, "{name}");
+        assert_eq!(app.toasts.visible().iter().any(|t| t.text.contains("old input gamma")), !shown);
+    }
+}
+
+#[test]
+fn undo_keys_belong_to_the_layers_while_their_card_is_open() {
+    use crate::panels::sidebar::Section;
+    let ctx = egui::Context::default();
+    let mut t = 0.0;
+    let mut press = |app: &mut TlStackApp, key: egui::Key| {
+        let event = |pressed| egui::Event::Key {
+            key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::CTRL,
+        };
+        let input = egui::RawInput { modifiers: egui::Modifiers::CTRL, time: Some(t), events: vec![event(true), event(false)], ..Default::default() };
+        t += 0.05;
+        let _ = ctx.run(input, |ctx| app.handle_keyboard_shortcuts(ctx));
+    };
+    let mut app = TlStackApp::new_for_test();
+    app.sky_mask = Some(SkyMask::full_sky(8, 8));
+    app.fill_mask(false);
+    let ground = |app: &TlStackApp| app.sky_mask.as_ref().unwrap().alpha[0] == 0.0;
+    app.set_open_section(Some(Section::Develop));
+    app.add_layer(LayerKind::Sky);
+    assert!(app.tool == CanvasTool::Pan, "a sky layer has nothing to drag");
+    press(&mut app, egui::Key::Z);
+    assert!(app.cfg.masks.layers.is_empty() && ground(&app));
+    press(&mut app, egui::Key::Z);
+    assert!(ground(&app), "nothing left to undo here: the sky mask stays");
+    press(&mut app, egui::Key::Y);
+    assert_eq!(app.cfg.masks.layers.len(), 1);
+
+    app.set_open_section(Some(Section::Mask));
+    press(&mut app, egui::Key::Z);
+    assert!(!ground(&app) && app.cfg.masks.layers.len() == 1);
 }

@@ -16,6 +16,7 @@ pub(crate) enum WorkerMsg {
         session_id: u64,
         /// The frame that was on screen when the preview started.
         index: usize,
+        input_color: InputColorSpace,
         result: Result<PreviewResult, String>,
     },
     BatchProgress(ProgressUpdate),
@@ -160,6 +161,7 @@ impl TlStackApp {
                 WorkerMsg::PreviewDone {
                     session_id,
                     index,
+                    input_color,
                     result: Ok(res),
                 } => {
                     self.is_previewing = false;
@@ -172,6 +174,13 @@ impl TlStackApp {
                             "Preview of frame {} finished, but another frame is shown now. Click Preview to stack this one.",
                             index + 1
                         ));
+                        continue;
+                    }
+                    if input_color != self.cfg.input_color && self.input_color_matters() {
+                        self.notify(
+                            ToastKind::Info,
+                            "The preview finished with the old input gamma. Click Preview to stack it again.",
+                        );
                         continue;
                     }
                     self.current_image = Some(res.reference_image);

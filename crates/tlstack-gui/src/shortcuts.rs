@@ -19,7 +19,7 @@ pub(crate) const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Mask", "E", "Erase ground"),
     ("Mask", "H", "Horizon line"),
     ("Mask", "[ / ]", "Smaller / larger brush"),
-    ("Mask", "Ctrl+Z", "Undo mask edit (sky mask, or the mask layer being edited)"),
+    ("Mask", "Ctrl+Z", "Undo sky mask edit, or layer edit while the mask layers are open"),
     ("Mask", "Ctrl+Y / Ctrl+Shift+Z", "Redo mask layer edit"),
     ("File", "Ctrl+N", "New session"),
     ("File", "Ctrl+O", "Open input folder"),
@@ -177,8 +177,10 @@ impl TlStackApp {
             }
         });
 
-        // While a mask layer is being edited on the image, undo / redo belong to the layers.
-        let layers_have_focus = self.tool == CanvasTool::EditLayer;
+        // While the card with the mask layers is open, undo / redo belong to them, also when the
+        // selected layer has nothing to drag. The sky mask is not in sight then.
+        let layers_have_focus =
+            self.tool == CanvasTool::EditLayer || self.open_section == Some(crate::panels::sidebar::Section::Develop);
         if do_redo_layers && layers_have_focus {
             self.redo_layers();
         }

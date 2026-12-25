@@ -38,11 +38,14 @@ impl TlStackApp {
         });
 
         ui.label(egui::RichText::new("Input gamma (TIFF, PNG, JPEG)").weak());
-        segmented(
+        let gamma = segmented(
             ui,
             &mut self.cfg.input_color,
             &[(InputColorSpace::Srgb, "sRGB"), (InputColorSpace::Linear, "Linear")],
         );
+        if gamma.changed() {
+            self.after_input_color_change();
+        }
 
         if self.input_dir.is_some() {
             self.sequence_metadata_block(ui);

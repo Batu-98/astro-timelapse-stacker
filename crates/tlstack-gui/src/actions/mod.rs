@@ -102,6 +102,7 @@ impl TlStackApp {
         let keep_develop = self.cfg.develop.clone();
         let keep_keyframes = self.cfg.keyframes.clone();
         let keep_masks = self.cfg.masks.clone();
+        let input_color_before = self.cfg.input_color;
         self.selected_preset_name = if p.name.trim().is_empty() {
             "Custom".to_string()
         } else {
@@ -114,6 +115,9 @@ impl TlStackApp {
         self.cfg.develop = keep_develop;
         self.cfg.keyframes = keep_keyframes;
         self.cfg.masks = keep_masks;
+        if self.cfg.input_color != input_color_before {
+            self.after_input_color_change();
+        }
         self.mode_choice = match p.stack_mode {
             PresetStackMode::KappaSigma => StackModeChoice::KappaSigma,
             PresetStackMode::Mean => StackModeChoice::Mean,
@@ -527,13 +531,32 @@ impl TlStackApp {
         if new_idx >= self.input_frames.len() || new_idx == self.current_frame_idx {
             return;
         }
+        self.drop_stacked_preview();
+        self.request_load_frame(new_idx);
+    }
+
+    fn drop_stacked_preview(&mut self) {
         self.preview_full_res = false;
         self.stacked_preview = None;
         self.corrected_preview = None;
         self.stacked_tex = None;
         self.preview_stars.clear();
         self.view_mode = PreviewViewMode::Original;
-        self.request_load_frame(new_idx);
+    }
+
+    /// Whether the input gamma setting changes how the current frame is read.
+    pub(crate) fn input_color_matters(&self) -> bool {
+        self.input_frames
+            .get(self.current_frame_idx)
+            .is_some_and(|p| !tlstack_core::io::is_raw_path(p) && !tlstack_core::io::is_fits_path(p))
+    }
+
+    /// The input gamma changed: read the frame on screen again. Its stack is outdated too.
+    pub(crate) fn after_input_color_change(&mut self) {
+        if self.input_color_matters() {
+            self.drop_stacked_preview();
+            self.queue_current_frame();
+        }
     }
 
     pub(crate) fn step_frame(&mut self, delta: isize) {
