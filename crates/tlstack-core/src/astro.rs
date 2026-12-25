@@ -605,6 +605,23 @@ fn sky_alpha(mask: Option<&SkyMask>, w: u32, h: u32) -> impl Fn(u32, u32) -> f32
     }
 }
 
+/// True when [`sky_alpha`] is exactly `1.0` at every pixel up to `r` px from `(x, y)`, so that a
+/// star far from the ground needs no look at the mask for each of its pixels.
+fn only_sky(mask: Option<&SkyMask>, w: u32, h: u32, (x, y): (i32, i32), r: i32) -> bool {
+    let Some(m) = mask.filter(|m| m.width > 0 && m.height > 0) else { return true };
+    // Mask pixels that the samples read, with one more on each side against rounding.
+    let span = |at: i32, size: u32, mask_size: u32| {
+        let place = |v: i32| (v as f32 + 0.5) * (mask_size as f32 / size as f32) - 0.5;
+        let last = mask_size as i32 - 1;
+        let low = (place(at - r).floor() as i32 - 1).clamp(0, last);
+        let high = (place(at + r).ceil() as i32 + 1).clamp(0, last);
+        (low as usize, high as usize)
+    };
+    let ((x0, x1), (y0, y1)) = (span(x, w, m.width), span(y, h, m.height));
+    let row = m.width as usize;
+    (y0..=y1).all(|y| m.alpha[y * row + x0..=y * row + x1].iter().all(|&a| a == 1.0))
+}
+
 /// Apply `gain` strictly to star discs (excess light above each star's local sky background),
 /// leaving the sky background, foreground/ground, and clipped star cores untouched.
 fn apply_star_color_gain(
@@ -638,6 +655,13 @@ fn apply_star_color_gain(
     // visits its own stars in the original order and touches only its own rows, which gives
     // the same result as one serial sweep, bit for bit.
     let (img_wu, img_hu) = (img_w as usize, img_h as usize);
+    let in_sky: Vec<bool> = active
+        .iter()
+        .map(|(_, shape)| {
+            let r = (2.0 * shape.hwhm + 1.0 + feather).ceil() as i32;
+            only_sky(mask, img_w, img_h, (shape.cx.round() as i32, shape.cy.round() as i32), r)
+        })
+        .collect();
     let n_bands = img_hu.div_ceil(GAIN_BAND_ROWS);
     let mut band_stars: Vec<Vec<usize>> = vec![Vec::new(); n_bands];
     for (i, (_, shape)) in active.iter().enumerate() {
@@ -683,7 +707,8 @@ fn apply_star_color_gain(
                                 continue;
                             }
                             let d = ((x as f32 - shape.cx).powi(2) + (y as f32 - shape.cy).powi(2)).sqrt();
-                            let w_f = (1.0 - smoothstep(core, outer, d)) * snr_w * sky_alpha(x as u32, y as u32);
+                            let sky = if in_sky[i] { 1.0 } else { sky_alpha(x as u32, y as u32) };
+                            let w_f = (1.0 - smoothstep(core, outer, d)) * snr_w * sky;
                             let w_u8 = (w_f * 255.0).round().clamp(0.0, 255.0) as u8;
                             if w_u8 == 0 {
                                 continue;
@@ -798,6 +823,8 @@ fn reduce_stars(
         let r = radius.ceil() as i32;
         let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
         let inside = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h;
+        // The samples stay within the disc; two more pixels for rounding and interpolation.
+        let mask = mask.filter(|_| !only_sky(mask, img.width, img.height, (ix, iy), r + 2));
         let side = (2 * r + 1) as usize;
         patch.clear();
         patch.resize(side * side, [0.0; 3]);
@@ -871,6 +898,8 @@ fn saturate_stars(
         let outer = core + feather;
         let r = outer.ceil() as i32;
         let (ix, iy) = (shape.cx.round() as i32, shape.cy.round() as i32);
+        let in_sky = only_sky(mask, img.width, img.height, (ix, iy), r);
+        let alpha = |x: i32, y: i32| if in_sky { 1.0 } else { alpha(x as u32, y as u32) };
         let disc = |f: &mut dyn FnMut(i32, i32, f32)| {
             for dy in -r..=r {
                 let y = iy + dy;
@@ -892,7 +921,7 @@ fn saturate_stars(
         disc(&mut |x, y, d| {
             if d <= core {
                 let rgb = img.get_rgb_f32(x as u32, y as u32);
-                let sky = alpha(x as u32, y as u32);
+                let sky = alpha(x, y);
                 for c in 0..3 {
                     flux[c] += (rgb[c] - shape.bg[c]) * sky;
                 }
@@ -911,7 +940,7 @@ fn saturate_stars(
 
         let mut edits: Vec<(i32, i32, [f32; 3])> = Vec::new();
         disc(&mut |x, y, d| {
-            let weight = (1.0 - smoothstep(core, outer, d)) * alpha(x as u32, y as u32);
+            let weight = (1.0 - smoothstep(core, outer, d)) * alpha(x, y);
             if weight <= 0.0 {
                 return;
             }
@@ -1667,6 +1696,35 @@ mod tests {
         for (x, y) in [(0, 0), (239, 0), (0, 179), (239, 179), (120, 90)] {
             assert_eq!(alpha(x, y), 1.0, "{x},{y}");
         }
+    }
+
+    #[test]
+    fn only_sky_means_that_no_pixel_around_has_ground() {
+        for (mw, mh) in [(240u32, 180u32), (24, 18), (97, 61), (500, 400)] {
+            let mut mask = SkyMask::full_sky(mw, mh);
+            // Ground from half height on, with a soft row above it, and a hole in the sky.
+            let half = (mh / 2 * mw) as usize;
+            mask.alpha[half..].fill(0.0);
+            mask.alpha[half - mw as usize..half].fill(0.9999);
+            mask.alpha[(mh / 6 * mw + mw / 4) as usize] = 0.5;
+            let alpha = sky_alpha(Some(&mask), 240, 180);
+            let (mut clear, mut mixed) = (0, 0);
+            for y in (-3..183).step_by(3) {
+                for x in (-3..243).step_by(3) {
+                    let r = 4;
+                    let all = (y - r..=y + r).all(|v| {
+                        (x - r..=x + r).all(|u| {
+                            !(0..240).contains(&u) || !(0..180).contains(&v) || alpha(u as u32, v as u32) == 1.0
+                        })
+                    });
+                    let found = only_sky(Some(&mask), 240, 180, (x, y), r);
+                    assert!(all || !found, "{mw}x{mh}: ground near {x},{y} was missed");
+                    if found { clear += 1 } else { mixed += 1 }
+                }
+            }
+            assert!(clear > 500 && mixed > 500, "{mw}x{mh}: {clear} clear, {mixed} mixed");
+        }
+        assert!(only_sky(None, 240, 180, (5, 5), 4));
     }
 
     #[test]

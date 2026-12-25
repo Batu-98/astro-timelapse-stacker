@@ -458,7 +458,14 @@ mod tests {
             }
         }
         let smears = t.tracks.iter().map(|t| t.smear);
-        let ours = fixes.iter().zip(smears).filter(|(f, smear)| *smear > 0.20 && f.strength > 0.5).count();
+        // The script gives the full correction from a smear of 0.35, the program from 0.25. Take
+        // that intended difference out, so that only the tracking is compared.
+        let as_script = |f: &StarFix, smear: f32| {
+            let smooth = super::super::smooth;
+            let bright = smooth(100.0, 600.0, f.mean_snr).max(f.clip * smooth(30.0, 60.0, f.mean_snr));
+            f.strength * smooth(0.10, 0.35 - 0.17 * bright, smear) / smooth(0.10, 0.25 - 0.07 * bright, smear)
+        };
+        let ours = fixes.iter().zip(smears).filter(|(f, smear)| *smear > 0.20 && as_script(f, *smear) > 0.5).count();
         // x, y, strength, snr, clip, smear, windows, light.
         let theirs = rows("trk30.npy".into()).iter().filter(|r| r[5] > 0.20 && r[2] > 0.5).count();
         eprintln!("corrected by more than half: {ours}, script {theirs}");
