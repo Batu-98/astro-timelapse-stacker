@@ -34,6 +34,31 @@ impl Default for StarDetectConfig {
     }
 }
 
+/// Gives cells without sky the mean of their neighbours, going outwards from the sky. The sky next
+/// to them is interpolated between cells, so an empty cell must not count as black.
+fn fill_ground_cells(mut grid: Vec<Option<f32>>, columns: usize) -> Vec<f32> {
+    let rows = grid.len() / columns;
+    while grid.iter().any(Option::is_none) && grid.iter().any(Option::is_some) {
+        let known = grid.clone();
+        for (i, cell) in grid.iter_mut().enumerate().filter(|(_, cell)| cell.is_none()) {
+            let (cx, cy) = (i % columns, i / columns);
+            let (mut sum, mut count) = (0.0f32, 0.0f32);
+            for y in cy.saturating_sub(1)..(cy + 2).min(rows) {
+                for x in cx.saturating_sub(1)..(cx + 2).min(columns) {
+                    if let Some(v) = known[y * columns + x] {
+                        sum += v;
+                        count += 1.0;
+                    }
+                }
+            }
+            if count > 0.0 {
+                *cell = Some(sum / count);
+            }
+        }
+    }
+    grid.into_iter().map(|cell| cell.unwrap_or(0.0)).collect()
+}
+
 /// Detect stars with sub-pixel centroid accuracy inside the sky region.
 /// Uses coarse-grid local background estimation so light pollution gradients and Milky Way
 /// core brightness do not suppress faint stars or bias centroids.
@@ -76,7 +101,7 @@ pub fn detect_stars(
     let cell = (w.min(h) / 24).clamp(16, 64);
     let gx = w.div_ceil(cell);
     let gy = h.div_ceil(cell);
-    let mut bg_grid = vec![0.0f32; gx * gy];
+    let mut bg_grid: Vec<Option<f32>> = vec![None; gx * gy];
 
     bg_grid
         .par_iter_mut()
@@ -104,9 +129,11 @@ pub fn detect_stars(
                 samples.sort_unstable_by(|a, b| a.total_cmp(b));
                 // 35th percentile estimates sky background cleanly even in star-dense Milky Way regions
                 let idx = (samples.len() as f32 * 0.35) as usize;
-                *bg_out = samples[idx.min(samples.len() - 1)];
+                *bg_out = Some(samples[idx.min(samples.len() - 1)]);
             }
         });
+
+    let bg_grid = fill_ground_cells(bg_grid, gx);
 
     let sample_bg = |x: usize, y: usize| -> f32 {
         let fx = (x as f32 + 0.5) / (cell as f32) - 0.5;
@@ -286,4 +313,38 @@ pub fn detect_stars(
     selected.sort_unstable_by(|a, b| b.flux.total_cmp(&a.flux));
     selected.truncate(cfg.max_stars);
     selected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The background grid has 26 px cells here, so from row 416 on whole cells are ground.
+    #[test]
+    fn stars_just_above_the_ground_are_found() {
+        let (w, h, horizon) = (960u32, 640u32, 416u32);
+        let mut img = LinearImage::new_zeroed(w, h);
+        let columns: Vec<u32> = (40..920).step_by(40).collect();
+        for y in 0..h {
+            for x in 0..w {
+                let noise = (x * 7919 + y * 104_729) % 97;
+                let mut v = if y < horizon { 0.10 + noise as f32 * 2e-5 } else { 0.002 };
+                for star_y in [100, 410] {
+                    for &star_x in &columns {
+                        let d2 = (x as f32 - star_x as f32).powi(2) + (y as f32 - star_y as f32).powi(2);
+                        if d2 < 40.0 && y < horizon {
+                            v += 0.015 * (-d2 / 3.0).exp();
+                        }
+                    }
+                }
+                img.set_rgb_f32(x, y, [v; 3]);
+            }
+        }
+        let mut mask = SkyMask::full_sky(w, h);
+        mask.alpha[(horizon * w) as usize..].fill(0.0);
+        let found = detect_stars(&img, Some(&mask), &StarDetectConfig::default());
+        let at = |row: f32| found.iter().filter(|s| (s.y - row).abs() < 1.0).count();
+        assert_eq!((at(100.0), at(410.0)), (columns.len(), columns.len()));
+        assert_eq!(found.len(), 2 * columns.len(), "no false stars");
+    }
 }

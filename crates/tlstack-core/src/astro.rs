@@ -444,10 +444,17 @@ pub fn apply_astro_with_refs(
         chroma_denoise(img, &protect, cfg.chroma_denoise_strength.clamp(0.0, 1.0));
     }
     if cfg.star_reduction_enabled && cfg.star_reduction_strength > 1e-3 {
-        reduce_stars(img, &stars, &shapes, rmax, cfg.star_reduction_strength.clamp(0.0, 1.0));
+        reduce_stars(img, mask, &stars, &shapes, rmax, cfg.star_reduction_strength.clamp(0.0, 1.0));
     }
     if cfg.star_saturation_enabled && (cfg.star_saturation - 1.0).abs() > 1e-3 {
-        saturate_stars(img, &stars, rmax, cfg.star_saturation.clamp(0.0, 4.0), cfg.star_mask_feather);
+        saturate_stars(
+            img,
+            mask,
+            &stars,
+            rmax,
+            cfg.star_saturation.clamp(0.0, 4.0),
+            cfg.star_mask_feather,
+        );
     }
 }
 
@@ -585,6 +592,19 @@ fn gains_from_cast(rg: f32, bg: f32) -> [f32; 3] {
     [gr * norm, norm, gb * norm]
 }
 
+/// Share of sky at a pixel of a `w` x `h` picture; `1.0` without a mask. The mask may have any size.
+fn sky_alpha(mask: Option<&SkyMask>, w: u32, h: u32) -> impl Fn(u32, u32) -> f32 + Sync + '_ {
+    move |x, y| match mask {
+        Some(m) if m.width > 0 && m.height > 0 => {
+            // Outside the outer pixel centres of a small mask its border values go on.
+            let mx = ((x as f32 + 0.5) * (m.width as f32 / w as f32) - 0.5).clamp(0.0, (m.width - 1) as f32);
+            let my = ((y as f32 + 0.5) * (m.height as f32 / h as f32) - 0.5).clamp(0.0, (m.height - 1) as f32);
+            m.sample_bilinear(mx, my).clamp(0.0, 1.0)
+        }
+        _ => 1.0,
+    }
+}
+
 /// Apply `gain` strictly to star discs (excess light above each star's local sky background),
 /// leaving the sky background, foreground/ground, and clipped star cores untouched.
 fn apply_star_color_gain(
@@ -603,16 +623,7 @@ fn apply_star_color_gain(
     let feather = ScaledRadius::from_px_at_ref(feather_ref_px.max(0.0), ScaledRadius::DEFAULT_REF_DIM)
         .px_for(img_w, img_h)
         .max(1.0);
-    let sky_alpha = |x: u32, y: u32| -> f32 {
-        match mask {
-            Some(m) if m.width > 0 && m.height > 0 => {
-                let mx = (x as f32 + 0.5) * (m.width as f32 / img_w as f32) - 0.5;
-                let my = (y as f32 + 0.5) * (m.height as f32 / img_h as f32) - 0.5;
-                m.sample_bilinear(mx, my).clamp(0.0, 1.0)
-            }
-            _ => 1.0,
-        }
-    };
+    let sky_alpha = sky_alpha(mask, img_w, img_h);
 
     let mut max_w = vec![0u8; img_w as usize * img_h as usize];
     let active: Vec<(&AstroStar, StarShape)> = stars
@@ -752,8 +763,11 @@ fn build_star_mask(img: &LinearImage, shapes: &[Option<StarShape>], feather_ref_
 /// stays put (the core keeps its peak), the mapping returns to identity at the edge `R`, and
 /// because it is monotonic every new value lies between the old value and the sky further
 /// out. A star profile therefore narrows without ever dipping below its surroundings.
+///
+/// Ground is neither changed nor pulled into the sky.
 fn reduce_stars(
     img: &mut LinearImage,
+    mask: Option<&SkyMask>,
     stars: &[AstroStar],
     shapes: &[Option<StarShape>],
     rmax: f32,
@@ -769,6 +783,14 @@ fn reduce_stars(
     order.sort_unstable_by(|a, b| a.0.star.flux.total_cmp(&b.0.star.flux));
 
     let (w, h) = (img.width as i32, img.height as i32);
+    let alpha = sky_alpha(mask, img.width, img.height);
+    // Least sky among the pixels that a bilinear sample at `(x, y)` reads.
+    let sampled_sky = |x: f32, y: f32| -> f32 {
+        let at = |v: f32, size: i32| (v as i32).clamp(0, size - 1) as u32;
+        let (x0, x1) = (at(x.floor(), w), at(x.ceil(), w));
+        let (y0, y1) = (at(y.floor(), h), at(y.ceil(), h));
+        alpha(x0, y0).min(alpha(x1, y0)).min(alpha(x0, y1)).min(alpha(x1, y1))
+    };
     let mut patch: Vec<[f32; 3]> = Vec::new();
     for (star, shape) in order {
         let k = MAX_REDUCTION_K * strength * snr_weight(star.star.snr);
@@ -786,13 +808,21 @@ fn reduce_stars(
                 if !inside(ix + dx, iy + dy) {
                     continue;
                 }
+                let old = img.get_rgb_f32((ix + dx) as u32, (iy + dy) as u32);
                 patch[dst] = if d >= radius {
-                    img.get_rgb_f32((ix + dx) as u32, (iy + dy) as u32)
+                    old
                 } else {
                     let scale = 1.0 + k * (1.0 - (d / radius).powi(2));
                     let sx = shape.cx + ((ix + dx) as f32 - shape.cx) * scale;
                     let sy = shape.cy + ((iy + dy) as f32 - shape.cy) * scale;
-                    sample_bilinear(img, sx, sy)
+                    let new = sample_bilinear(img, sx, sy);
+                    match mask {
+                        Some(_) => {
+                            let sky = alpha((ix + dx) as u32, (iy + dy) as u32) * sampled_sky(sx, sy);
+                            if sky >= 1.0 { new } else { std::array::from_fn(|c| old[c] + (new[c] - old[c]) * sky) }
+                        }
+                        None => new,
+                    }
                 };
             }
         }
@@ -813,7 +843,17 @@ fn reduce_stars(
 /// colour is strengthened in proportion to each pixel's star light. Working from the star's
 /// mean colour instead of per-pixel colour means pixel noise is not amplified into coloured
 /// specks, a white star stays white, and the sky around a star keeps its colour.
-fn saturate_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, saturation: f32, feather_ref_px: f32) {
+///
+/// Ground is neither changed nor counted as star light.
+fn saturate_stars(
+    img: &mut LinearImage,
+    mask: Option<&SkyMask>,
+    stars: &[AstroStar],
+    rmax: f32,
+    saturation: f32,
+    feather_ref_px: f32,
+) {
+    let alpha = sky_alpha(mask, img.width, img.height);
     let feather = ScaledRadius::from_px_at_ref(feather_ref_px.max(0.0), ScaledRadius::DEFAULT_REF_DIM)
         .px_for(img.width, img.height)
         .max(1.0);
@@ -852,8 +892,9 @@ fn saturate_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, saturat
         disc(&mut |x, y, d| {
             if d <= core {
                 let rgb = img.get_rgb_f32(x as u32, y as u32);
+                let sky = alpha(x as u32, y as u32);
                 for c in 0..3 {
-                    flux[c] += rgb[c] - shape.bg[c];
+                    flux[c] += (rgb[c] - shape.bg[c]) * sky;
                 }
             }
         });
@@ -870,7 +911,7 @@ fn saturate_stars(img: &mut LinearImage, stars: &[AstroStar], rmax: f32, saturat
 
         let mut edits: Vec<(i32, i32, [f32; 3])> = Vec::new();
         disc(&mut |x, y, d| {
-            let weight = 1.0 - smoothstep(core, outer, d);
+            let weight = (1.0 - smoothstep(core, outer, d)) * alpha(x as u32, y as u32);
             if weight <= 0.0 {
                 return;
             }
@@ -1284,7 +1325,7 @@ mod tests {
                         star: Star { x: 120.0, y: star_y, flux: 1.0, peak: amp, snr: 50.0 },
                         search: 0,
                     };
-                    saturate_stars(&mut img, &[star], max_star_radius(w, h), 3.0, 3.0);
+                    saturate_stars(&mut img, None, &[star], max_star_radius(w, h), 3.0, 3.0);
                     let mut worst = 0.0f32;
                     for y in 0..h {
                         for x in 0..w {
@@ -1375,8 +1416,8 @@ mod tests {
             let _ = estimate_star_white_balance(&measure_star_colors(&img, &[star], &shapes, 2));
             let mut out = img.clone();
             let _ = build_star_mask(&out, &shapes, 3.0);
-            reduce_stars(&mut out, &[star], &shapes, rmax, 1.0);
-            saturate_stars(&mut out, &[star], rmax, 2.0, 3.0);
+            reduce_stars(&mut out, None, &[star], &shapes, rmax, 1.0);
+            saturate_stars(&mut out, None, &[star], rmax, 2.0, 3.0);
         }
     }
 
@@ -1591,8 +1632,40 @@ mod tests {
         apply_astro(&mut img, Some(&mask), &cfg, &mut AstroState::default());
         let row = |im: &LinearImage, y: usize| im.data[y * 240 * 3..(y + 1) * 240 * 3].to_vec();
         assert!(row(&img, 20) != row(&src, 20), "sky stars are processed");
-        for y in 110..180 {
+        assert!(row(&img, 86) != row(&src, 86), "stars just above the ground are processed");
+        for y in 90..180 {
             assert!(row(&img, y) == row(&src, y), "ground row {y} changed");
+        }
+    }
+
+    #[test]
+    fn star_reduction_does_not_pull_dark_ground_into_the_sky() {
+        let mut src = star_field(1, [0.05; 3], |_| [1.0, 0.8, 0.6], 0.0);
+        // Row 90 on is black ground; the stars at row 86 reach into it.
+        src.data[90 * 240 * 3..].fill(0);
+        let mut mask = SkyMask::full_sky(240, 180);
+        mask.alpha[90 * 240..].fill(0.0);
+        let cfg = only(|c| {
+            c.star_reduction_enabled = true;
+            c.star_reduction_strength = 1.0;
+        });
+        let mut img = src.clone();
+        apply_astro(&mut img, Some(&mask), &cfg, &mut AstroState::default());
+        let sky = float_to_u16(0.05);
+        for y in 80..90 {
+            for x in 0..240 {
+                let i = (y * 240 + x) * 3;
+                assert!(img.data[i] + 1 >= sky, "sky at {x},{y} fell to {} of {sky}", img.data[i]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_mask_does_not_turn_the_border_of_the_picture_into_ground() {
+        let mask = SkyMask::full_sky(24, 18);
+        let alpha = sky_alpha(Some(&mask), 240, 180);
+        for (x, y) in [(0, 0), (239, 0), (0, 179), (239, 179), (120, 90)] {
+            assert_eq!(alpha(x, y), 1.0, "{x},{y}");
         }
     }
 

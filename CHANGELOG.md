@@ -41,12 +41,13 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - **Lightroom `.xmp` import** no longer takes the settings stored inside a profile (`crs:Look`) for the photo's own exposure, white balance and tone curve.
 - **A slow ramp imported from `.xmp` files** is no longer lost. Keyframes were dropped when each step was small, so a ramp from 0 to +2 EV and back could end up flat. Now every frame gets the values of its own `.xmp`, within 0.01 EV.
 - **A timelapse or queue run no longer replaces files without asking.** The program shows which frames, video and meteor file would be replaced, also when two queued jobs write the same files, and waits for *Replace* or *Cancel*. It refuses to write over the photos being stacked. The command line still replaces files, as before.
+- **Stars at the horizon, with a sky mask:** star reduction and star saturation no longer change ground next to a star, and star reduction no longer pulls dark ground into the sky. Faint stars just above the ground are found again: ground without any sky counted as black and lowered the sky background beside it.
 - **Meteor layers: trails close to each other are no longer lost.** Two parallel trails, such as two aircraft lights 15-40 px apart, could be taken for one line that is too wide, and both were left out without a word. A faint trail beside a much brighter one could be lost too.
 - **A full disk is reported for every picture.** When the disk filled up at the very end of a TIFF, PNG or JPEG frame or a saved sky mask, the incomplete file counted as finished. Now the run stops with an error.
 - **Missing dark or flat frames are no longer ignored.** `--darks` or `--flats` with an empty or wrong folder now stops with an error instead of giving an uncalibrated result. The program says at the start when the dark or flat folder of the last run is gone or empty.
 
 ### Notes
-- With RC Astro and star shape correction off, image output is bit-identical to v0.6.0, except in windows where the two alignment fixes above apply.
+- With RC Astro and star shape correction off, image output is bit-identical to v0.6.0, except in windows where the two alignment fixes above apply, and with a sky mask, where the stars found near the ground can shift the alignment by a fraction of a pixel.
 
 ## [0.6.0] — 2026-12-23
 

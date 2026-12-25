@@ -3139,9 +3139,10 @@ fn test_gpu_pipeline_parity_and_forced_cpu_fallback() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-/// With plate solving off (the default) the pipeline output must stay bit-identical to v0.5.3.
-/// The baseline hashes were recorded with the v0.5.3 pipeline; set `TLSTACK_WRITE_BASELINE=1`
-/// to rewrite them (only ever on the code the baseline belongs to).
+/// With plate solving off (the default) the pipeline output must stay bit-identical.
+/// The first baseline was v0.5.3. It was rewritten once, for the sky background next to the ground
+/// in `detect_stars`: that moves the alignment by a fraction of a pixel when there is a sky mask.
+/// Set `TLSTACK_WRITE_BASELINE=1` to rewrite it, only for a change of the output that is meant.
 #[test]
 fn plate_solve_off_is_bit_identical() {
     let seq = generate_synthetic_sequence(&SyntheticSceneConfig::default());
