@@ -690,6 +690,23 @@ struct TrailCandidate {
     touches_border: bool,
 }
 
+impl TrailCandidate {
+    fn midpoint(&self) -> (f32, f32) {
+        (0.5 * (self.p0.0 + self.p1.0), 0.5 * (self.p0.1 + self.p1.1))
+    }
+
+    /// Share of the length where the trail has pixels, in steps of 4 px.
+    fn filled_share(&self) -> f32 {
+        let mut filled = vec![false; (self.length_px / 4.0) as usize + 1];
+        for &(x, y, _) in &self.pixels {
+            let t = (x - self.p0.0) * self.dir.0 + (y - self.p0.1) * self.dir.1;
+            let step = ((t / 4.0).max(0.0) as usize).min(filled.len() - 1);
+            filled[step] = true;
+        }
+        filled.iter().filter(|&&f| f).count() as f32 / filled.len() as f32
+    }
+}
+
 fn fit_line_from_weighted_pixels(pixels: &[(f32, f32, f32)]) -> Option<TrailCandidate> {
     if pixels.is_empty() {
         return None;
@@ -856,12 +873,95 @@ fn detect_trail_candidates(
         raw_segments.truncate(MAX_RAW_SEGMENTS);
     }
 
-    // Collinear segment merging via O(n^2) Union-Find + single PCA refit per cluster (zero cloning)
-    let angle_cos_thresh = (10.0f32).to_radians().cos();
+    // Final strict geometric filtering against stars, hot pixels, and diffuse clouds
+    let max_width_px = (max_dim * 0.015).max(28.0);
+    let is_trail = |c: &TrailCandidate| {
+        c.length_px >= min_length_px
+            && (c.length_px / c.width_px.max(1.0)) >= sens.min_aspect
+            && c.width_px / 2.4 <= sens.max_perp_rms_px
+            && c.width_px <= max_width_px
+    };
+    // The ragged edge of trees and hills leaves many short pieces that line up by chance when they
+    // are tried again, so a second try has to give a long, thin and mostly unbroken line.
+    let is_clear_trail = |c: &TrailCandidate| {
+        is_trail(c)
+            && c.length_px >= 2.0 * min_length_px
+            && c.width_px / 2.4 <= 0.5 * sens.max_perp_rms_px
+            && c.filled_share() >= 0.4
+    };
     let max_perp_offset = (max_dim * 0.008).max(8.0);
     let max_gap = (max_dim * 0.04).max(45.0);
+    let mut trails = Vec::new();
+    let mut left_over: Vec<LeftOver> = cluster_collinear(raw_segments, max_perp_offset, max_gap)
+        .into_iter()
+        .map(|cluster| take_trail(cluster, &is_trail, &mut trails))
+        .collect();
+    // Trails side by side landed in one cluster: try again with less room beside the line.
+    let mut offset = 0.5 * max_perp_offset;
+    while offset > MIN_PERP_OFFSET {
+        let mut next = Vec::new();
+        for LeftOver { pieces, tried } in left_over {
+            let count = pieces.len();
+            for cluster in cluster_collinear(pieces, offset, max_gap) {
+                // The same pieces would give the same line again.
+                next.push(if tried && cluster.len() == count {
+                    LeftOver { pieces: cluster, tried }
+                } else {
+                    take_trail(cluster, &is_clear_trail, &mut trails)
+                });
+            }
+        }
+        left_over = next;
+        offset *= 0.5;
+    }
+    trails
+}
 
-    let seg_cnt = raw_segments.len();
+/// Below this the offset is no more than the width of a thin trail.
+const MIN_PERP_OFFSET: f32 = 0.75;
+
+/// Pieces that no patch shows yet.
+struct LeftOver {
+    pieces: Vec<TrailCandidate>,
+    /// Exactly these pieces were already joined to one line.
+    tried: bool,
+}
+
+/// Joins `pieces` to one line and adds it to `trails` when `accept` says it is a trail. All pieces
+/// are left over when it is none, otherwise those that reach out of the patch of the line.
+fn take_trail(
+    mut pieces: Vec<TrailCandidate>,
+    accept: &impl Fn(&TrailCandidate) -> bool,
+    trails: &mut Vec<TrailCandidate>,
+) -> LeftOver {
+    let count = pieces.len();
+    if count == 1 {
+        if accept(&pieces[0]) {
+            trails.append(&mut pieces);
+        }
+        return LeftOver { pieces, tried: true };
+    }
+    let pixels: Vec<_> = pieces.iter().flat_map(|m| m.pixels.iter().copied()).collect();
+    if let Some(joined) = fit_line_from_weighted_pixels(&pixels).filter(|c| accept(c)) {
+        let reach = patch_core_radius(joined.width_px);
+        pieces.retain(|m| {
+            [m.p0, m.p1].iter().any(|&end| point_to_line_dist(end, joined.p0, joined.dir) > reach)
+        });
+        trails.push(joined);
+    }
+    let tried = pieces.len() == count;
+    LeftOver { pieces, tried }
+}
+
+/// Groups segments that continue each other: same direction, at most `max_perp_offset` beside and
+/// `max_gap` apart. O(n^2) Union-Find.
+fn cluster_collinear(
+    segments: Vec<TrailCandidate>,
+    max_perp_offset: f32,
+    max_gap: f32,
+) -> Vec<Vec<TrailCandidate>> {
+    let angle_cos_thresh = (10.0f32).to_radians().cos();
+    let seg_cnt = segments.len();
     let mut parent: Vec<usize> = (0..seg_cnt).collect();
     fn find_root(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
@@ -878,16 +978,14 @@ fn detect_trail_candidates(
             if ri == rj {
                 continue;
             }
-            let a = &raw_segments[i];
-            let b = &raw_segments[j];
+            let a = &segments[i];
+            let b = &segments[j];
             let dot = (a.dir.0 * b.dir.0 + a.dir.1 * b.dir.1).abs();
             if dot < angle_cos_thresh {
                 continue;
             }
-            let mid_a = (0.5 * (a.p0.0 + a.p1.0), 0.5 * (a.p0.1 + a.p1.1));
-            let mid_b = (0.5 * (b.p0.0 + b.p1.0), 0.5 * (b.p0.1 + b.p1.1));
-            let perp_a = point_to_line_dist(mid_b, mid_a, a.dir);
-            let perp_b = point_to_line_dist(mid_a, mid_b, b.dir);
+            let perp_a = point_to_line_dist(b.midpoint(), a.midpoint(), a.dir);
+            let perp_b = point_to_line_dist(a.midpoint(), b.midpoint(), b.dir);
             if perp_a > max_perp_offset || perp_b > max_perp_offset {
                 continue;
             }
@@ -899,41 +997,11 @@ fn detect_trail_candidates(
     }
 
     let mut clusters: BTreeMap<usize, Vec<TrailCandidate>> = BTreeMap::new();
-    for (i, seg) in raw_segments.into_iter().enumerate() {
+    for (i, seg) in segments.into_iter().enumerate() {
         let root = find_root(&mut parent, i);
         clusters.entry(root).or_default().push(seg);
     }
-
-    let mut merged_segments = Vec::with_capacity(clusters.len());
-    for (_, mut members) in clusters {
-        if members.len() == 1 {
-            merged_segments.push(members.pop().unwrap());
-            continue;
-        }
-        let mut combined_pixels = Vec::new();
-        for seg in &mut members {
-            combined_pixels.append(&mut seg.pixels);
-        }
-        if let Some(merged) = fit_line_from_weighted_pixels(&combined_pixels) {
-            let perp_rms = merged.width_px / 2.4;
-            if perp_rms <= sens.max_perp_rms_px * 1.35 {
-                merged_segments.push(merged);
-            }
-        }
-    }
-
-    // Final strict geometric filtering against stars, hot pixels, and diffuse clouds
-    let max_width_px = (max_dim * 0.015).max(28.0);
-    merged_segments
-        .into_iter()
-        .filter(|c| {
-            let perp_rms = c.width_px / 2.4;
-            c.length_px >= min_length_px
-                && (c.length_px / c.width_px.max(1.0)) >= sens.min_aspect
-                && perp_rms <= sens.max_perp_rms_px
-                && c.width_px <= max_width_px
-        })
-        .collect()
+    clusters.into_values().collect()
 }
 
 fn analyze_longitudinal_profile(
@@ -1076,6 +1144,11 @@ fn dist_point_to_segment(px: f32, py: f32, a: (f32, f32), b: (f32, f32)) -> f32 
     (px - qx).hypot(py - qy)
 }
 
+/// Distance from the line up to which a patch shows a trail of this width in full.
+fn patch_core_radius(width_px: f32) -> f32 {
+    (width_px * 1.3).max(3.5)
+}
+
 fn extract_cropped_rgba_patch(
     frame: &LinearImage,
     clean_bg: &LinearImage,
@@ -1099,7 +1172,7 @@ fn extract_cropped_rgba_patch(
         return None;
     }
 
-    let core_r = (width_px * 1.3).max(3.5);
+    let core_r = patch_core_radius(width_px);
     let feather_r = (width_px * 1.2).max(4.0);
     let outer_r = core_r + feather_r;
 
@@ -1709,4 +1782,108 @@ fn merge_group_into_layer(
         visible: true,
         spans: abs_spans,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_faint_trail_that_ends_outside_the_patch_of_a_bright_one_is_kept() {
+        // Bright from x = 100 to 400, faint 20 px beside it from 100 to 1000: the joined line is
+        // tilted and passes the middle of the faint trail, but not its ends.
+        let (ds_w, ds_h, sigma) = (600u32, 100u32, 0.01f32);
+        let mut ds_vals = vec![0.0; (ds_w * ds_h) as usize];
+        ds_vals[40 * 600 + 50..40 * 600 + 200].fill(200.0 * sigma);
+        ds_vals[50 * 600 + 50..50 * 600 + 500].fill(6.5 * sigma);
+        let res = ResidualMap { ds_w, ds_h, scale: 2, ds_vals, sigma, rgb_offset: [0.0; 3] };
+        let found = detect_trail_candidates(&res, 6000, 4000, MeteorSensitivity::Medium.params());
+        assert!(found.iter().any(|c| (c.p0.1 - 100.0).abs() < 3.0 && (c.p1.1 - 100.0).abs() < 3.0 && c.length_px > 850.0));
+    }
+
+    /// Trails found in a 6000 px wide frame. Each streak is `(y, brightness in sigma, dash)`:
+    /// horizontal from x = 100 to 700, in dashes of that many cells when `dash` is not 0.
+    fn found_rows(streaks: &[(usize, f32, usize)]) -> Vec<f32> {
+        let (ds_w, ds_h, sigma) = (400u32, 100u32, 0.01f32);
+        let mut ds_vals = vec![0.0; (ds_w * ds_h) as usize];
+        for &(y, brightness, dash) in streaks {
+            for x in 50..350 {
+                if dash == 0 || (x / dash) % 2 == 0 {
+                    ds_vals[y / 2 * ds_w as usize + x] = brightness * sigma;
+                }
+            }
+        }
+        let res = ResidualMap { ds_w, ds_h, scale: 2, ds_vals, sigma, rgb_offset: [0.0; 3] };
+        let mut rows: Vec<f32> = detect_trail_candidates(&res, 6000, 4000, MeteorSensitivity::Medium.params())
+            .iter()
+            .map(|c| {
+                assert!(c.length_px > 550.0, "whole trail, not a piece: {} px", c.length_px);
+                0.5 * (c.p0.1 + c.p1.1)
+            })
+            .collect();
+        rows.sort_by(f32::total_cmp);
+        rows
+    }
+
+    fn assert_rows(streaks: &[(usize, f32, usize)], expected: &[f32]) {
+        let rows = found_rows(streaks);
+        let same = rows.len() == expected.len() && rows.iter().zip(expected).all(|(a, b)| (a - b).abs() < 3.0);
+        assert!(same, "{streaks:?}: found at {rows:?}, expected {expected:?}");
+    }
+
+    #[test]
+    fn close_parallel_trails_are_all_kept() {
+        for gap in [16, 30, 44] {
+            assert_rows(&[(80, 40.0, 0), (80 + gap, 40.0, 0)], &[80.0, 80.0 + gap as f32]);
+            // Dashed, as the lights of an aircraft: the dashes of each row stay together.
+            assert_rows(&[(80, 40.0, 20), (80 + gap, 40.0, 20)], &[80.0, 80.0 + gap as f32]);
+        }
+        assert_rows(&[(60, 40.0, 0), (90, 40.0, 0), (120, 40.0, 0)], &[60.0, 90.0, 120.0]);
+    }
+
+    #[test]
+    fn a_faint_trail_beside_a_bright_one_is_kept() {
+        assert_rows(&[(80, 200.0, 0), (100, 10.0, 0)], &[80.0, 100.0]);
+    }
+
+    /// Bits of sky between branches: short pieces strewn around a line.
+    #[test]
+    fn scattered_pieces_of_a_ragged_edge_are_no_trails() {
+        let (ds_w, ds_h, sigma) = (400u32, 100u32, 0.01f32);
+        let mut ds_vals = vec![0.0; (ds_w * ds_h) as usize];
+        for (i, row) in [38, 52, 41, 60, 39, 55, 44, 61, 40, 53].into_iter().enumerate() {
+            let start = row * ds_w as usize + 40 + i * 32;
+            ds_vals[start..start + 12].fill(40.0 * sigma);
+        }
+        let res = ResidualMap { ds_w, ds_h, scale: 2, ds_vals, sigma, rgb_offset: [0.0; 3] };
+        let found = detect_trail_candidates(&res, 6000, 4000, MeteorSensitivity::Medium.params());
+        assert!(found.is_empty(), "{} trails", found.len());
+    }
+
+    /// The ends reach out of the patch of the joined line, so the pieces are tried again.
+    #[test]
+    fn a_bent_trail_is_not_found_twice_at_the_same_place() {
+        let (ds_w, ds_h, sigma) = (400u32, 100u32, 0.01f32);
+        let mut ds_vals = vec![0.0; (ds_w * ds_h) as usize];
+        for x in (50..149).chain(152..251) {
+            let from_middle = (x as f32 - 150.0).abs();
+            let y = 50.0 - 0.05 * from_middle;
+            let brightness = if from_middle < 50.0 { 200.0 } else { 7.0 };
+            ds_vals[y.round() as usize * ds_w as usize + x] = brightness * sigma;
+        }
+        let res = ResidualMap { ds_w, ds_h, scale: 2, ds_vals, sigma, rgb_offset: [0.0; 3] };
+        let found = detect_trail_candidates(&res, 6000, 4000, MeteorSensitivity::Medium.params());
+        let lines: Vec<_> = found.iter().map(|c| (c.p0, c.p1)).collect();
+        assert!(!lines.is_empty());
+        for (i, line) in lines.iter().enumerate() {
+            assert!(!lines[..i].contains(line), "found twice: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_dashed_trail_stays_one_trail() {
+        assert_rows(&[(80, 40.0, 20)], &[80.0]);
+        // So close that one patch holds both.
+        assert_rows(&[(80, 40.0, 0), (86, 40.0, 0)], &[83.0]);
+    }
 }
