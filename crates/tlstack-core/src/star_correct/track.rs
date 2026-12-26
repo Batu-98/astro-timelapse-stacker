@@ -16,6 +16,8 @@ const MEMORY: f32 = 5.8;
 const REACH: f64 = 1.2;
 /// A star with more signal than this is found in every window: one that is missing is gone.
 const ALWAYS_FOUND: f32 = 8.0;
+/// Stars of a stack to align with when those of the reference frame do not fit.
+const ALIGN_WITH: usize = 400;
 /// Regions of the brightness changes by clouds.
 const CLOUD_COLS: usize = 6;
 const CLOUD_ROWS: usize = 4;
@@ -80,23 +82,32 @@ impl Tracker {
         self.fade = 1.0 / (1.2 / new_share).round().clamp(3.0, 6.0);
         // Fewer frames have more noise. Count as if the window were full.
         let full = 1.0 / frames_share.clamp(0.01, 1.0).sqrt();
-        let (w, h) = self.size;
-        let moved = if self.tracks.is_empty() {
-            None
-        } else {
-            align_stars(&self.ref_stars, ref_stars, w, h, &AlignConfig::default()).ok()
-        };
         let brightest = |n: usize| stars.iter().take(n).map(|s| (s.x, s.y)).collect::<Vec<_>>();
-        let light = match moved {
-            Some(moved) => self.follow(stars, &Movement::new(moved, &self.brightest, &brightest(1500), self.size), new_share, full),
-            None => {
-                self.tracks = stars.iter().map(|s| Track::new(s, 1.0, full, true)).collect();
-                vec![1.0; stars.len()]
-            }
+        let light = if self.tracks.is_empty() {
+            self.tracks = stars.iter().map(|s| Track::new(s, 1.0, full, true)).collect();
+            vec![1.0; stars.len()]
+        } else if let Some(moved) = self.align(ref_stars, &brightest(ALIGN_WITH)) {
+            self.follow(stars, &Movement::new(moved, &self.brightest, &brightest(1500), self.size), new_share, full)
+        } else {
+            // Correct this window on its own. The history waits for the next one, and fades if the
+            // sky stays another one.
+            self.skip();
+            return stars.iter().map(|s| Track::new(s, 1.0, full, true).fix(1.0)).collect();
         };
         self.ref_stars = ref_stars.to_vec();
         self.brightest = brightest(1200);
         self.tracks.iter().zip(light).map(|(t, light)| t.fix(light)).collect()
+    }
+
+    /// How the sky moved since the last window. A trail or thin clouds in the reference frame can
+    /// spoil its stars; then the brightest stars of the stacks are used.
+    fn align(&self, ref_stars: &[Star], brightest: &[(f32, f32)]) -> Option<StarTransform> {
+        let (w, h) = self.size;
+        let align = |before: &[Star], now: &[Star]| align_stars(before, now, w, h, &AlignConfig::default()).ok();
+        let as_stars = |at: &[(f32, f32)]| -> Vec<Star> {
+            at.iter().take(ALIGN_WITH).map(|(x, y)| Star { x: *x, y: *y, flux: 1.0, peak: 1.0, snr: 1.0 }).collect()
+        };
+        align(&self.ref_stars, ref_stars).or_else(|| align(&as_stars(&self.brightest), &as_stars(brightest)))
     }
 
     /// Update the tracks. Returns how bright each one's part of the sky is now.
@@ -671,6 +682,58 @@ mod tests {
         t.skip();
         let after = count(&field.step(&mut t, STILL, 0.2).0);
         assert!(after > 0.8 * before, "{before} to {after}");
+    }
+
+    /// Alignment stars that are not in the sky, as from a frame spoiled by a trail.
+    fn wrong_refs() -> Vec<Star> {
+        let mut rng = Rng::new(99);
+        let mut at = |size: u32| rng.unit() * size as f32;
+        (0..300).map(|_| Star { x: at(W), y: at(H), flux: 1.0, peak: 1.0, snr: 100.0 }).collect()
+    }
+
+    #[test]
+    fn wrong_alignment_stars_do_not_change_the_correction() {
+        let (mut t, mut field) = (tracker(), Field::new(3000));
+        for _ in 0..6 {
+            field.step(&mut t, STILL, 1.0);
+        }
+        let count = |fixes: &[StarFix]| fixes.iter().filter(|f| f.strength > 0.5).count() as f32;
+        let before = count(&field.step(&mut t, STILL, 0.2).0);
+        let v = View { shift: (12.0, -5.0), ..STILL };
+        let (stars, _, _) = field.see(v);
+        let during = count(&t.update(&stars, &wrong_refs(), 0.2, 1.0));
+        let after = count(&field.step(&mut t, v, 0.2).0);
+        assert!(during > 0.95 * before && after > 0.95 * before, "{before}, {during}, {after}");
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_aligned_keeps_the_history() {
+        let (mut t, mut field) = (tracker(), Field::new(3000));
+        for _ in 0..6 {
+            field.step(&mut t, STILL, 1.0);
+        }
+        let count = |fixes: &[StarFix]| fixes.iter().filter(|f| f.strength > 0.5).count() as f32;
+        let before = count(&field.step(&mut t, STILL, 0.2).0);
+        // Another part of the sky: its stars are corrected on their own.
+        let (stars, refs, _) = other_sky().see(STILL);
+        let fixes = t.update(&stars, &refs, 0.2, 1.0);
+        assert_eq!(fixes.len(), stars.len());
+        assert!(fixes.iter().zip(&stars).all(|(f, s)| (f.x, f.y, f.mean_snr) == (s.x, s.y, s.snr)));
+        let after = count(&field.step(&mut t, STILL, 0.2).0);
+        assert!(after > 0.8 * before, "{before} to {after}");
+        // When it stays that way, the tracker starts anew with the new stars.
+        let mut other = other_sky();
+        for _ in 0..12 {
+            other.step(&mut t, STILL, 0.2);
+        }
+        assert!(t.tracks.iter().filter(|t| t.seen >= 5).count() > 500);
+    }
+
+    /// Stars that have nothing to do with those of [`Field::new`].
+    fn other_sky() -> Field {
+        let mut field = Field::new(3000);
+        field.stars.iter_mut().for_each(|s| (s.0, s.1) = (field.rng.unit() * 8000.0 - 1000.0, field.rng.unit() * 6000.0 - 1000.0));
+        field
     }
 
     #[test]
