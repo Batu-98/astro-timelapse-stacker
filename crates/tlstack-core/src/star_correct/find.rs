@@ -56,6 +56,21 @@ impl Filters {
         sum
     }
 
+    /// The filtered value at a pixel, and the highest one within 4 px (a square).
+    fn near(&self, plane: &[f32], (w, h): (usize, usize), x: usize, y: usize) -> (f32, f32) {
+        let (left, right) = (x.saturating_sub(4), (x + 5).min(w));
+        let (mut line, mut here, mut top) = ([0.0f32; 9], 0.0, f32::MIN);
+        for yy in y.saturating_sub(4)..(y + 5).min(h) {
+            let line = &mut line[..right - left];
+            self.part(plane, (w, h), (left, yy), line);
+            top = line.iter().copied().fold(top, f32::max);
+            if yy == y {
+                here = line[x - left];
+            }
+        }
+        (here, top)
+    }
+
     /// The filtered value between pixels.
     pub(crate) fn sample(&self, plane: &[f32], size: (usize, usize), x: f32, y: f32) -> f32 {
         let (x, y) = (x.clamp(0.0, (size.0 - 1) as f32), y.clamp(0.0, (size.1 - 1) as f32));
@@ -65,31 +80,38 @@ impl Filters {
         (1.0 - b) * ((1.0 - a) * v(i, j) + a * v(i + 1, j)) + b * ((1.0 - a) * v(i, j + 1) + a * v(i + 1, j + 1))
     }
 
-    /// The whole plane filtered.
-    fn whole(&self, plane: &[f32], (w, h): (usize, usize)) -> Vec<f32> {
-        let mut out = vec![0.0f32; w * h];
-        out.par_chunks_mut(w).enumerate().for_each(|(y, line)| {
-            let mut x0 = FR;
-            while x0 < w - FR {
-                let region = self.region(x0, y);
-                let mut x1 = x0 + 1;
-                while x1 < w - FR && self.region(x1, y) == region {
-                    x1 += 1;
-                }
-                for (j, weights) in self.weights[region].as_chunks::<FN>().0.iter().enumerate() {
-                    let row = (y + j).saturating_sub(FR).min(h - 1) * w;
-                    for (i, weight) in weights.iter().enumerate().filter(|(_, v)| **v != 0.0) {
-                        let src = &plane[row + x0 + i - FR..row + x1 + i - FR];
-                        line[x0..x1].iter_mut().zip(src).for_each(|(o, s)| *o += weight * s);
-                    }
-                }
-                x0 = x1;
+    /// Makes `out` the whole plane filtered.
+    fn whole(&self, plane: &[f32], (w, h): (usize, usize), out: &mut Vec<f32>) {
+        if out.len() != w * h {
+            *out = vec![0.0; w * h];
+        }
+        out.par_chunks_mut(w).enumerate().for_each(|(y, line)| self.part(plane, (w, h), (0, y), line));
+    }
+
+    /// The filtered values of the pixels from (`left`, `y`) on.
+    fn part(&self, plane: &[f32], (w, h): (usize, usize), (left, y): (usize, usize), out: &mut [f32]) {
+        out.fill(0.0);
+        let end = left + out.len();
+        let (inner, inner_end) = (left.max(FR), end.min(w - FR));
+        let mut x0 = inner;
+        while x0 < inner_end {
+            let region = self.region(x0, y);
+            let mut x1 = x0 + 1;
+            while x1 < inner_end && self.region(x1, y) == region {
+                x1 += 1;
             }
-            for x in (0..FR).chain(w - FR..w) {
-                line[x] = self.at(plane, (w, h), x, y);
+            for (j, weights) in self.weights[region].as_chunks::<FN>().0.iter().enumerate() {
+                let row = (y + j).saturating_sub(FR).min(h - 1) * w;
+                for (i, weight) in weights.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+                    let src = &plane[row + x0 + i - FR..row + x1 + i - FR];
+                    out[x0 - left..x1 - left].iter_mut().zip(src).for_each(|(o, s)| *o += weight * s);
+                }
             }
-        });
-        out
+            x0 = x1;
+        }
+        for x in (left..end).filter(|x| *x < FR || *x >= w - FR) {
+            out[x - left] = self.at(plane, (w, h), x, y);
+        }
     }
 }
 
@@ -105,30 +127,32 @@ pub(crate) struct Found {
 pub(crate) fn find_stars(frame: &SkyFrame, map: &SmearMap) -> (Vec<Found>, Mesh) {
     let size = (frame.w, frame.h);
     let filters = Filters::new(map, 0);
-    let mut filtered = filters.whole(&frame.light, size);
+    // Planes that are filled again in each pass.
+    let (mut filtered, mut model, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    filters.whole(&frame.light, size, &mut filtered);
     let noise = Mesh::new(size, &frame.sky, |i| filtered[i], mad);
     let tops: Vec<f32> =
         (0..map.cols * map.rows).map(|k| map.region_shape(k, 0).iter().copied().fold(0.0, f32::max)).collect();
     let mut stars: Vec<Found> = Vec::new();
-    let mut model: Vec<f32> = Vec::new();
     for (pass, least) in PASSES.into_iter().enumerate() {
         let mut new = peaks(frame, &filtered, &noise, least);
         if pass == 0 {
             keep_one_per_clipped_spot(frame, &filtered, &mut new);
         } else {
             let known = KdTree::new(stars.iter().map(|s| [s.x as f64, s.y as f64]).collect());
-            let drawn = filters.whole(&model, size);
             new = new
                 .into_par_iter()
                 .filter(|&(x, y)| {
                     let v = filtered[y * frame.w + x];
                     let top = v * tops[filters.region(x, y)];
-                    // What is left of a subtracted star is not a star.
-                    v > 0.15 * drawn[y * frame.w + x]
-                        && v > 0.1 * highest(&drawn, size, x, y, 4)
-                        && top > 0.5 * highest(&model, size, x, y, 2)
+                    // What is left of a subtracted star is not a star. The last check costs most.
+                    top > 0.5 * highest(&model, size, x, y, 2)
                         && known.nearest(&[x as f64, y as f64], 2.2).is_none()
                         && !frame.clipped_near(x, y, 13)
+                        && {
+                            let (here, around) = filters.near(&model, size, x, y);
+                            v > 0.15 * here && v > 0.1 * around
+                        }
                 })
                 .collect();
         }
@@ -144,35 +168,38 @@ pub(crate) fn find_stars(frame: &SkyFrame, map: &SmearMap) -> (Vec<Found>, Mesh)
             }
         }));
         // The light of neighbours was in the first value; take it off.
-        model = draw_found(size, map, 0, &stars);
-        let mut rest = subtract(frame, &frame.light, &model);
+        draw_found(&mut rest, size, map, 0, &stars);
+        subtract_from(frame, &frame.light, &mut rest);
         stars.par_iter_mut().for_each(|s| s.flux = (s.flux + 0.8 * filters.sample(&rest, size, s.x, s.y)).max(0.0));
         if pass + 1 < PASSES.len() {
-            model = draw_found(size, map, 0, &stars);
-            rest = subtract(frame, &frame.light, &model);
-            filtered = filters.whole(&rest, size);
+            draw_found(&mut model, size, map, 0, &stars);
+            rest.par_iter_mut()
+                .zip(&model)
+                .zip(&frame.light)
+                .zip(&frame.sky)
+                .for_each(|(((r, m), p), sky)| *r = if *sky { p - m } else { 0.0 });
+            filters.whole(&rest, size, &mut filtered);
         }
     }
     (stars, noise)
 }
 
-/// `stars` drawn with the shape they have in a colour.
-pub(crate) fn draw_found(size: (usize, usize), map: &SmearMap, channel: usize, stars: &[Found]) -> Vec<f32> {
+/// Makes `out` a picture of `stars` with the shape they have in a colour.
+pub(crate) fn draw_found(out: &mut Vec<f32>, size: (usize, usize), map: &SmearMap, channel: usize, stars: &[Found]) {
     let at: Vec<(f32, f32)> = stars.iter().map(|s| (s.x, s.y)).collect();
-    draw_stars(size, &at, |i, out| {
+    draw_stars(out, size, &at, |i, out| {
         map.shape_at(at[i].0, at[i].1, channel, out);
         out.iter_mut().for_each(|v| *v *= stars[i].flux);
-    })
+    });
 }
 
-/// `plane` without `model`, 0 on the ground.
-pub(crate) fn subtract(frame: &SkyFrame, plane: &[f32], model: &[f32]) -> Vec<f32> {
-    plane
-        .par_iter()
-        .zip(model)
+/// Turns `model` into what is left of `plane` without it, 0 on the ground.
+pub(crate) fn subtract_from(frame: &SkyFrame, plane: &[f32], model: &mut [f32]) {
+    model
+        .par_iter_mut()
+        .zip(plane)
         .zip(&frame.sky)
-        .map(|((p, m), sky)| if *sky { p - m } else { 0.0 })
-        .collect()
+        .for_each(|((m, p), sky)| *m = if *sky { p - *m } else { 0.0 });
 }
 
 /// Highest value within `reach` pixels (a square).

@@ -49,9 +49,13 @@ impl StarCorrector {
     ) -> usize {
         let frame = SkyFrame::new(img, mask);
         let fixes = self.fixes(&frame, window);
-        let mut corrected = img.clone();
-        apply_fixes(&mut corrected, &frame, &self.map, &fixes);
-        *img = if amount >= 1.0 { corrected } else { blend(img, &corrected, amount) };
+        if amount >= 1.0 {
+            apply_fixes(img, &frame, &self.map, &fixes);
+        } else {
+            let mut corrected = img.clone();
+            apply_fixes(&mut corrected, &frame, &self.map, &fixes);
+            *img = blend(img, &corrected, amount);
+        }
         fixes.iter().filter(|f| f.strength > COUNTED).count()
     }
 

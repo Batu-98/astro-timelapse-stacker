@@ -118,6 +118,8 @@ pub(crate) struct Mesh {
     cols: usize,
     rows: usize,
     values: Vec<f32>,
+    /// The [`place`](Mesh::place) of each column.
+    across: Vec<(usize, f32)>,
 }
 
 impl Mesh {
@@ -162,7 +164,7 @@ impl Mesh {
                 median(&mut near)
             })
             .collect();
-        Mesh { cols, rows, values }
+        Mesh { cols, rows, values, across: (0..w).map(|x| Self::place(x, cols)).collect() }
     }
 
     /// Cell and share of the next one for a pixel.
@@ -186,8 +188,7 @@ impl Mesh {
         let line: Vec<f32> = (0..self.cols)
             .map(|i| (1.0 - b) * self.values[j * self.cols + i] + b * self.values[j2 * self.cols + i])
             .collect();
-        for (x, o) in out.iter_mut().enumerate() {
-            let (i, a) = Self::place(x, self.cols);
+        for (o, &(i, a)) in out.iter_mut().zip(&self.across) {
             *o = (1.0 - a) * line[i] + a * line[(i + 1).min(self.cols - 1)];
         }
     }
@@ -310,9 +311,23 @@ pub(crate) fn blur(plane: &[f32], w: usize, h: usize) -> Vec<f32> {
     let k = k.map(|v| v / sum);
     let mut across = vec![0.0f32; w * h];
     across.par_chunks_mut(w).zip(plane.par_chunks(w)).for_each(|(out, line)| {
-        for (x, o) in out.iter_mut().enumerate() {
-            *o = k[0] * line[x]
-                + (1..5).map(|d| k[d] * (line[x.saturating_sub(d)] + line[(x + d).min(w - 1)])).sum::<f32>();
+        let edge = |x: usize| {
+            k[0] * line[x] + (1..5).map(|d| k[d] * (line[x.saturating_sub(d)] + line[(x + d).min(w - 1)])).sum::<f32>()
+        };
+        // Away from the border all pixels are done together, one distance after the other.
+        let inner = 4..w.saturating_sub(4).max(4).min(w);
+        if inner.is_empty() {
+            out.iter_mut().enumerate().for_each(|(x, o)| *o = edge(x));
+            return;
+        }
+        let middle = &mut out[inner.clone()];
+        for (d, weight) in k.iter().enumerate().skip(1) {
+            let (before, after) = (&line[4 - d..], &line[4 + d..]);
+            middle.iter_mut().zip(before.iter().zip(after)).for_each(|(o, (a, b))| *o += weight * (a + b));
+        }
+        middle.iter_mut().zip(&line[4..]).for_each(|(o, v)| *o += k[0] * v);
+        for x in (0..4).chain(inner.end..w) {
+            out[x] = edge(x);
         }
     });
     let mut out = vec![0.0f32; w * h];

@@ -4,6 +4,9 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+- **Star shape correction is about 30% faster per output frame.** The pictures are the same to the last bit.
+
 ### Fixed
 - **Star shape correction no longer starts over when one window cannot be aligned.** Faint corner stars lost part of their correction at once and got it back only over about 15 frames. Now the brightest stars of the stack are tried as well, and if they do not fit either, the history of the stars is kept for the next frame.
 

@@ -1,6 +1,6 @@
 //! Redraws smeared stars as round points with the same light.
 
-use super::draw::draw_stars;
+use super::draw::{covers, draw_stars};
 use super::map::SmearMap;
 use super::measure::{light_before_clipping, StarMeasure};
 use super::{blur, cut, mad, radii, smooth, Mesh, SkyFrame, AREA, CORE_R, N, R};
@@ -106,6 +106,8 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
     });
 
     let target = map.target();
+    // Planes that are filled again for each colour.
+    let (mut moved, mut redrawn, mut own, mut all, mut new) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for c in 0..3 {
         let plane = &frame.rgb[c];
         let level = &frame.level[c];
@@ -137,37 +139,37 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
         }
         let noise = Mesh::new((w, h), &frame.sky, |i| plane[i] - level.at(i % w, i / w), mad);
         // Each star is `core` and `wings` times its shape, and `round` parts of its light round.
-        let draw = |stars: &[StarFix], parts: &(dyn Fn(&StarFix) -> [f32; 3] + Sync)| {
+        let draw = |out: &mut Vec<f32>, stars: &[StarFix], parts: &(dyn Fn(&StarFix) -> [f32; 3] + Sync)| {
             let at: Vec<(f32, f32)> = stars.iter().map(|f| (f.x, f.y)).collect();
-            draw_stars((w, h), &at, |i, out| {
+            draw_stars(out, (w, h), &at, |i, out| {
                 let f = &stars[i];
                 map.shape_at(f.x, f.y, c + 1, out);
                 let [round, core, wings] = parts(f);
                 for ((v, r), t) in out.iter_mut().zip(radii()).zip(target) {
                     *v = *v * if *r < CORE_R { core } else { wings } + round * f.light[c] * t;
                 }
-            })
+            });
         };
-        let mut moved = draw(&fixes, &|f| [f.strength, -f.strength * f.amps[c][0], -f.strength * f.amps[c][1]]);
-        let whole = |stars: &[StarFix]| {
-            if stars.is_empty() {
-                return Vec::new();
-            }
-            let mut round = draw(stars, &|_| [1.0, 0.0, 0.0]);
-            round.par_iter_mut().enumerate().for_each(|(i, v)| *v = v.min(1.0 - level.at(i % w, i / w)));
-            round
+        draw(&mut moved, &fixes, &|f| [f.strength, -f.strength * f.amps[c][0], -f.strength * f.amps[c][1]]);
+        let whole = |round: &mut Vec<f32>, stars: &[StarFix]| {
+            draw(round, stars, &|_| [1.0, 0.0, 0.0]);
+            // Where nothing is drawn, nothing can be too bright.
+            round.par_iter_mut().enumerate().filter(|(_, v)| **v != 0.0).for_each(|(i, v)| {
+                *v = v.min(1.0 - level.at(i % w, i / w));
+            });
         };
         if !white.is_empty() {
             let near = discs(&white, (w, h), (R + 1) as f32, |f| f.strength);
-            moved.par_iter_mut().zip(whole(&white)).zip(near).for_each(|((m, r), s)| *m += s * r);
+            whole(&mut own, &white);
+            moved.par_iter_mut().zip(&own).zip(near).for_each(|((m, r), s)| *m += s * r);
         }
-        let redrawn = whole(&clipped);
-        let (all, share) = if brightest.is_empty() {
-            (Vec::new(), Vec::new())
+        if !clipped.is_empty() {
+            whole(&mut redrawn, &clipped);
+        }
+        let share = if brightest.is_empty() {
+            Vec::new()
         } else {
-            let own = draw(&brightest, &|f| [0.0, f.amps[c][0], f.amps[c][1]]);
-            // Fainter stars in the same place are drawn as well.
-            let all = draw(&fixes, &|f| [0.0, f.amps[c][0], f.amps[c][1]]);
+            draw(&mut own, &brightest, &|f| [0.0, f.amps[c][0], f.amps[c][1]]);
             let mut share = vec![0.0f32; w * h];
             share.par_iter_mut().enumerate().for_each(|(i, s)| {
                 if bright_near[i] > 0.0 {
@@ -177,10 +179,15 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
             });
             let mut share = blur(&share, w, h);
             share.par_iter_mut().zip(&fade).for_each(|(s, f)| *s *= f);
-            (all, share)
+            // Fainter stars in the same place are drawn as well.
+            let there: Vec<StarFix> =
+                fixes.par_iter().copied().filter(|f| covers((w, h), (f.x, f.y), |i| share[i] > 0.0)).collect();
+            draw(&mut all, &there, &|f| [0.0, f.amps[c][0], f.amps[c][1]]);
+            share
         };
-        let mut new = plane.clone();
+        new.resize(w * h, 0.0);
         new.par_chunks_mut(w).enumerate().for_each(|(y, line)| {
+            line.copy_from_slice(&plane[y * w..][..w]);
             let (mut bg, mut sigma) = (vec![0.0; w], vec![0.0; w]);
             level.row(y, &mut bg);
             noise.row(y, &mut sigma);
@@ -198,7 +205,7 @@ pub fn apply_fixes(img: &mut LinearImage, frame: &SkyFrame, map: &SmearMap, fixe
                     v += share[i] * (rest.clamp(-1.5 * sigma[x], 1.5 * sigma[x]) - rest);
                     replaced = share[i];
                 }
-                if !redrawn.is_empty() && clip[i] > 0.0 {
+                if !clip.is_empty() && clip[i] > 0.0 {
                     v += clip[i] * (old + clip_near[i] * (bg[x] + redrawn[i] - old) - v);
                     replaced = replaced.max(clip[i]);
                 }
@@ -256,20 +263,23 @@ fn discs(stars: &[StarFix], (w, h): (usize, usize), radius: f32, value: impl Fn(
     if stars.is_empty() {
         return Vec::new();
     }
+    let stars: Vec<(f32, f32, f32)> = stars.iter().map(|s| (s.x.round(), s.y.round(), value(s))).collect();
+    let span = |c: f32| (c - radius).max(0.0) as usize..((c + radius).max(-1.0) + 1.0) as usize;
     let mut out = vec![0.0f32; w * h];
-    for s in stars {
-        let (cx, cy, v) = (s.x.round(), s.y.round(), value(s));
-        let span = |c: f32, n: usize| ((c - radius).max(0.0) as usize, ((c + radius).max(-1.0) + 1.0) as usize, n);
-        let ((x0, x1, _), (y0, y1, _)) = (span(cx, w), span(cy, h));
-        for y in y0..y1.min(h) {
-            for x in x0..x1.min(w) {
-                if (x as f32 - cx).hypot(y as f32 - cy) <= radius {
-                    let o = &mut out[y * w + x];
-                    *o = o.max(v);
+    out.par_chunks_mut(64 * w).enumerate().for_each(|(band, rows)| {
+        let (first, end) = (64 * band, 64 * band + rows.len() / w);
+        for &(cx, cy, v) in &stars {
+            let (across, down) = (span(cx), span(cy));
+            for y in down.start.max(first)..down.end.min(end) {
+                for x in across.start..across.end.min(w) {
+                    if (x as f32 - cx).hypot(y as f32 - cy) <= radius {
+                        let o = &mut rows[(y - first) * w + x];
+                        *o = o.max(v);
+                    }
                 }
             }
         }
-    }
+    });
     out
 }
 

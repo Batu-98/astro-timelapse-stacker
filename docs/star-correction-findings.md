@@ -175,6 +175,11 @@ Measured on 2026-12-24 on one TL02 stack (24 MP, 40,700 stars), Core i5-14600K, 
 The result matches the test script: 99.8% of its stars above SNR 8 are found, their light differs by 0.9% (median), and with
 the same input no corrected sky pixel differs by more than half a noise unit.
 
+**Update 2026-12-26:** the rules added after that measurement had made it slower. The same frame, with as many corrected
+stars as in an export, took 3.1 s; without the needless work it takes 2.0 s (find and measure 1.1 s, correct 0.7 s), with
+bit-identical output. In an export of 15 TL02 frames (window 5, default profile) the correction fell from 3.5 to 2.4 s per output frame. The
+time before the first frame did not change clearly: it is spent on reading and stacking.
+
 **Open after the test of option 2, now solved:** the slow start (the tool now meets the stars of the next five windows before the first frame) and wing pieces of bright stars (faint neighbours with under 2% of a bright star's light are left alone).
 
 ## Files

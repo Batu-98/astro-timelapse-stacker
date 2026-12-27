@@ -1,7 +1,7 @@
 //! Measures the light of every star, core and wings apart, in each colour.
 
 use super::draw::drawn_value;
-use super::find::{draw_found, find_stars, subtract, Filters, Found};
+use super::find::{draw_found, find_stars, subtract_from, Filters, Found};
 use super::map::{SmearMap, LIGHT_R};
 use super::{cut, radii, smooth, SkyFrame, AREA, CORE_R, N, NEAR_CLIP, R};
 use crate::kdtree::KdTree;
@@ -52,7 +52,8 @@ pub fn measure_stars(frame: &SkyFrame, map: &SmearMap) -> Vec<StarMeasure> {
     drop_wing_pieces(&mut stars, map);
     let found: Vec<Found> = stars.iter().map(|(s, _)| *s).collect();
 
-    let model = draw_found(size, map, 0, &found);
+    let mut model = Vec::new();
+    draw_found(&mut model, size, map, 0, &found);
     let sure = beside_bright_ones(&stars);
     let mut out: Vec<StarMeasure> = stars
         .par_iter()
@@ -80,8 +81,9 @@ pub fn measure_stars(frame: &SkyFrame, map: &SmearMap) -> Vec<StarMeasure> {
             }
         })
         .collect();
+    let mut planes = [model, Vec::new()];
     for c in 0..3 {
-        let colour = measure_colour(frame, map, c, &out);
+        let colour = measure_colour(frame, map, c, &out, &mut planes);
         out.iter_mut().zip(colour).for_each(|(s, (amps, light))| (s.amps[c], s.light[c]) = (amps, light));
     }
     out
@@ -135,10 +137,17 @@ fn drop_wing_pieces(stars: &mut Vec<(Found, f32)>, map: &SmearMap) {
     stars.retain(|_| *kept.next().expect("one flag per star"));
 }
 
-/// Core and wings of every star in a colour, and its light as it is seen.
-fn measure_colour(frame: &SkyFrame, map: &SmearMap, c: usize, stars: &[StarMeasure]) -> Vec<([f32; 2], f32)> {
+/// Core and wings of every star in a colour, and its light as it is seen. The two planes are
+/// memory to work in.
+fn measure_colour(
+    frame: &SkyFrame,
+    map: &SmearMap,
+    c: usize,
+    stars: &[StarMeasure],
+    [plane, rest]: &mut [Vec<f32>; 2],
+) -> Vec<([f32; 2], f32)> {
     let size = (frame.w, frame.h);
-    let mut plane = vec![0.0f32; frame.w * frame.h];
+    plane.resize(frame.w * frame.h, 0.0);
     plane.par_chunks_mut(frame.w).enumerate().for_each(|(y, line)| {
         frame.level[c].row(y, line);
         let row = y * frame.w;
@@ -148,10 +157,11 @@ fn measure_colour(frame: &SkyFrame, map: &SmearMap, c: usize, stars: &[StarMeasu
     });
     let filters = Filters::new(map, c + 1);
     let mut light: Vec<Found> = stars.iter().map(|s| Found { x: s.x, y: s.y, flux: 0.0 }).collect();
-    let mut rest = plane.clone();
-    for step in [1.0, 0.8, 0.8] {
-        light.par_iter_mut().for_each(|s| s.flux = (s.flux + step * filters.sample(&rest, size, s.x, s.y)).max(0.0));
-        rest = subtract(frame, &plane, &draw_found(size, map, c + 1, &light));
+    for (k, step) in [1.0, 0.8, 0.8].into_iter().enumerate() {
+        let left = if k == 0 { &*plane } else { &*rest };
+        light.par_iter_mut().for_each(|s| s.flux = (s.flux + step * filters.sample(left, size, s.x, s.y)).max(0.0));
+        draw_found(rest, size, map, c + 1, &light);
+        subtract_from(frame, plane, rest);
     }
     stars
         .par_iter()
@@ -164,7 +174,7 @@ fn measure_colour(frame: &SkyFrame, map: &SmearMap, c: usize, stars: &[StarMeasu
             // The star alone: what is left without any star, plus its own light.
             let (mut shape, mut alone) = ([0.0; AREA], [0.0; AREA]);
             map.shape_at(star.x, star.y, c + 1, &mut shape);
-            cut(&rest, size, star.x, star.y, &mut alone);
+            cut(rest, size, star.x, star.y, &mut alone);
             alone.iter_mut().zip(&shape).for_each(|(a, p)| *a += light.flux * p);
             let near = |reach: f32| alone.iter().zip(radii()).filter(move |(_, r)| **r < reach).map(|(v, _)| *v);
             let seen = near(LIGHT_R).sum::<f32>().max(0.0);
