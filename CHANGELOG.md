@@ -2,7 +2,7 @@
 
 All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
-## [Unreleased]
+## [0.7.1] — 2026-12-27
 
 ### Added
 - **FFmpeg in Settings:** **Settings ▸ Video export (FFmpeg)** shows which FFmpeg is used, lets you choose another one and, on Windows, installs it with one click (FFmpeg 9.1, about 114 MB, from gyan.dev on GitHub, checked against a fixed checksum). Nothing is downloaded before you press the button. CLI: `--ffmpeg <PATH>`.
