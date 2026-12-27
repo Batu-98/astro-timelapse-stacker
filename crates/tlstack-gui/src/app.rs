@@ -227,6 +227,12 @@ pub(crate) struct TlStackApp {
     pub(crate) rc_astro_path: Option<PathBuf>,
     pub(crate) rc_astro_status: crate::actions::RcAstroStatus,
     pub(crate) rc_astro_check_gen: u64,
+    pub(crate) ffmpeg_path: Option<PathBuf>,
+    pub(crate) ffmpeg_status: crate::actions::FfmpegStatus,
+    pub(crate) ffmpeg_check_gen: u64,
+    pub(crate) ffmpeg_cancel: Option<Arc<AtomicBool>>,
+    /// The running batch leaves the video out because ffmpeg is missing.
+    pub(crate) video_left_out: bool,
     /// RC Astro settings `stacked_preview` was made with, and those of the preview being made.
     pub(crate) preview_rc_astro: tlstack_core::RcAstroSettings,
     pub(crate) preview_rc_astro_pending: tlstack_core::RcAstroSettings,
@@ -403,6 +409,11 @@ impl TlStackApp {
             rc_astro_path: None,
             rc_astro_status: crate::actions::RcAstroStatus::Unknown,
             rc_astro_check_gen: 0,
+            ffmpeg_path: None,
+            ffmpeg_status: crate::actions::FfmpegStatus::Checking,
+            ffmpeg_check_gen: 0,
+            ffmpeg_cancel: None,
+            video_left_out: false,
             preview_rc_astro: Default::default(),
             preview_rc_astro_pending: Default::default(),
         }
@@ -436,6 +447,7 @@ impl TlStackApp {
         }
         app.start_catalog_check();
         app.start_rc_astro_check();
+        app.start_ffmpeg_check();
         crate::ui::icons::install_fonts(&cc.egui_ctx);
         crate::ui::theme::install(&cc.egui_ctx, app.theme);
         app
@@ -554,6 +566,7 @@ impl TlStackApp {
         self.catalog_offer_answered = saved.catalog_offer_answered;
         self.rc_astro_on = saved.rc_astro_on;
         self.rc_astro_path = saved.rc_astro_path;
+        self.ffmpeg_path = saved.ffmpeg_path;
     }
 
 }

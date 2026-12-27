@@ -83,7 +83,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 ## Prerequisites
 
 - **Rust** toolchain (Edition 2021; CI pins `1.100.1`)
-- **FFmpeg** on `PATH` (optional — only required for direct `--video` / GUI video export)
+- **FFmpeg** (optional — only required for direct `--video` / GUI video export). On Windows the GUI installs it under **Settings ▸ Video export (FFmpeg)**. Otherwise it is found on `PATH` or next to the program, or you choose it in Settings or with `--ffmpeg <PATH>`
 - **Vulkan / DX12 / Metal GPU** (optional — falls back to CPU automatically when no compatible hardware adapter is found)
 
 ## Quick Start

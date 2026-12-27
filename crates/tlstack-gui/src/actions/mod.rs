@@ -3,6 +3,7 @@
 
 mod auto_mask;
 mod catalog;
+mod ffmpeg;
 mod preview;
 mod rc_astro;
 mod runs;
@@ -12,6 +13,7 @@ mod tests;
 
 pub(crate) use auto_mask::MaskSearch;
 pub(crate) use catalog::CatalogStatus;
+pub(crate) use ffmpeg::{FfmpegStatus, FFMPEG_HINT};
 pub(crate) use rc_astro::RcAstroStatus;
 
 use crate::prelude::*;
@@ -37,6 +39,7 @@ impl TlStackApp {
         cfg.masks = self.cfg.masks.clone();
         cfg.plate_solve = self.star_color_solve_config();
         cfg.rc_astro_exe = self.rc_astro_program();
+        cfg.ffmpeg_exe = self.ffmpeg_path.clone();
         if let Some(single) = &mut cfg.single_image {
             single.ref_index = self.reference_enabled_pos();
         }
@@ -351,6 +354,7 @@ impl TlStackApp {
             catalog_offer_answered: self.catalog_offer_answered,
             rc_astro_on: self.rc_astro_on,
             rc_astro_path: self.rc_astro_path.clone(),
+            ffmpeg_path: self.ffmpeg_path.clone(),
         }
     }
 

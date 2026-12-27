@@ -4,10 +4,15 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **FFmpeg in Settings:** **Settings ▸ Video export (FFmpeg)** shows which FFmpeg is used, lets you choose another one and, on Windows, installs it with one click (FFmpeg 9.1, about 114 MB, from gyan.dev on GitHub, checked against a fixed checksum). Nothing is downloaded before you press the button. CLI: `--ffmpeg <PATH>`.
+
 ### Changed
+- **A missing FFmpeg is noticed before the work starts.** A note appears under the *Video* switch. A run that also writes images or meteor layers goes on without the video and says so; a run that would write only a video does not start. In the queue only that job is left out. The command line stops at once.
 - **Star shape correction is about 30% faster per output frame.** The pictures are the same to the last bit.
 
 ### Fixed
+- The video export no longer opens an empty console window.
 - **Star shape correction no longer starts over when one window cannot be aligned.** Faint corner stars lost part of their correction at once and got it back only over about 15 frames. Now the brightest stars of the stack are tried as well, and if they do not fit either, the history of the stars is kept for the next frame.
 
 ## [0.7.0] — 2026-12-25

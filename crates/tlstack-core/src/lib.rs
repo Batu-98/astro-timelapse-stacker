@@ -11,6 +11,7 @@ pub mod demosaic;
 pub mod error;
 pub mod develop;
 pub mod exif;
+pub mod ffmpeg;
 pub mod fits;
 pub mod flicker;
 mod frame_store;
@@ -77,6 +78,7 @@ pub use exif::{
     lookup_sensor, read_frame_meta, relative_ev, resolve_optics, FrameMeta, Optics,
     OpticsOverride, OpticsSource, SensorInfo,
 };
+pub use ffmpeg::{find_ffmpeg, probe_ffmpeg, user_ffmpeg_dir};
 pub use flicker::{deflicker_gains, measure_frame_luma, smooth_luma_series, FlickerConfig};
 pub use image_buf::{BayerImage, CfaPattern, DecodedFrame, LinearImage, SkyMask};
 pub use io::{

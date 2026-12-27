@@ -2,13 +2,14 @@
 //! Controls Compute Backend (CPU / GPU / Auto), CPU performance profile, manual thread override,
 //! and Proxy StageCache limits.
 
-use crate::actions::{CatalogStatus, RcAstroStatus};
+use crate::actions::{CatalogStatus, FfmpegStatus, RcAstroStatus};
 use crate::prelude::*;
 use crate::ui::icons::ph;
 use crate::ui::theme::palette;
 use crate::ui::widgets::*;
 use egui::RichText;
-use tlstack_core::catalog_download::DATA_LICENCE_SUMMARY;
+use tlstack_core::catalog_download::{DownloadProgress, DATA_LICENCE_SUMMARY};
+use tlstack_core::ffmpeg::FfmpegSource;
 
 /// What the user asked for in the star catalog section.
 enum CatalogAction {
@@ -17,6 +18,27 @@ enum CatalogAction {
     Check,
     Download,
     Cancel,
+}
+
+/// What the user asked for in the FFmpeg section.
+enum FfmpegAction {
+    Pick,
+    FindAutomatically,
+    Check,
+    Install,
+    Cancel,
+}
+
+fn download_bar(ui: &mut egui::Ui, prog: &DownloadProgress) {
+    let bar = if prog.total_bytes > 0 {
+        let frac = (prog.done_bytes as f32 / prog.total_bytes as f32).clamp(0.0, 1.0);
+        let done_mb = prog.done_bytes as f64 / (1024.0 * 1024.0);
+        let total_mb = prog.total_bytes as f64 / (1024.0 * 1024.0);
+        egui::ProgressBar::new(frac).text(format!("{} — {done_mb:.1}/{total_mb:.1} MB", prog.file))
+    } else {
+        egui::ProgressBar::new(0.0).animate(true).text(prog.file.as_str())
+    };
+    ui.add(bar);
 }
 
 impl TlStackApp {
@@ -42,6 +64,7 @@ impl TlStackApp {
         let mut open = self.show_settings;
         let mut close_clicked = false;
         let mut catalog_action = None;
+        let mut ffmpeg_action = None;
         let mut pick_rc_astro = false;
         let mut recheck_rc_astro = false;
         let total_cores = ComputeSettings::available_cores();
@@ -75,6 +98,9 @@ impl TlStackApp {
                         } else {
                             catalog_action = self.catalog_rows(ui);
                         }
+
+                        ui.add_space(6.0);
+                        ffmpeg_action = self.ffmpeg_rows(ui);
 
                         ui.add_space(6.0);
                         sub_header(ui, "Compute Backend");
@@ -310,6 +336,26 @@ impl TlStackApp {
             Some(CatalogAction::Cancel) => self.cancel_catalog_download(),
             None => {}
         }
+        match ffmpeg_action {
+            Some(FfmpegAction::Pick) => {
+                let mut dialog = rfd::FileDialog::new();
+                if cfg!(windows) {
+                    dialog = dialog.add_filter("ffmpeg", &["exe"]);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    self.ffmpeg_path = Some(path);
+                    self.start_ffmpeg_check();
+                }
+            }
+            Some(FfmpegAction::FindAutomatically) => {
+                self.ffmpeg_path = None;
+                self.start_ffmpeg_check();
+            }
+            Some(FfmpegAction::Check) => self.start_ffmpeg_check(),
+            Some(FfmpegAction::Install) => self.start_ffmpeg_install(),
+            Some(FfmpegAction::Cancel) => self.cancel_ffmpeg_install(),
+            None => {}
+        }
         if pick_rc_astro {
             let mut dialog = rfd::FileDialog::new();
             if cfg!(windows) {
@@ -324,6 +370,67 @@ impl TlStackApp {
             self.start_rc_astro_check();
         }
         self.show_catalog_licence_dialog(ctx);
+    }
+
+    /// The program that writes videos: state, path and installation. Returns what the user asked for.
+    fn ffmpeg_rows(&mut self, ui: &mut egui::Ui) -> Option<FfmpegAction> {
+        sub_header(ui, "Video export (FFmpeg)");
+        let p = palette(ui.visuals());
+        let mut action = None;
+        let (text, color) = match &self.ffmpeg_status {
+            FfmpegStatus::Checking => ("Checking…".to_string(), p.faint),
+            FfmpegStatus::Missing if self.ffmpeg_path.is_some() => {
+                ("The chosen program does not exist any more.".to_string(), p.warn)
+            }
+            FfmpegStatus::Missing => {
+                ("Not found. Only the video export needs it; images are written without it.".to_string(), p.warn)
+            }
+            FfmpegStatus::Ready { version, .. } => (format!("Version {version}"), p.muted),
+            FfmpegStatus::Failed(e) => (e.clone(), p.warn),
+            FfmpegStatus::Downloading(prog) => {
+                download_bar(ui, prog);
+                if ui.button("Cancel").clicked() {
+                    return Some(FfmpegAction::Cancel);
+                }
+                return None;
+            }
+        };
+        ui.add(egui::Label::new(RichText::new(text).small().color(color)).selectable(true));
+        let path = match (&self.ffmpeg_status, &self.ffmpeg_path) {
+            (FfmpegStatus::Ready { path, .. }, _) | (_, Some(path)) => path.display().to_string(),
+            _ => "Automatic".to_string(),
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Program").color(p.muted));
+            ui.add(egui::Label::new(RichText::new(path).small().color(p.faint)).selectable(true));
+        });
+        let source = FfmpegSource::for_this_system().filter(|_| self.ffmpeg_needs_install());
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Browse…").clicked() {
+                action = Some(FfmpegAction::Pick);
+            }
+            if self.ffmpeg_path.is_some() && ui.button("Find automatically").clicked() {
+                action = Some(FfmpegAction::FindAutomatically);
+            }
+            if ui.button("Check again").clicked() {
+                action = Some(FfmpegAction::Check);
+            }
+            if source.is_some()
+                && primary_button(ui, ph::DOWNLOAD_SIMPLE, "Install FFmpeg", !self.is_batch_running).clicked()
+            {
+                action = Some(FfmpegAction::Install);
+            }
+        });
+        if let Some(source) = source {
+            ui.label(RichText::new(source.summary).small().color(p.faint));
+        } else if self.ffmpeg_needs_install() {
+            ui.label(
+                RichText::new("Install it with the package manager of your system, then press Check again.")
+                    .small()
+                    .color(p.faint),
+            );
+        }
+        action
     }
 
     /// Star catalog status, folder and download. Returns what the user asked for.
@@ -362,20 +469,7 @@ impl TlStackApp {
                 );
             }
             CatalogStatus::Downloading(prog) => {
-                let bar = if prog.total_bytes > 0 {
-                    let frac = (prog.done_bytes as f32 / prog.total_bytes as f32).clamp(0.0, 1.0);
-                    let done_mb = prog.done_bytes as f64 / (1024.0 * 1024.0);
-                    let total_mb = prog.total_bytes as f64 / (1024.0 * 1024.0);
-                    egui::ProgressBar::new(frac).text(format!(
-                        "{} — {done_mb:.1}/{total_mb:.1} MB",
-                        prog.file
-                    ))
-                } else {
-                    egui::ProgressBar::new(0.0)
-                        .animate(true)
-                        .text(prog.file.as_str())
-                };
-                ui.add(bar);
+                download_bar(ui, prog);
                 if ui.button("Cancel").clicked() {
                     action = Some(CatalogAction::Cancel);
                 }

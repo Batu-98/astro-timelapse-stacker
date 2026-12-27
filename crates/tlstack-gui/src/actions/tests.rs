@@ -2265,9 +2265,126 @@ fn a_timelapse_asks_before_it_replaces_files() {
     assert_eq!(std::fs::read(&files[0]).unwrap(), b"keep me");
 }
 
+/// A file that exists but is no program: enough where nothing is encoded.
+fn some_ffmpeg() -> PathBuf {
+    std::env::current_exe().unwrap()
+}
+
+fn no_ffmpeg() -> PathBuf {
+    std::env::temp_dir().join("tlstack_no_such_ffmpeg")
+}
+
+fn toast_text(app: &TlStackApp) -> String {
+    app.toasts.visible().iter().map(|t| t.text.clone()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn without_ffmpeg_the_images_are_written_and_the_video_is_reported() {
+    let mut app = small_timelapse_app("no_ffmpeg_run");
+    app.enable_video = true;
+    app.ffmpeg_path = Some(no_ffmpeg());
+    app.start_batch_stack();
+    assert!(app.is_batch_running && toast_text(&app).contains("no video is written"));
+    wait_for_batch(&mut app);
+    assert!(toast_text(&app).contains("no video: FFmpeg was not found"), "{}", toast_text(&app));
+    let names: Vec<String> = std::fs::read_dir(app.output_dir.as_ref().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(!names.is_empty() && names.iter().all(|n| n.ends_with(".tif")), "{names:?}");
+    assert!(app.enable_video, "the setting stays");
+}
+
+#[test]
+fn a_video_alone_does_not_start_without_ffmpeg() {
+    let mut app = small_timelapse_app("no_ffmpeg_only");
+    app.enable_video = true;
+    app.cfg.write_sequence = false;
+    app.ffmpeg_path = Some(no_ffmpeg());
+    app.start_batch_stack();
+    assert!(!app.is_batch_running && app.show_settings && app.ffmpeg_needs_install());
+
+    let progress = tlstack_core::catalog_download::DownloadProgress { done_bytes: 1, total_bytes: 2, file: "x".into() };
+    app.ffmpeg_status = FfmpegStatus::Downloading(progress);
+    app.start_batch_stack();
+    assert!(!app.is_batch_running && app.is_ffmpeg_downloading(), "the download is not forgotten");
+
+    app.show_settings = false;
+    app.add_current_to_queue();
+    app.start_batch_queue();
+    assert!(!app.is_batch_running && app.show_settings);
+}
+
+#[test]
+fn the_queue_goes_on_without_ffmpeg_and_uses_the_program_of_now() {
+    let mut app = small_timelapse_app("no_ffmpeg_queue");
+    app.ffmpeg_path = Some(some_ffmpeg());
+    app.enable_video = true;
+    app.cfg.write_sequence = false;
+    app.add_current_to_queue();
+    app.enable_video = false;
+    app.cfg.write_sequence = true;
+    app.add_current_to_queue();
+    app.ffmpeg_path = Some(no_ffmpeg());
+    app.start_batch_queue();
+    assert!(app.is_batch_running);
+    wait_for_batch(&mut app);
+    let text = toast_text(&app);
+    assert!(text.contains("Queue done! 1 job(s)") && text.contains("the video needs FFmpeg"), "{text}");
+}
+
+#[test]
+fn the_chosen_ffmpeg_is_kept_and_checked() {
+    let old: PersistedGuiState = serde_json::from_str(r#"{"show_mask_overlay":true}"#).unwrap();
+    assert!(old.ffmpeg_path.is_none());
+    let mut app = TlStackApp::new_for_test();
+    app.ffmpeg_path = Some(no_ffmpeg());
+    let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+    let mut restored = TlStackApp::new_for_test();
+    restored.restore_persisted(serde_json::from_str(&json).unwrap());
+    assert_eq!(restored.ffmpeg_path, app.ffmpeg_path);
+    assert_eq!(app.build_effective_config().ffmpeg_exe, app.ffmpeg_path);
+
+    app.start_ffmpeg_check();
+    let start = Instant::now();
+    while matches!(app.ffmpeg_status, FfmpegStatus::Checking) {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+        app.poll_messages(&egui::Context::default());
+    }
+    assert!(matches!(app.ffmpeg_status, FfmpegStatus::Missing), "no silent fallback to another one");
+    app.handle_ffmpeg_checked(0, FfmpegStatus::Checking);
+    assert!(app.ffmpeg_needs_install(), "an old answer is dropped");
+}
+
+#[test]
+fn a_failed_ffmpeg_download_is_reported_and_keeps_the_chosen_program() {
+    let mut app = TlStackApp::new_for_test();
+    app.ffmpeg_path = Some(no_ffmpeg());
+    let source = tlstack_core::ffmpeg::FfmpegSource {
+        base_url: "http://127.0.0.1:9/".into(),
+        file: "x.zip".into(),
+        sha256: String::new(),
+        summary: "",
+    };
+    let dir = temp_frames_dir("ffmpeg_dl_fail", &[]);
+    app.start_ffmpeg_install_with(source, dir.join("ffmpeg"));
+    assert!(app.is_ffmpeg_downloading());
+    let start = Instant::now();
+    while app.is_ffmpeg_downloading() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(10));
+        app.poll_messages(&egui::Context::default());
+    }
+    assert!(matches!(app.ffmpeg_status, FfmpegStatus::Failed(_)) && app.ffmpeg_cancel.is_none());
+    assert_eq!(app.ffmpeg_path, Some(no_ffmpeg()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn video_and_meteor_files_are_checked_too() {
     let mut app = small_timelapse_app("overwrite_video");
+    app.ffmpeg_path = Some(some_ffmpeg());
     app.cfg.write_sequence = false;
     app.enable_video = true;
     app.enable_meteor_tiff = true;

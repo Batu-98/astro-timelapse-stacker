@@ -68,6 +68,7 @@ Reusable verification checklist for the end of each development phase and before
 - [x] Open **Settings** (`Program Settings` modal) and confirm the UI does not freeze while GPU adapter info shows `"Detecting GPU…"` and resolves asynchronously
 - [x] Switch between `CPU`, `GPU`, and `Auto (Fastest)` and run `Refresh` + batch export
 - [ ] Trigger GPU-unavailable / fallback path (or verify on a CPU-only machine) and confirm `"GPU unavailable — running on CPU"` (or partial-fallback report) displays clearly via Toast without corrupting output
+- [ ] Without FFmpeg (rename it, or start with a `PATH` that lacks it), in both themes: switching **Video** on shows a note with *Set up FFmpeg…*. With **Image sequence** on, a run writes the images and says that the video is missing; with the video alone it does not start and **Settings** opens. *Install FFmpeg* shows the progress, *Cancel* works, and afterwards a video is written without a console window
 - [ ] Start without a star catalog: the download is offered once and, after *Not now*, not again. *Download* opens **Settings** with the data licence; the catalog section is on top and highlighted until it is installed. The scroll bar is always visible, in both themes
 - [x] Test CPU performance profiles (`Eco` / `Balanced` / `Max`), manual thread limit, proxy resolution slider, and `Clear Cache`
 

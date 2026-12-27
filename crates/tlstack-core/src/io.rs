@@ -1,4 +1,5 @@
 use crate::error::{Result, TlError};
+use crate::ffmpeg::{find_ffmpeg, quiet_command};
 use crate::image_buf::{
     float_to_u16, linear_to_rec709, linear_to_srgb, srgb_to_linear, BayerImage, CfaPattern,
     DecodedFrame, LinearImage,
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
 
@@ -1203,6 +1204,7 @@ impl FfmpegVideoWriter {
         exposure_stops: f32,
     ) -> Result<Self> {
         Self::spawn_with_options(
+            &find_ffmpeg(None).ok_or(TlError::FfmpegMissing)?,
             output_path,
             width,
             height,
@@ -1219,6 +1221,7 @@ impl FfmpegVideoWriter {
 
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_with_options(
+        exe: &Path,
         output_path: &Path,
         width: u32,
         height: u32,
@@ -1237,7 +1240,7 @@ impl FfmpegVideoWriter {
             }
         }
 
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = quiet_command(exe);
         cmd.args([
             "-y",
             "-nostats",

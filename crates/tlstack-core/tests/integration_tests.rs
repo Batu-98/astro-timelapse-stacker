@@ -3588,6 +3588,48 @@ fn single_image_defaults_to_middle() {
 }
 
 #[test]
+fn a_video_without_ffmpeg_stops_before_any_work() {
+    let dir = std::env::temp_dir().join("tlstack_test_no_ffmpeg");
+    let _ = std::fs::remove_dir_all(&dir);
+    let video = tlstack_core::VideoExportConfig {
+        output_path: dir.join("v.mp4"),
+        fps: 24,
+        codec: tlstack_core::VideoCodec::H264Mp4,
+        resolution: Default::default(),
+        aspect: Default::default(),
+        fit_mode: Default::default(),
+        quality: Default::default(),
+    };
+    let mut cfg = StackConfig {
+        video_export: Some(video),
+        ffmpeg_exe: Some(dir.join("no_such_ffmpeg")),
+        ..Default::default()
+    };
+    // The frames do not exist either: reading one would be another error.
+    let frames: Vec<_> = (0..5).map(|i| dir.join(format!("{i}.tif"))).collect();
+    let mut steps = 0;
+    let res = process_sequence(&frames, &dir.join("out"), None, &frames, &[], &cfg, None, |_| steps += 1);
+    assert!(matches!(res, Err(tlstack_core::TlError::FfmpegMissing)), "{:?}", res.err());
+    assert_eq!(steps, 0);
+    assert!(!dir.exists());
+
+    let mut single = cfg.clone();
+    single.single_image = Some(tlstack_core::SingleImageConfig {
+        ref_index: None,
+        file_stem: "one".into(),
+        allow_parts: false,
+    });
+    assert!(single.video_program().unwrap().is_none(), "a single image has no video");
+
+    assert!(cfg.write_sequence && cfg.leave_out_video_without_ffmpeg().unwrap());
+    assert!(cfg.video_export.is_none(), "the sequence is still written");
+    let mut only_video = StackConfig { write_sequence: false, ..single };
+    only_video.single_image = None;
+    assert!(matches!(only_video.leave_out_video_without_ffmpeg(), Err(tlstack_core::TlError::FfmpegMissing)));
+    assert!(only_video.video_export.is_some());
+}
+
+#[test]
 fn single_image_ignores_timelapse_outputs() {
     let (res, out, _, cfg) = single_image_run(
         "only",

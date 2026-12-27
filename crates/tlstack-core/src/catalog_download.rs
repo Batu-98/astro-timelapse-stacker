@@ -65,10 +65,12 @@ pub enum DownloadError {
     Network(String),
     #[error("The downloaded file {0} does not match its checksum. Try again.")]
     Checksum(String),
-    #[error("Could not write the catalog: {0}")]
+    #[error("Could not write the files: {0}")]
     Io(#[from] std::io::Error),
     #[error("Download cancelled.")]
     Cancelled,
+    #[error("The downloaded archive cannot be used: {0}")]
+    Archive(String),
     #[error("The downloaded catalog is not valid: {0}")]
     Catalog(#[from] CatalogError),
 }
@@ -103,11 +105,7 @@ fn download_and_install(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(DownloadProgress),
 ) -> Result<PathBuf, DownloadError> {
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(CONNECT_TIMEOUT))
-        .build();
-    let agent: ureq::Agent = config.into();
+    let agent = new_agent();
 
     let mut done_bytes = 0u64;
     let mut total_bytes = 0u64;
@@ -168,8 +166,16 @@ fn download_and_install(
     Ok(target.to_path_buf())
 }
 
+pub(crate) fn new_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .build()
+        .into()
+}
+
 #[allow(clippy::too_many_arguments)]
-fn fetch_file(
+pub(crate) fn fetch_file(
     agent: &ureq::Agent,
     base_url: &str,
     name: &str,
@@ -277,7 +283,7 @@ fn parse_manifest_files(manifest_path: &Path) -> Result<BTreeMap<String, String>
     Ok(files)
 }
 
-fn verify_sha256(path: &Path, name: &str, expected: &str) -> Result<(), DownloadError> {
+pub(crate) fn verify_sha256(path: &Path, name: &str, expected: &str) -> Result<(), DownloadError> {
     let actual = sha256_file(path)?;
     if actual != expected {
         return Err(DownloadError::Checksum(name.to_string()));
@@ -285,7 +291,7 @@ fn verify_sha256(path: &Path, name: &str, expected: &str) -> Result<(), Download
     Ok(())
 }
 
-fn install_directory(partial: &Path, target: &Path, old: &Path) -> Result<(), DownloadError> {
+pub(crate) fn install_directory(partial: &Path, target: &Path, old: &Path) -> Result<(), DownloadError> {
     let moved_old = if target.exists() {
         remove_path_if_exists(old)?;
         std::fs::rename(target, old)?;
@@ -307,7 +313,7 @@ fn install_directory(partial: &Path, target: &Path, old: &Path) -> Result<(), Do
     Ok(())
 }
 
-fn sibling_with_suffix(target: &Path, suffix: &str) -> Result<PathBuf, DownloadError> {
+pub(crate) fn sibling_with_suffix(target: &Path, suffix: &str) -> Result<PathBuf, DownloadError> {
     let file_name = target.file_name().ok_or_else(|| {
         std::io::Error::new(ErrorKind::InvalidInput, "target path has no file name")
     })?;
@@ -319,7 +325,7 @@ fn sibling_with_suffix(target: &Path, suffix: &str) -> Result<PathBuf, DownloadE
     })
 }
 
-fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
         Ok(_) => std::fs::remove_file(path),

@@ -54,6 +54,9 @@ pub enum TlError {
     #[error("FFmpeg error: {0}")]
     Ffmpeg(String),
 
+    #[error("FFmpeg was not found, and the video needs it")]
+    FfmpegMissing,
+
     #[error("RC Astro: {0}")]
     RcAstro(String),
 }

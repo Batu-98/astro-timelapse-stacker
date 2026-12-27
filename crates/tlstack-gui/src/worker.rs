@@ -49,6 +49,12 @@ pub(crate) enum WorkerMsg {
     },
     CatalogProgress(tlstack_core::catalog_download::DownloadProgress),
     CatalogDownloaded(Result<PathBuf, String>),
+    FfmpegChecked {
+        gen: u64,
+        status: crate::actions::FfmpegStatus,
+    },
+    FfmpegProgress(tlstack_core::catalog_download::DownloadProgress),
+    FfmpegInstalled(Result<PathBuf, String>),
     MaskProgress {
         search: Arc<AtomicBool>,
         done: usize,
@@ -339,9 +345,12 @@ impl TlStackApp {
                         } else {
                             summary
                         };
-                        let summary = summary + &star_color_summary(&report);
+                        let mut summary = summary + &star_color_summary(&report);
+                        if self.video_left_out {
+                            summary += " | no video: FFmpeg was not found";
+                        }
                         let unaligned_single = report.frames_combined > 0 && report.passthrough_frames > 0;
-                        let kind = if report.alignment_failures > 0 || unaligned_single {
+                        let kind = if report.alignment_failures > 0 || unaligned_single || self.video_left_out {
                             ToastKind::Warning
                         } else {
                             ToastKind::Success
@@ -476,6 +485,9 @@ impl TlStackApp {
                     self.handle_catalog_checked(gen, status);
                 }
                 WorkerMsg::RcAstroChecked { gen, status } => self.handle_rc_astro_checked(gen, status),
+                WorkerMsg::FfmpegChecked { gen, status } => self.handle_ffmpeg_checked(gen, status),
+                WorkerMsg::FfmpegProgress(progress) => self.handle_ffmpeg_progress(progress),
+                WorkerMsg::FfmpegInstalled(result) => self.handle_ffmpeg_installed(result),
                 WorkerMsg::CatalogProgress(progress) => {
                     self.handle_catalog_progress(progress);
                 }
@@ -496,6 +508,10 @@ impl TlStackApp {
             || self.is_previewing
             || self.is_batch_running
             || self.catalog_busy()
+            || matches!(
+                self.ffmpeg_status,
+                crate::actions::FfmpegStatus::Checking | crate::actions::FfmpegStatus::Downloading(_)
+            )
             || matches!(self.rc_astro_status, crate::actions::RcAstroStatus::Checking)
             || self.mask_search.is_some()
         {

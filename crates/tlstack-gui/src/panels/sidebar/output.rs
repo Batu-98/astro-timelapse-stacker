@@ -98,6 +98,22 @@ impl TlStackApp {
         }
     }
 
+    /// Shown under the video switch while there is no ffmpeg to write the video with.
+    fn ffmpeg_note(&mut self, ui: &mut egui::Ui) {
+        let (text, button) = if self.is_ffmpeg_downloading() {
+            ("FFmpeg is being downloaded.", "Show")
+        } else if self.ffmpeg_needs_install() {
+            ("FFmpeg is missing or does not work. No video can be written without it.", "Set up FFmpeg…")
+        } else {
+            return;
+        };
+        let warn = palette(ui.visuals()).warn;
+        ui.label(egui::RichText::new(text).small().color(warn));
+        if ui.button(button).clicked() {
+            self.show_settings = true;
+        }
+    }
+
     fn output_timelapse(&mut self, ui: &mut egui::Ui) {
         toggle_row(ui, "Image sequence", &mut self.cfg.write_sequence);
         if self.cfg.write_sequence {
@@ -105,8 +121,9 @@ impl TlStackApp {
         }
 
         toggle_row(ui, "Video", &mut self.enable_video)
-            .on_hover_text("Streams frames straight into ffmpeg (must be on PATH)");
+            .on_hover_text("Written with the free program FFmpeg, which you can install in Settings");
         if self.enable_video {
+            self.ffmpeg_note(ui);
             let prev_codec = self.video_codec;
             segmented(
                 ui,

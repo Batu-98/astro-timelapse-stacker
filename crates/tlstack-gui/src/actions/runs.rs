@@ -1,5 +1,6 @@
 //! Loading a folder, calibration masters, preview and batch runs, the queue.
 
+use super::FFMPEG_HINT;
 use crate::prelude::*;
 
 type CachedMasters = (
@@ -474,6 +475,10 @@ impl TlStackApp {
         if let Some(single) = &mut cfg.single_image {
             single.allow_parts = in_parts_ok;
         }
+        let Some(video_left_out) = self.settle_video(&mut cfg) else {
+            self.refuse_without_ffmpeg();
+            return;
+        };
         if !self.may_write(&[(&cfg, &frames, &out_dir)], replace, false) {
             return;
         }
@@ -489,6 +494,10 @@ impl TlStackApp {
             OutputMode::SingleImage => format!("Stacking {} frames into one image...", frames.len()),
         };
         self.warn_about_missing_catalog(&cfg);
+        self.video_left_out = video_left_out;
+        if video_left_out {
+            self.notify(ToastKind::Warning, format!("FFmpeg was not found, so no video is written. {FFMPEG_HINT}"));
+        }
 
         let mask = self.sky_mask.clone();
         let (dark_cached, flat_cached, darks, flats) = self.resolve_cached_masters(cfg.input_color);
@@ -704,7 +713,24 @@ impl TlStackApp {
         if self.batch_queue.is_empty() || self.is_batch_running || self.is_previewing || self.mask_search_busy() {
             return;
         }
-        let jobs = self.batch_queue.clone();
+        // The jobs keep the settings they were queued with, but use the ffmpeg of now.
+        let (mut jobs, mut skipped, mut remarks) = (Vec::new(), Vec::new(), Vec::new());
+        for mut job in self.batch_queue.clone() {
+            job.cfg.ffmpeg_exe = self.ffmpeg_path.clone();
+            match self.settle_video(&mut job.cfg) {
+                None => {
+                    skipped.push(format!("{}: the video needs FFmpeg, which was not found", job.label));
+                    continue;
+                }
+                Some(true) => remarks.push(format!("{}: no video, FFmpeg was not found", job.label)),
+                Some(false) => {}
+            }
+            jobs.push(job);
+        }
+        if jobs.is_empty() {
+            self.refuse_without_ffmpeg();
+            return;
+        }
         let runs: Vec<_> =
             jobs.iter().map(|j| (&j.cfg, j.input_frames.as_slice(), j.output_dir.as_path())).collect();
         if !self.may_write(&runs, replace, true) {
@@ -717,6 +743,10 @@ impl TlStackApp {
         self.queue_progress_frac = Some(0.0);
         self.toasts.clear_run_results();
         self.status_line = format!("Starting batch queue ({} job(s))...", jobs.len());
+        if !(skipped.is_empty() && remarks.is_empty()) {
+            self.notify(ToastKind::Warning, format!("FFmpeg was not found, so the queue writes no video. {FFMPEG_HINT}"));
+        }
+        let queued = jobs.len() + skipped.len();
 
         let seed_dark = self
             .cached_dark_key
@@ -747,8 +777,6 @@ impl TlStackApp {
                 let mut total_meteor_layers = 0usize;
                 let mut total_failures = 0usize;
                 let mut peak_rss: Option<f64> = None;
-                let mut skipped: Vec<String> = Vec::new();
-                let mut remarks: Vec<String> = Vec::new();
 
                 for (job_idx, job) in jobs.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
@@ -859,7 +887,7 @@ impl TlStackApp {
                 }
 
                 Ok(QueueSummary {
-                    jobs_completed: job_count - skipped.len(),
+                    jobs_completed: queued - skipped.len(),
                     total_output_frames: total_outputs,
                     total_meteor_layers,
                     elapsed_secs: t_all.elapsed().as_secs_f64(),

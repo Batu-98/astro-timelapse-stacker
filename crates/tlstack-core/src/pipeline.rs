@@ -18,6 +18,7 @@ use crate::calibration::{
 use crate::compute::{install_or_run, ComputeSettings};
 use crate::demosaic::demosaic_bayer;
 use crate::error::{Result, TlError};
+use crate::ffmpeg::find_ffmpeg;
 use crate::fits::write_fits;
 use crate::flicker::{apply_gain_in_place, deflicker_gains, measure_frame_luma, FlickerConfig};
 use crate::gpu::{
@@ -444,6 +445,9 @@ pub struct StackConfig {
     /// The `rc-astro` program. Without it the tools stay off, whatever `rc_astro` says.
     #[serde(skip)]
     pub rc_astro_exe: Option<PathBuf>,
+    /// The `ffmpeg` program for the video. `None` looks in the usual places.
+    #[serde(skip)]
+    pub ffmpeg_exe: Option<PathBuf>,
 }
 
 impl Default for StackConfig {
@@ -478,6 +482,7 @@ impl Default for StackConfig {
             plate_solve: None,
             rc_astro: RcAstroSettings::default(),
             rc_astro_exe: None,
+            ffmpeg_exe: None,
         }
     }
 }
@@ -516,6 +521,28 @@ impl StackConfig {
             Some(exe) if self.rc_astro.is_active() => RcAstro::open(exe, self.rc_astro).map(Some),
             _ => Ok(None),
         }
+    }
+
+    /// The program that writes the video; `None` when no video is written.
+    pub fn video_program(&self) -> Result<Option<PathBuf>> {
+        if self.video_export.is_none() || self.single_image.is_some() {
+            return Ok(None);
+        }
+        find_ffmpeg(self.ffmpeg_exe.as_deref()).map(Some).ok_or(TlError::FfmpegMissing)
+    }
+
+    /// Without ffmpeg, turn the video off when there is another output. Returns whether it did;
+    /// an error means that the video was the only output.
+    pub fn leave_out_video_without_ffmpeg(&mut self) -> Result<bool> {
+        let Err(missing) = self.video_program() else {
+            return Ok(false);
+        };
+        let video = self.video_export.take();
+        if self.has_output() {
+            return Ok(true);
+        }
+        self.video_export = video;
+        Err(missing)
     }
 
     /// The settings a run over `frames` input frames really uses. A single image stack is one
@@ -838,6 +865,7 @@ pub fn process_sequence(
     if !cfg.has_output() {
         return Err(no_output_error());
     }
+    cfg.video_program()?;
 
     let init_mem = process_memory_mb();
     on_progress(ProgressUpdate {
@@ -893,6 +921,7 @@ pub fn process_sequence_with_masters(
     if !cfg.has_output() {
         return Err(no_output_error());
     }
+    let ffmpeg = cfg.video_program()?;
     let single = cfg.single_image.as_ref();
     let mut frames_combined = 0usize;
     let mut in_parts = false;
@@ -1099,12 +1128,13 @@ pub fn process_sequence_with_masters(
                     if sky_mask.is_some() {
                         prepared_mask = prepare_mask(sky_mask, image.width, image.height, cfg);
                     }
-                    if let Some(vcfg) = &cfg.video_export {
+                    if let (Some(vcfg), Some(ffmpeg)) = (&cfg.video_export, &ffmpeg) {
                         let t_vw = Instant::now();
                         let (vid_w, vid_h) = cfg
                             .orientation
                             .output_dimensions(image.width, image.height);
                         video_writer = Some(FfmpegVideoWriter::spawn_with_options(
+                            ffmpeg,
                             &vcfg.output_path,
                             vid_w,
                             vid_h,

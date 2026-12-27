@@ -369,6 +369,7 @@ impl StackPreset {
             plate_solve: None,
             rc_astro: self.rc_astro,
             rc_astro_exe: None,
+            ffmpeg_exe: None,
         }
     }
 

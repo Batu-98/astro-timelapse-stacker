@@ -89,6 +89,9 @@ pub(crate) struct PersistedGuiState {
     /// User-chosen `rc-astro` program (`None` = automatic lookup).
     #[serde(default)]
     pub(crate) rc_astro_path: Option<PathBuf>,
+    /// User-chosen `ffmpeg` program (`None` = automatic lookup).
+    #[serde(default)]
+    pub(crate) ffmpeg_path: Option<PathBuf>,
 }
 
 impl Default for PersistedGuiState {
@@ -121,6 +124,7 @@ impl Default for PersistedGuiState {
             catalog_offer_answered: false,
             rc_astro_on: false,
             rc_astro_path: None,
+            ffmpeg_path: None,
         }
     }
 }

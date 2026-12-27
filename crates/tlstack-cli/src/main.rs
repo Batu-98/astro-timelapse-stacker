@@ -301,6 +301,10 @@ enum Commands {
         #[arg(long)]
         video: Option<PathBuf>,
 
+        /// The ffmpeg program for --video (default: the copy installed by the app, then PATH)
+        #[arg(long, value_name = "PATH")]
+        ffmpeg: Option<PathBuf>,
+
         /// Output video frame rate (when --video is set, default: 24)
         #[arg(long)]
         fps: Option<u32>,
@@ -1190,6 +1194,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
             exposure,
             prefix,
             video,
+            ffmpeg,
             fps,
             codec,
             video_resolution,
@@ -1551,6 +1556,11 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     }
                 }
             }
+
+            cfg.ffmpeg_exe = ffmpeg;
+            cfg.video_program().map_err(|e| {
+                TlError::InvalidConfig(format!("{e}. Install it, or give its path with --ffmpeg."))
+            })?;
 
             let frames = discover_frames_in_dir(&input)?;
             if frames.is_empty() {
@@ -2002,6 +2012,16 @@ mod tests {
         assert!(resolved("meteor", &preset, &[]).unwrap().enable_video);
         let got = resolved("meteor", &preset, &["--meteor-only"]).unwrap();
         assert!(!got.enable_video && !got.write_sequence && got.enable_meteor_tiff);
+    }
+
+    #[test]
+    fn a_video_without_ffmpeg_stops_at_once() {
+        let args = ["tlstack", "stack", "-i", "no_dir", "-o", "out", "--ffmpeg", "no/such/file"];
+        let error = |extra: &[&str]| {
+            run(Cli::try_parse_from(args.iter().chain(extra)).unwrap()).unwrap_err().to_string()
+        };
+        assert!(error(&["--video=a.mp4"]).contains("--ffmpeg"));
+        assert!(!error(&[]).contains("--ffmpeg"), "nothing to encode");
     }
 
     #[test]
