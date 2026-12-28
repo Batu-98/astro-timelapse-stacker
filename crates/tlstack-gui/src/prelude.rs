@@ -15,7 +15,7 @@ pub(crate) use tlstack_core::{
     decode_frame, delete_watermark_preset, discover_frames_in_dir, downsample_proxy, downsample_to,
     hash_stage_key, list_watermark_presets, plan_windows, preview_single_window_with_masters,
     process_memory_mb, process_sequence_with_masters, resolve_video_dimensions, save_image,
-    save_watermark_preset, apply_develop, apply_develop_and_masks_with_compute, frame_key,
+    save_watermark_preset, apply_dehaze, apply_develop, apply_develop_and_masks_with_compute, frame_key,
     gpu_device_info, import_xmp_sequence, read_frame_meta, resolve_optics,
     watermark_presets_dir, AstroConfig, AstroState, CurvePoints, DetailBase, DetailNeeds,
     BrushMask, DevelopConfig, GpuDeviceInfo, Keyframe, LocalAdjust, MaskLayer, MaskPlanes,

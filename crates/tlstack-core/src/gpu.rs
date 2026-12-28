@@ -144,6 +144,11 @@ pub fn apply_develop_and_masks_with_compute(
     masks: Option<(&MaskStack, &MaskPlanes, Orientation)>,
     mode: ComputeMode,
 ) -> ComputeRunInfo {
+    // Dehaze has no shader: it runs here once, and never again in a fallback below.
+    if develop.needs_dehaze() && img.width > 0 && img.height > 0 {
+        crate::dehaze::apply_dehaze(img, develop.dehaze);
+        return apply_develop_and_masks_with_compute(img, &develop.without_dehaze(), None, masks, mode);
+    }
     let dev_active = develop.is_active();
     let mask_active = masks.is_some_and(|(s, _, _)| s.is_active());
     if !dev_active && !mask_active {
@@ -2060,6 +2065,7 @@ mod tests {
             exposure: 0.6,
             contrast: 20.0,
             clarity: 25.0,
+            dehaze: 40.0, // must not run twice
             vibrance: 15.0,
             ..Default::default()
         };
@@ -2096,6 +2102,34 @@ mod tests {
     }
 
     #[test]
+    fn gpu_develop_after_dehaze_matches_cpu() {
+        let _guard = lock_gpu_test();
+        if !gpu_device_info().available {
+            return;
+        }
+        let orig = sample_image(321, 213, 0);
+        let dehaze_only = DevelopConfig {
+            enabled: true,
+            dehaze: 45.0,
+            ..Default::default()
+        };
+        let with_detail = DevelopConfig {
+            clarity: 30.0,
+            texture: 20.0,
+            ..dehaze_only.clone()
+        };
+        for (dev, limit) in [(dehaze_only, 0), (with_detail, 2)] {
+            let (mut cpu, mut gpu) = (orig.clone(), orig.clone());
+            apply_develop(&mut cpu, &dev, None);
+            let info = apply_develop_and_masks_with_compute(&mut gpu, &dev, None, None, ComputeMode::Gpu);
+            assert!(info.fallback_warning.is_none());
+            let diff = cpu.data.iter().zip(&gpu.data).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(diff <= Some(limit), "{diff:?} > {limit}");
+            assert!(cpu.data != orig.data);
+        }
+    }
+
+    #[test]
     fn gpu_develop_and_masks_match_cpu_within_2_u16() {
         let _guard = lock_gpu_test();
         if !gpu_device_info().available {
@@ -2114,6 +2148,7 @@ mod tests {
             blacks: -8.0,
             texture: 25.0,
             clarity: 30.0,
+            dehaze: 0.0, // see gpu_develop_after_dehaze_matches_cpu
             deblur: 20.0,
             vibrance: 20.0,
             saturation: 12.0,

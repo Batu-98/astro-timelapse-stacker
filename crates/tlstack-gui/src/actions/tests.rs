@@ -185,6 +185,15 @@ fn develop_shows_in_both_previews_and_follows_the_master_switch() {
     apply_develop(&mut expected, &app.cfg.develop, None);
     assert!(dev_stk.2 == expected.to_srgb_u8_preview(4096, 0.0).2);
 
+    // The planes Clarity needs follow the Dehaze slider.
+    for dehaze in [40.0, 80.0, 0.0] {
+        app.cfg.develop.dehaze = dehaze;
+        let shown = app.build_stacked_preview_rgb(&img, 4096, None).2;
+        let mut want = img.clone();
+        apply_develop(&mut want, &app.cfg.develop, None);
+        assert!(shown == want.to_srgb_u8_preview(4096, 0.0).2, "dehaze {dehaze}");
+    }
+
     // Develop runs before orientation in the export; the preview may run it after.
     app.cfg.orientation.rotate_cw();
     let turned = app.build_stacked_preview_rgb(&img, 4096, None);

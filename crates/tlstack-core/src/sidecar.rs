@@ -37,7 +37,7 @@ fn xml_err(context: &str, e: impl std::fmt::Display) -> TlError {
     TlError::InvalidConfig(format!("{context}: {e}"))
 }
 
-const DEVELOP_FIELDS: [&str; 13] = [
+const DEVELOP_FIELDS: [&str; 14] = [
     "temperature",
     "tint",
     "exposure",
@@ -48,6 +48,7 @@ const DEVELOP_FIELDS: [&str; 13] = [
     "blacks",
     "texture",
     "clarity",
+    "dehaze",
     "deblur",
     "vibrance",
     "saturation",
@@ -65,6 +66,7 @@ fn develop_field<'a>(d: &'a mut DevelopConfig, name: &str) -> Option<&'a mut f32
         "blacks" => &mut d.blacks,
         "texture" => &mut d.texture,
         "clarity" => &mut d.clarity,
+        "dehaze" => &mut d.dehaze,
         "deblur" => &mut d.deblur,
         "vibrance" => &mut d.vibrance,
         "saturation" => &mut d.saturation,
@@ -818,6 +820,7 @@ mod tests {
                 blacks: -8.0,
                 texture: 10.0,
                 clarity: 15.0,
+                dehaze: 35.0,
                 deblur: 30.0,
                 vibrance: 20.0,
                 saturation: -5.0,
@@ -940,7 +943,7 @@ mod tests {
     fn tlstack_xml_tolerates_missing_and_unknown_content() {
         let text = r#"<?xml version="1.0"?>
 <tlstack version="7" futureAttr="x">
-  <develop enabled="true" exposure="0.5" dehaze="30"/>
+  <develop enabled="true" exposure="0.5" futureSlider="30"/>
   <futureElement><point x="0.5" y="0.5"/></futureElement>
   <keyframes>
     <keyframe frame="a.tif" exposure="oops"/>

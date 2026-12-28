@@ -88,6 +88,14 @@ impl TlStackApp {
             );
             slider(
                 ui,
+                "Dehaze",
+                &mut d.dehaze,
+                0.0,
+                100.0,
+                "Removes the veil of haze and light pollution, so the Milky Way and clouds stand out. The sky gets darker; high values also bring out noise",
+            );
+            slider(
+                ui,
                 "Deblur",
                 &mut d.deblur,
                 0.0,

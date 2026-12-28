@@ -121,6 +121,9 @@ struct DevelopArgs {
     /// Clarity (mid-tone local contrast) -100..100
     #[arg(long, allow_hyphen_values = true)]
     dev_clarity: Option<f32>,
+    /// Dehaze (removes the veil of haze and light pollution) 0..100
+    #[arg(long)]
+    dev_dehaze: Option<f32>,
     /// Deblur (light edge-preserving sharpening) 0..100
     #[arg(long)]
     dev_deblur: Option<f32>,
@@ -165,7 +168,7 @@ impl DevelopArgs {
     fn apply_to(&self, develop: &mut DevelopConfig) {
         let limit = |v: f32| v.clamp(-100.0, 100.0);
         type Field<'a> = (Option<f32>, &'a mut f32, fn(f32) -> f32);
-        let fields: [Field<'_>; 13] = [
+        let fields: [Field<'_>; 14] = [
             (self.dev_temperature, &mut develop.temperature, limit),
             (self.dev_tint, &mut develop.tint, limit),
             (self.dev_exposure, &mut develop.exposure, |v| v.clamp(-5.0, 5.0)),
@@ -176,6 +179,7 @@ impl DevelopArgs {
             (self.dev_blacks, &mut develop.blacks, limit),
             (self.dev_texture, &mut develop.texture, limit),
             (self.dev_clarity, &mut develop.clarity, limit),
+            (self.dev_dehaze, &mut develop.dehaze, |v| v.clamp(0.0, 100.0)),
             (self.dev_deblur, &mut develop.deblur, |v| v.clamp(0.0, 100.0)),
             (self.dev_vibrance, &mut develop.vibrance, limit),
             (self.dev_saturation, &mut develop.saturation, limit),

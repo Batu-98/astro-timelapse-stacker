@@ -44,6 +44,7 @@ Reusable verification checklist for the end of each development phase and before
 
 - [x] Save `.tlstack.xml` (`sequence.tlstack.xml`), start a new session / reopen the folder, and verify global develop settings, tone curves, keyframes, and mask layers auto-load cleanly
 - [x] Import Lightroom/ACR `.xmp` sidecars (`--import-xmp` / GUI import); verify WB/Exposure/Curve import and confirm source `.xmp` files stay read-only (`mtime` and contents unchanged)
+- [ ] Dehaze: the preview follows the slider smoothly, the export looks like the preview, trees and ridges have no bright or dark edge at 100%, and a clip does not flicker more than without it
 - [ ] Open a different sequence folder and verify previous mask layers and session state are cleared cleanly
 
 ## 6. Astro Tools
