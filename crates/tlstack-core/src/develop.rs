@@ -1,5 +1,7 @@
 //! Standalone develop stage: white balance, tone, RGB curves, local contrast and colour.
 //!
+//! Dehaze ([`crate::dehaze`]) runs first, as a step of its own on the whole picture.
+//!
 //! The stage runs in place on the (stacked, linear) output frame, after the astro stage and
 //! before orientation. Work is split in two so interactive edits stay fast:
 //!
@@ -14,6 +16,7 @@
 
 use crate::astro::box_blur3;
 use crate::cache::ScaledRadius;
+use crate::dehaze::apply_dehaze;
 use crate::image_buf::{linear_to_srgb, srgb_to_linear, LinearImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -185,6 +188,8 @@ pub struct DevelopConfig {
     pub texture: f32,
     /// Broad mid-tone local contrast; the radius follows the image size.
     pub clarity: f32,
+    /// Removes the veil of haze and light pollution (`0..=100`).
+    pub dehaze: f32,
     /// Light edge-preserving sharpening (`0..=100`).
     pub deblur: f32,
     pub vibrance: f32,
@@ -206,6 +211,7 @@ impl Default for DevelopConfig {
             blacks: 0.0,
             texture: 0.0,
             clarity: 0.0,
+            dehaze: 0.0,
             deblur: 0.0,
             vibrance: 0.0,
             saturation: 0.0,
@@ -250,9 +256,22 @@ impl DevelopConfig {
         self.enabled && (self.texture.abs() > EPS || self.clarity.abs() > EPS || self.deblur > EPS)
     }
 
+    /// True when haze is to be removed.
+    pub fn needs_dehaze(&self) -> bool {
+        self.enabled && self.dehaze > EPS
+    }
+
+    /// The same settings without dehaze, for the steps after it.
+    pub fn without_dehaze(&self) -> Self {
+        Self {
+            dehaze: 0.0,
+            ..self.clone()
+        }
+    }
+
     /// True when the stage would change the image.
     pub fn is_active(&self) -> bool {
-        self.enabled && (self.has_point_ops() || self.has_colour_ops() || self.needs_detail())
+        self.enabled && (self.has_point_ops() || self.has_colour_ops() || self.needs_detail() || self.needs_dehaze())
     }
 
     /// Stable hash of every setting, for preview caches.
@@ -270,6 +289,7 @@ impl DevelopConfig {
             self.blacks,
             self.texture,
             self.clarity,
+            self.dehaze,
             self.deblur,
             self.vibrance,
             self.saturation,
@@ -481,10 +501,15 @@ fn soft_limit(d: f32, limit: f32) -> f32 {
 ///
 /// `base` may carry a prebuilt [`DetailBase`] for `img` (a preview does this so dragging a
 /// slider does not blur the image again); otherwise one is built here when a local tool
-/// needs it. Uses rayon: call from inside the pipeline's bounded pool.
+/// needs it. With dehaze on, `base` is not used: it shows the picture with its haze. Uses
+/// rayon: call from inside the pipeline's bounded pool.
 pub fn apply_develop(img: &mut LinearImage, cfg: &DevelopConfig, base: Option<&DetailBase>) {
     if !cfg.is_active() || img.width == 0 || img.height == 0 {
         return;
+    }
+    if cfg.needs_dehaze() {
+        apply_dehaze(img, cfg.dehaze);
+        return apply_develop(img, &cfg.without_dehaze(), None);
     }
     let needs = DetailNeeds::of(cfg);
     let owned_base;
@@ -619,6 +644,22 @@ mod tests {
             }
         }
         (acc / ((w - 2) * (h - 2)) as f64).sqrt() as f32
+    }
+
+    #[test]
+    fn dehaze_alone_makes_the_stage_active_and_ignores_planes_of_the_hazy_picture() {
+        let only = on(|c| c.dehaze = 30.0);
+        assert!(only.is_active() && !only.needs_detail());
+        assert_ne!(only.cache_key(), on(|_| {}).cache_key());
+        let src = scene(96, 64);
+        let cfg = on(|c| {
+            c.dehaze = 60.0;
+            c.clarity = 50.0;
+        });
+        let (mut plain, mut with_base) = (src.clone(), src.clone());
+        apply_develop(&mut plain, &cfg, None);
+        apply_develop(&mut with_base, &cfg, Some(&DetailBase::build(&src, DetailNeeds::ALL)));
+        assert!(plain.data == with_base.data && plain.data != src.data);
     }
 
     #[test]

@@ -12,9 +12,9 @@ impl TlStackApp {
             ui,
             "Frames per stack (N)",
             &mut self.cfg.window_size,
-            2..=15,
+            1..=15,
             "",
-            Some("Number of consecutive frames combined into each output frame (higher = lower noise)"),
+            Some("Number of consecutive frames combined into each output frame (higher = lower noise, 1 = no stacking)"),
         );
         let max_stride = self.cfg.window_size.max(1);
         if self.cfg.stride > max_stride {
@@ -54,15 +54,18 @@ impl TlStackApp {
             match plan_windows(active, self.cfg.window_size, self.cfg.stride, self.cfg.edge_handling) {
                 Ok(w) => {
                     let secs = w.len() as f32 / self.video_fps.max(1) as f32;
+                    let noise = match self.cfg.window_size {
+                        1 => "No stacking, so noise is unchanged.".to_string(),
+                        n => format!("Noise about {:.2}x lower.", (n as f32).sqrt()),
+                    };
                     info_box(
                         ui,
                         ph::INFO,
                         format!(
-                            "{active} enabled frames {} {} output frames, about {secs:.1} s at {} fps. Noise about {:.2}x lower.",
+                            "{active} enabled frames {} {} output frames, about {secs:.1} s at {} fps. {noise}",
                             ph::ARROW_RIGHT,
                             w.len(),
-                            self.video_fps,
-                            (self.cfg.window_size as f32).sqrt()
+                            self.video_fps
                         ),
                     );
                 }

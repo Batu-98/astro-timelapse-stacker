@@ -9,6 +9,7 @@ pub mod catalog_download;
 pub mod compute;
 pub mod demosaic;
 pub mod error;
+pub mod dehaze;
 pub mod develop;
 pub mod exif;
 pub mod ffmpeg;
@@ -61,6 +62,7 @@ pub use gpu::{
     set_force_gpu_failure_for_test, stack_window_with_compute, with_forced_gpu_failure_for_test,
     ComputeRunInfo, GpuDeviceInfo, AUTO_GPU_MIN_PIXELS,
 };
+pub use dehaze::apply_dehaze;
 pub use develop::{
     apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,
 };

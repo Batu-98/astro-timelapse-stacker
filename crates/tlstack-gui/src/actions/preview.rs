@@ -236,15 +236,22 @@ impl TlStackApp {
             return Some(out);
         }
 
-        let develop = develop_on.then(|| self.cfg.develop.clone());
+        let mut develop = develop_on.then(|| self.cfg.develop.clone());
+        let mut base_slot = base_slot;
+        if let Some(dev) = develop.as_mut().filter(|d| d.needs_dehaze()) {
+            // First, so that the cached planes below belong to the dehazed picture.
+            self.compute.run_in_pool(|| apply_dehaze(&mut out, dev.dehaze));
+            base_slot = base_slot.map(|(slot, key)| (slot, hash_stage_key(&(key, dev.dehaze.to_bits()))));
+            *dev = dev.without_dehaze();
+        }
         let base = match (&develop, base_slot) {
             (Some(dev), Some((slot, key))) if dev.needs_detail() => {
                 let hit = self.develop_bases[slot]
                     .as_ref()
-                    .filter(|(k, b)| *k == key && b.matches(img))
+                    .filter(|(k, b)| *k == key && b.matches(&out))
                     .map(|(_, b)| Arc::clone(b));
                 Some(hit.unwrap_or_else(|| {
-                    let built = Arc::new(self.compute.run_in_pool(|| DetailBase::build(img, DetailNeeds::ALL)));
+                    let built = Arc::new(self.compute.run_in_pool(|| DetailBase::build(&out, DetailNeeds::ALL)));
                     self.develop_bases[slot] = Some((key, Arc::clone(&built)));
                     built
                 }))
