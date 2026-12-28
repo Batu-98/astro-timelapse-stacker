@@ -371,7 +371,7 @@ pub struct VideoExportConfig {
 /// Complete configuration for a Timelapse Stacker job.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StackConfig {
-    /// Number of consecutive frames to stack per output frame (`N >= 2`).
+    /// Number of consecutive frames to stack per output frame (`N >= 1`; 1 = no stacking).
     pub window_size: usize,
     /// Step between successive windows (`1` = smooth sliding window, `N` = disjoint chunks).
     pub stride: usize,

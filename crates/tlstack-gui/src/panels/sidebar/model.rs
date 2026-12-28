@@ -383,6 +383,22 @@ mod tests {
     }
 
     #[test]
+    fn drawing_the_window_card_keeps_one_frame_per_stack() {
+        let mut a = TlStackApp::new_for_test();
+        a.cfg.window_size = 1;
+        a.open_section = Some(Section::Window);
+        let ctx = egui::Context::default();
+        crate::ui::icons::install_fonts(&ctx);
+        crate::ui::theme::install(&ctx, crate::ui::theme::ThemeChoice::Dark);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0));
+        for _ in 0..4 {
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| a.show_sidebar(ctx));
+        }
+        assert_eq!(a.cfg.window_size, 1);
+    }
+
+    #[test]
     fn develop_card_sits_sixth_and_summarises_its_state() {
         assert_eq!(Section::ALL[5], Section::Develop);
         assert_eq!(Section::Develop.title(), "Photo Adjustments & Masks");

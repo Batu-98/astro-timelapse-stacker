@@ -2,6 +2,11 @@
 
 All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Frames per stack can be 1:** every frame becomes one output frame without stacking, with all other settings still applied. Noise is not reduced.
+
 ## [0.7.1] — 2026-12-27
 
 ### Added

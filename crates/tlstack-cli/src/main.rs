@@ -225,7 +225,7 @@ enum Commands {
         #[arg(long)]
         save_preset: Option<PathBuf>,
 
-        /// Number of consecutive frames to stack per output frame (>= 2, default: 3)
+        /// Number of consecutive frames to stack per output frame (1 = no stacking, default: 3)
         #[arg(short = 'n', long)]
         window: Option<usize>,
 
