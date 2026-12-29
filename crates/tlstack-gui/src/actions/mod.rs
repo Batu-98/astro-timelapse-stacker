@@ -171,6 +171,8 @@ impl TlStackApp {
         }
         if loaded.has_develop {
             self.cfg.develop = loaded.preset.develop.clone();
+            // The preset may come from another night.
+            self.update_sky_level();
             self.cfg.keyframes.exif_compensation = loaded.preset.exif_compensation;
             self.textures_dirty = true;
         }
@@ -545,6 +547,7 @@ impl TlStackApp {
     }
 
     fn drop_stacked_preview(&mut self) {
+        self.sky_probe = None;
         self.preview_full_res = false;
         self.stacked_preview = None;
         self.corrected_preview = None;

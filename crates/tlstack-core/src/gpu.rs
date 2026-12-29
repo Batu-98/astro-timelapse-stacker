@@ -144,10 +144,10 @@ pub fn apply_develop_and_masks_with_compute(
     masks: Option<(&MaskStack, &MaskPlanes, Orientation)>,
     mode: ComputeMode,
 ) -> ComputeRunInfo {
-    // Dehaze has no shader: it runs here once, and never again in a fallback below.
-    if develop.needs_dehaze() && img.width > 0 && img.height > 0 {
-        crate::dehaze::apply_dehaze(img, develop.dehaze);
-        return apply_develop_and_masks_with_compute(img, &develop.without_dehaze(), None, masks, mode);
+    // These steps have no shader: they run here once, and never again in a fallback below.
+    if develop.needs_whole_picture_steps() && img.width > 0 && img.height > 0 {
+        crate::develop::apply_whole_picture_steps(img, develop);
+        return apply_develop_and_masks_with_compute(img, &develop.without_whole_picture_steps(), None, masks, mode);
     }
     let dev_active = develop.is_active();
     let mask_active = masks.is_some_and(|(s, _, _)| s.is_active());
@@ -2049,7 +2049,10 @@ mod tests {
             exposure: 0.6,
             contrast: 20.0,
             clarity: 25.0,
-            dehaze: 40.0, // must not run twice
+            dehaze: 40.0, // these must not run twice
+            stretch: 30.0,
+            sky_black: 50.0,
+            sky_level: 0.02,
             vibrance: 15.0,
             ..Default::default()
         };
@@ -2086,23 +2089,24 @@ mod tests {
     }
 
     #[test]
-    fn gpu_develop_after_dehaze_matches_cpu() {
+    fn gpu_develop_after_whole_picture_steps_matches_cpu() {
         let _guard = lock_gpu_test();
         if !gpu_device_info().available {
             return;
         }
         let orig = sample_image(321, 213, 0);
-        let dehaze_only = DevelopConfig {
+        let steps_only = DevelopConfig {
             enabled: true,
             dehaze: 45.0,
+            stretch: 25.0,
             ..Default::default()
         };
         let with_detail = DevelopConfig {
             clarity: 30.0,
             texture: 20.0,
-            ..dehaze_only.clone()
+            ..steps_only.clone()
         };
-        for (dev, limit) in [(dehaze_only, 0), (with_detail, 2)] {
+        for (dev, limit) in [(steps_only, 0), (with_detail, 2)] {
             let (mut cpu, mut gpu) = (orig.clone(), orig.clone());
             apply_develop(&mut cpu, &dev, None);
             let info = apply_develop_and_masks_with_compute(&mut gpu, &dev, None, None, ComputeMode::Gpu);
@@ -2124,6 +2128,9 @@ mod tests {
             enabled: true,
             temperature: 18.0,
             tint: -9.0,
+            stretch: 0.0,
+            sky_black: 0.0,
+            sky_level: 0.0,
             exposure: 0.45,
             contrast: 22.0,
             highlights: -15.0,
@@ -2132,7 +2139,7 @@ mod tests {
             blacks: -8.0,
             texture: 25.0,
             clarity: 30.0,
-            dehaze: 0.0, // see gpu_develop_after_dehaze_matches_cpu
+            dehaze: 0.0, // see gpu_develop_after_whole_picture_steps_matches_cpu
             deblur: 20.0,
             vibrance: 20.0,
             saturation: 12.0,

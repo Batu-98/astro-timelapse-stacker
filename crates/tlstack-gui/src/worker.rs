@@ -197,6 +197,9 @@ impl TlStackApp {
                     self.preview_rc_astro = self.preview_rc_astro_pending;
                     self.star_color_refs = res.star_color_refs;
                     self.stacked_preview_gen = self.stacked_preview_gen.wrapping_add(1);
+                    if self.sky_level_stale {
+                        self.update_sky_level();
+                    }
                     self.preview_stars = res.reference_stars;
                     self.view_mode = PreviewViewMode::Split;
                     self.textures_dirty = true;

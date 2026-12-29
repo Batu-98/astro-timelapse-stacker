@@ -1,6 +1,7 @@
 //! Standalone develop stage: white balance, tone, RGB curves, local contrast and colour.
 //!
-//! Dehaze ([`crate::dehaze`]) runs first, as a step of its own on the whole picture.
+//! Dehaze ([`crate::dehaze`]) and then stretch ([`crate::stretch`]) run first, as steps of their
+//! own on the whole picture.
 //!
 //! The stage runs in place on the (stacked, linear) output frame, after the astro stage and
 //! before orientation. Work is split in two so interactive edits stay fast:
@@ -17,6 +18,7 @@
 use crate::astro::box_blur3;
 use crate::cache::ScaledRadius;
 use crate::dehaze::apply_dehaze;
+use crate::stretch::apply_stretch;
 use crate::image_buf::{linear_to_srgb, srgb_to_linear, LinearImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -177,6 +179,13 @@ pub struct DevelopConfig {
     pub temperature: f32,
     /// Green / magenta shift: positive is more magenta.
     pub tint: f32,
+    /// Opens the faint sky with one fixed curve (`0..=100`).
+    pub stretch: f32,
+    /// Share of `sky_level` that becomes black (`0..=80`, percent).
+    pub sky_black: f32,
+    /// Linear brightness of the darkest sky, as Auto measured it; `0` when it was not measured.
+    /// A plain number: rendering never measures the sky.
+    pub sky_level: f32,
     /// Exposure in stops (`-5..=5`).
     pub exposure: f32,
     pub contrast: f32,
@@ -203,6 +212,9 @@ impl Default for DevelopConfig {
             enabled: false,
             temperature: 0.0,
             tint: 0.0,
+            stretch: 0.0,
+            sky_black: 0.0,
+            sky_level: 0.0,
             exposure: 0.0,
             contrast: 0.0,
             highlights: 0.0,
@@ -256,22 +268,34 @@ impl DevelopConfig {
         self.enabled && (self.texture.abs() > EPS || self.clarity.abs() > EPS || self.deblur > EPS)
     }
 
-    /// True when haze is to be removed.
-    pub fn needs_dehaze(&self) -> bool {
-        self.enabled && self.dehaze > EPS
+    /// True when Stretch changes the picture.
+    pub fn needs_stretch(&self) -> bool {
+        self.enabled && (self.stretch > EPS || self.stretch_black() > 0.0)
     }
 
-    /// The same settings without dehaze, for the steps after it.
-    pub fn without_dehaze(&self) -> Self {
+    /// True when dehaze or stretch is in use, see [`apply_whole_picture_steps`].
+    pub fn needs_whole_picture_steps(&self) -> bool {
+        (self.enabled && self.dehaze > EPS) || self.needs_stretch()
+    }
+
+    /// The same settings without dehaze and stretch, for the steps after them.
+    pub fn without_whole_picture_steps(&self) -> Self {
         Self {
             dehaze: 0.0,
+            stretch: 0.0,
+            sky_black: 0.0,
             ..self.clone()
         }
     }
 
+    /// Everything [`apply_whole_picture_steps`] depends on, for preview caches.
+    pub fn whole_picture_key(&self) -> [u32; 4] {
+        [self.dehaze, self.stretch, self.sky_black, self.sky_level].map(f32::to_bits)
+    }
+
     /// True when the stage would change the image.
     pub fn is_active(&self) -> bool {
-        self.enabled && (self.has_point_ops() || self.has_colour_ops() || self.needs_detail() || self.needs_dehaze())
+        self.enabled && (self.has_point_ops() || self.has_colour_ops() || self.needs_detail() || self.needs_whole_picture_steps())
     }
 
     /// Stable hash of every setting, for preview caches.
@@ -281,6 +305,9 @@ impl DevelopConfig {
         for v in [
             self.temperature,
             self.tint,
+            self.stretch,
+            self.sky_black,
+            self.sky_level,
             self.exposure,
             self.contrast,
             self.highlights,
@@ -497,19 +524,30 @@ fn soft_limit(d: f32, limit: f32) -> f32 {
     d / (1.0 + (d / limit).abs())
 }
 
+/// Dehaze, then stretch: the steps that run once on the whole picture, before everything else of
+/// the stage and always on the CPU. The rest runs with [`DevelopConfig::without_whole_picture_steps`].
+pub fn apply_whole_picture_steps(img: &mut LinearImage, cfg: &DevelopConfig) {
+    if cfg.enabled && cfg.dehaze > EPS {
+        apply_dehaze(img, cfg.dehaze);
+    }
+    if cfg.needs_stretch() {
+        apply_stretch(img, cfg.stretch, cfg.stretch_black());
+    }
+}
+
 /// Apply the develop stage in place.
 ///
 /// `base` may carry a prebuilt [`DetailBase`] for `img` (a preview does this so dragging a
 /// slider does not blur the image again); otherwise one is built here when a local tool
-/// needs it. With dehaze on, `base` is not used: it shows the picture with its haze. Uses
-/// rayon: call from inside the pipeline's bounded pool.
+/// needs it. With dehaze or stretch on, `base` is not used: it shows the picture before them.
+/// Uses rayon: call from inside the pipeline's bounded pool.
 pub fn apply_develop(img: &mut LinearImage, cfg: &DevelopConfig, base: Option<&DetailBase>) {
     if !cfg.is_active() || img.width == 0 || img.height == 0 {
         return;
     }
-    if cfg.needs_dehaze() {
-        apply_dehaze(img, cfg.dehaze);
-        return apply_develop(img, &cfg.without_dehaze(), None);
+    if cfg.needs_whole_picture_steps() {
+        apply_whole_picture_steps(img, cfg);
+        return apply_develop(img, &cfg.without_whole_picture_steps(), None);
     }
     let needs = DetailNeeds::of(cfg);
     let owned_base;
@@ -647,19 +685,19 @@ mod tests {
     }
 
     #[test]
-    fn dehaze_alone_makes_the_stage_active_and_ignores_planes_of_the_hazy_picture() {
-        let only = on(|c| c.dehaze = 30.0);
-        assert!(only.is_active() && !only.needs_detail());
-        assert_ne!(only.cache_key(), on(|_| {}).cache_key());
+    fn whole_picture_steps_make_the_stage_active_and_ignore_planes_from_before_them() {
         let src = scene(96, 64);
-        let cfg = on(|c| {
-            c.dehaze = 60.0;
-            c.clarity = 50.0;
-        });
-        let (mut plain, mut with_base) = (src.clone(), src.clone());
-        apply_develop(&mut plain, &cfg, None);
-        apply_develop(&mut with_base, &cfg, Some(&DetailBase::build(&src, DetailNeeds::ALL)));
-        assert!(plain.data == with_base.data && plain.data != src.data);
+        let steps: [fn(&mut DevelopConfig); 2] = [|c| c.dehaze = 60.0, |c| c.stretch = 40.0];
+        for step in steps {
+            let only = on(step);
+            assert!(only.is_active() && !only.needs_detail());
+            assert_ne!(only.cache_key(), on(|_| {}).cache_key());
+            let cfg = DevelopConfig { clarity: 50.0, ..only };
+            let (mut plain, mut with_base) = (src.clone(), src.clone());
+            apply_develop(&mut plain, &cfg, None);
+            apply_develop(&mut with_base, &cfg, Some(&DetailBase::build(&src, DetailNeeds::ALL)));
+            assert!(plain.data == with_base.data && plain.data != src.data);
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use tlstack_core::platesolve::{
 };
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 use tlstack_core::{
-    count_exif_steps, decode_frame, parse_ratio, Crop, CropRatio, CropRect, MIN_CROP_PX, discover_frames_in_dir, find_rc_astro, import_xmp_sequence,
+    count_exif_steps, decode_frame, parse_ratio, Crop, CropRatio, CropRect, MAX_SKY_BLACK, MIN_CROP_PX, discover_frames_in_dir, find_rc_astro, import_xmp_sequence,
     load_watermark_preset, process_sequence, read_frame_meta, read_sequence_meta, relative_ev,
     resolve_optics, save_image, ComputeMode, DecodedFrame, DevelopConfig, EdgeHandling, FrameMeta,
     GroundMode, InputColorSpace, LinearImage, MeteorCoordMode, MeteorExportConfig,
@@ -97,6 +97,16 @@ struct DevelopArgs {
     /// Green / magenta shift -100..100 (positive is more magenta)
     #[arg(long, allow_hyphen_values = true)]
     dev_tint: Option<f32>,
+    /// Stretch 0..100: opens the faint night sky with one fixed curve for the whole sequence
+    #[arg(long)]
+    dev_stretch: Option<f32>,
+    /// Share of the sky level that Stretch turns black, 0..80 percent
+    #[arg(long)]
+    dev_sky_black: Option<f32>,
+    /// Linear brightness (0..0.5) of the darkest sky, for --dev-sky-black. Auto in the app measures
+    /// it and keeps it in the sidecar
+    #[arg(long)]
+    dev_sky_level: Option<f32>,
     /// Exposure in stops, -5..5
     #[arg(long, allow_hyphen_values = true)]
     dev_exposure: Option<f32>,
@@ -229,9 +239,12 @@ impl DevelopArgs {
     fn apply_to(&self, develop: &mut DevelopConfig) {
         let limit = |v: f32| v.clamp(-100.0, 100.0);
         type Field<'a> = (Option<f32>, &'a mut f32, fn(f32) -> f32);
-        let fields: [Field<'_>; 14] = [
+        let fields: [Field<'_>; 17] = [
             (self.dev_temperature, &mut develop.temperature, limit),
             (self.dev_tint, &mut develop.tint, limit),
+            (self.dev_stretch, &mut develop.stretch, |v| v.clamp(0.0, 100.0)),
+            (self.dev_sky_black, &mut develop.sky_black, |v| v.clamp(0.0, MAX_SKY_BLACK)),
+            (self.dev_sky_level, &mut develop.sky_level, |v| v.clamp(0.0, 0.5)),
             (self.dev_exposure, &mut develop.exposure, |v| v.clamp(-5.0, 5.0)),
             (self.dev_contrast, &mut develop.contrast, limit),
             (self.dev_highlights, &mut develop.highlights, limit),
@@ -255,6 +268,16 @@ impl DevelopArgs {
         if any {
             develop.enabled = true;
         }
+    }
+
+    /// `develop` is what the run uses, with the values of preset and sidecar.
+    fn check(&self, develop: &DevelopConfig) -> Result<(), TlError> {
+        if self.dev_sky_black.is_some_and(|v| v > 0.0) && (develop.sky_level.is_nan() || develop.sky_level <= 0.0) {
+            return Err(TlError::InvalidConfig(
+                "--dev-sky-black needs the brightness of the sky: give --dev-sky-level, or a sidecar saved after Auto in Stretch".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1677,6 +1700,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 }
             }
             dev.apply_to(&mut cfg.develop);
+            dev.check(&cfg.develop)?;
             if dev.holy_grail {
                 cfg.keyframes.exif_compensation = true;
             }
@@ -2069,6 +2093,26 @@ mod tests {
         let saved = StackPreset::load_from_file(Path::new(&to));
         let _ = std::fs::remove_dir_all(&dir);
         saved.map_err(|_| error)
+    }
+
+    #[test]
+    fn sky_black_without_a_sky_level_is_an_error() {
+        let run_with = |extra: &[&str], saved_level: f32| {
+            let args = ["tlstack", "stack", "-i", "in", "-o", "out"];
+            let Commands::Stack { dev, .. } = Cli::try_parse_from(args.iter().chain(extra)).unwrap().command else {
+                unreachable!()
+            };
+            let mut develop = DevelopConfig { sky_level: saved_level, ..Default::default() };
+            dev.apply_to(&mut develop);
+            dev.check(&develop).map(|_| develop).map_err(|e| e.to_string())
+        };
+        let black = ["--dev-stretch", "40", "--dev-sky-black", "95"];
+        assert!(run_with(&black, 0.0).unwrap_err().contains("--dev-sky-level"));
+        let got = run_with(&black, 0.004).unwrap();
+        assert!(got.enabled && (got.stretch, got.sky_black, got.sky_level) == (40.0, 80.0, 0.004));
+        let given = [&black[..], &["--dev-sky-level", "0.003"]].concat();
+        assert_eq!(run_with(&given, 0.0).unwrap().sky_level, 0.003);
+        assert!(run_with(&black[..2], 0.0).is_ok());
     }
 
     #[test]
