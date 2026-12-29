@@ -18,6 +18,7 @@ Overview of project documentation across the repository root and `docs/`.
 | Path | Purpose |
 | :--- | :--- |
 | [hardening-plan.md](hardening-plan.md) | Pre-Phase 6 verification, CI, and licence hygiene tracker |
+| [meteor-scan-findings.md](meteor-scan-findings.md) | What the meteor scan finds and misses on real photos, before and after changes |
 | [manual-test-checklist.md](manual-test-checklist.md) | Reusable end-of-phase manual GUI and export QA checklist |
 | [archive/](archive/) | Historical design specs and implementation plans for completed milestones |
 | [screenshots/](screenshots/) | GUI screenshots referenced in the root `README.md` |

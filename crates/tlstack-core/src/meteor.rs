@@ -6,7 +6,7 @@ use crate::io::{apply_output_transfer, OutputGamma};
 use crate::layered_tiff::{
     write_layered_tiff_sparse, SparseLayeredTiffLayer, SparseRgbaSpan,
 };
-use crate::stars::Star;
+use crate::stars::{detect_stars, Star, StarDetectConfig};
 use nalgebra::Matrix3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,51 @@ impl TrailClass {
             TrailClass::PossibleSatellite => "[Sat?]",
         }
     }
+}
+
+/// A found trail, in pixels of its frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoundTrail {
+    pub frame: usize,
+    pub p0: (f32, f32),
+    pub p1: (f32, f32),
+    pub width_px: f32,
+    pub class: TrailClass,
+}
+
+/// Scan decoded frames as a run does. For tests and measurements.
+#[doc(hidden)]
+pub fn scan_frames(
+    frames: &[LinearImage],
+    sky_mask: Option<&SkyMask>,
+    sensitivity: MeteorSensitivity,
+) -> Vec<FoundTrail> {
+    let Some(first) = frames.first() else {
+        return Vec::new();
+    };
+    let (w, h) = (first.width, first.height);
+    let align = AlignConfig::default();
+    let stars: Vec<Vec<Star>> =
+        frames.iter().map(|f| detect_stars(f, sky_mask, &StarDetectConfig::default())).collect();
+    let cfg = MeteorExportConfig { output_path: PathBuf::new(), sensitivity, coord_mode: MeteorCoordMode::Original };
+    let mut tracker = MeteorTracker::new(cfg, align, w, h, OutputGamma::Linear, 0.0);
+    for (i, frame) in frames.iter().enumerate() {
+        let near = (i.saturating_sub(2)..(i + 3).min(frames.len())).filter(|&k| k != i);
+        let transforms: Vec<(usize, StarTransform)> =
+            near.filter_map(|k| Some((k, align_stars(&stars[i], &stars[k], w, h, &align).ok()?))).collect();
+        if transforms.is_empty() {
+            continue;
+        }
+        let neighbors: Vec<_> = transforms.iter().map(|(k, tf)| (&frames[*k], tf)).collect();
+        let clean_bg = build_clean_neighbor_bg(frame, &neighbors, sky_mask);
+        tracker.scan_frame(i, "", frame, &clean_bg, sky_mask);
+    }
+    classify_temporal_persistence(&mut tracker.trails, w, h);
+    tracker
+        .trails
+        .iter()
+        .map(|t| FoundTrail { frame: t.frame_idx, p0: t.p0, p1: t.p1, width_px: t.width_px, class: t.class })
+        .collect()
 }
 
 /// Summary statistics from scanning a sequence for meteor / linear sky trails.
