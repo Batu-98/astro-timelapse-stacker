@@ -331,6 +331,7 @@ impl StackPreset {
                 ground_mode: self.ground_mode,
                 bright_outlier_guard_n2: self.bright_outlier_guard_n2,
                 normalize_sky_brightness: self.normalize_sky_brightness,
+                match_reference: false,
             },
             mask_feather_px: self.mask_feather_px,
             hot_pixel_sigma: if self.enable_hot_pixel && self.hot_pixel_sigma > 0.0 {

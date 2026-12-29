@@ -404,7 +404,7 @@ mod imp {
     use crate::cache::ScaledRadius;
     use crate::develop::{build_luts, DetailNeeds};
     use crate::masks::Plane;
-    use crate::stack::{estimate_sky_median_rgb, GroundMode, StackMode};
+    use crate::stack::{sky_offsets, GroundMode, StackMode};
     use bytemuck::{Pod, Zeroable};
     use rayon::prelude::*;
     use std::borrow::Cow;
@@ -1712,23 +1712,7 @@ mod imp {
         };
 
         // Compute per-frame sky normalization offsets on CPU (samples 8192 pts = <0.5 ms)
-        let offsets: Vec<[f32; 3]> = if params.normalize_sky_brightness && n > 1 {
-            let ref_med = estimate_sky_median_rgb(ref_img, effective_mask);
-            frames
-                .iter()
-                .enumerate()
-                .map(|(k, img)| {
-                    if k == ref_idx {
-                        [0.0, 0.0, 0.0]
-                    } else {
-                        let m = estimate_sky_median_rgb(img, effective_mask);
-                        [ref_med[0] - m[0], ref_med[1] - m[1], ref_med[2] - m[2]]
-                    }
-                })
-                .collect()
-        } else {
-            vec![[0.0, 0.0, 0.0]; n]
-        };
+        let offsets = sky_offsets(frames, ref_idx, effective_mask, params);
 
         // Upload SkyMask once as packed u16 (parallel conversion, exact 1/65535 precision)
         let mask_buf = if let Some(m) = effective_mask {
@@ -2364,6 +2348,7 @@ mod tests {
             ground_mode: GroundMode::AllSky,
             bright_outlier_guard_n2: false,
             normalize_sky_brightness: false,
+            match_reference: false,
         };
         let cpu = stack_window(&frames, &tfs, 1, None, &params);
         let (gpu, info) = stack_window_with_compute(&frames, &tfs, 1, None, &params, ComputeMode::Gpu);
@@ -2402,7 +2387,8 @@ mod tests {
         let (w, h) = (256u32, 192u32);
         let mut f0 = sample_image(w, h, 0);
         let f1 = sample_image(w, h, 1);
-        let f2 = sample_image(w, h, 2);
+        let mut f2 = sample_image(w, h, 2);
+        crate::flicker::apply_gain_in_place(&mut f2, 0.9); // the reference gets an offset too
         let mut f3 = sample_image(w, h, 3);
         let f4 = sample_image(w, h, 4);
         // Inject a bright satellite streak into frame 3 to exercise Kappa-Sigma rejection
@@ -2449,6 +2435,7 @@ mod tests {
                 ground_mode: GroundMode::WindowStack,
                 bright_outlier_guard_n2: true,
                 normalize_sky_brightness: true,
+                match_reference: false,
             };
             let cpu = stack_window(&frames, &tfs, 2, Some(&mask), &params);
             let (gpu, info) =

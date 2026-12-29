@@ -551,6 +551,12 @@ impl StackConfig {
         Err(missing)
     }
 
+    /// A single image, and its preview, keeps the brightness of the reference frame: it is one
+    /// picture, and the frames are added to it one by one.
+    fn stack_params(&self) -> StackParams {
+        StackParams { match_reference: self.single_image.is_some(), ..self.stack }
+    }
+
     /// The settings a run over `frames` input frames really uses. A single image stack is one
     /// window over all frames with every timelapse output off; anti-flicker evens out
     /// brightness between output frames, so it has nothing to do there.
@@ -1402,7 +1408,7 @@ pub fn process_sequence_with_masters(
                         &aligned_transforms,
                         aligned_ref_rel,
                         stack_mask,
-                        &cfg.stack,
+                        &cfg.stack_params(),
                         cfg.compute.compute_mode,
                     )
                 }),
@@ -2150,7 +2156,7 @@ impl RangeStacker<'_> {
             &transforms,
             ref_rel,
             self.mask().filter(|_| !passthrough),
-            &cfg.stack,
+            &cfg.stack_params(),
             cfg.compute.compute_mode,
         );
         drop(images);

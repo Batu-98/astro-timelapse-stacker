@@ -9,6 +9,9 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - **Dehaze** in *Presence* (`--dev-dehaze 0..100`): removes the veil of haze and light pollution, so the Milky Way and clouds stand out. The haze is measured on each frame. The sky gets darker, and high values also bring out noise. It does not remove the glow at the horizon itself.
 - **Frames per stack can be 1:** every frame becomes one output frame without stacking, with all other settings still applied. Noise is not reduced.
 
+### Fixed
+- **Image sequences and videos flicker less.** Each stack took over the sky brightness of its middle frame, so it repeated the flicker of that one frame. It now has the mean brightness of all its frames. On a real night sequence with 5 frames per stack, the sky flicker fell from 0.40% to 0.05%. Single images are unchanged.
+
 ## [0.7.1] — 2026-12-27
 
 ### Added

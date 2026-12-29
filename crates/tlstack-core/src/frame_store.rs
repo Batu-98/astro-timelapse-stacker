@@ -541,6 +541,7 @@ mod tests {
         StackParams {
             mode,
             ground_mode,
+            match_reference: true, // as single images do
             ..Default::default()
         }
     }
