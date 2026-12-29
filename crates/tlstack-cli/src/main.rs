@@ -1883,6 +1883,9 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     println!("Meteor scan: {}; no TIFF written.", mr.nothing_written());
                 }
             }
+            if let Some(note) = &report.scan_mask_note {
+                eprintln!("Warning: {note}");
+            }
             if let Some(warn) = &report.gpu_fallback_warning {
                 eprintln!("Warning: {warn}");
             }

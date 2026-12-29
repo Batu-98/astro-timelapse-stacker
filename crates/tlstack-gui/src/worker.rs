@@ -367,6 +367,9 @@ impl TlStackApp {
                             let kind = if stars.skipped.is_some() { ToastKind::Warning } else { ToastKind::Info };
                             self.notify(kind, stars.to_string());
                         }
+                        if let Some(note) = report.scan_mask_note {
+                            self.notify(ToastKind::Warning, note);
+                        }
                         if let Some(warn) = report.gpu_fallback_warning {
                             self.notify(ToastKind::Warning, warn);
                         }

@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 
+mod trail;
+use trail::{follows_the_ground, Line};
+
 /// Detection sensitivity preset controlling SNR hysteresis and minimum streak length.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MeteorSensitivity {
@@ -432,7 +435,12 @@ impl MeteorTracker {
         let sens = self.cfg.sensitivity.params();
         let candidates = detect_trail_candidates(&res, self.width, self.height, sens);
 
+        let reach = (self.width.max(self.height) as f32 * 0.002).max(8.0);
         for mut cand in candidates {
+            let line = Line { p0: cand.p0, p1: cand.p1 };
+            if effective_mask.is_some_and(|m| follows_the_ground(line, m, reach)) {
+                continue;
+            }
             analyze_longitudinal_profile(frame, clean_bg, effective_mask, &res, &mut cand);
             let patch = extract_cropped_rgba_patch(
                 frame,

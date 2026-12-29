@@ -1,4 +1,5 @@
 use crate::align::{align_stars, AlignConfig, StarTransform};
+use crate::auto_mask::{find_sky_mask, AutoMaskNote};
 use crate::astro::{apply_astro_with_refs, AstroConfig, AstroState, StarColorResult};
 use crate::star_color::StarColorRefs;
 use crate::star_correct::{
@@ -405,6 +406,9 @@ pub struct StackConfig {
     /// Optional bonus Photoshop-compatible Layered TIFF containing only frames with detected meteor/sky trails.
     #[serde(default)]
     pub meteor_export: Option<MeteorExportConfig>,
+    /// A sky mask found earlier for the meteor scan alone, so that it is not searched again.
+    #[serde(skip)]
+    pub found_scan_mask: Option<Arc<SkyMask>>,
     /// Stack every input frame into one image instead of a timelapse. While set, the window
     /// settings, sequence, video and meteor outputs and anti-flicker are ignored.
     #[serde(default)]
@@ -474,6 +478,7 @@ impl Default for StackConfig {
             output_prefix: "stacked_".to_string(),
             video_export: None,
             meteor_export: None,
+            found_scan_mask: None,
             single_image: None,
             orientation: Orientation::IDENTITY,
             watermark: WatermarkConfig::default(),
@@ -674,6 +679,8 @@ pub struct RunReport {
     /// Single image runs: RAM was short, so the image was stacked through a temporary file.
     pub in_parts: bool,
     pub meteor_report: Option<MeteorReport>,
+    /// What the user should know about the sky mask of the meteor scan.
+    pub scan_mask_note: Option<String>,
     /// Output frames emitted through the starless passthrough path.
     pub passthrough_frames: usize,
     /// Input frames whose brightness was adjusted by metadata exposure-step compensation.
@@ -983,6 +990,8 @@ pub fn process_sequence_with_masters(
     let mut ring: VecDeque<CachedFrame> = VecDeque::with_capacity(ring_cap);
     let mut tf_cache: HashMap<(usize, usize), StarTransform> = HashMap::new();
     let mut prepared_mask: Option<SkyMask> = None;
+    // The mask of the meteor scan, at the size of the frames.
+    let mut prepared_scan_mask: Option<SkyMask> = None;
     let mut video_writer: Option<FfmpegVideoWriter> = None;
     let mut meteor_tracker: Option<MeteorTracker> = None;
     let mut scanned = vec![false; input_frames.len()];
@@ -1038,6 +1047,20 @@ pub fn process_sequence_with_masters(
         } else {
             None
         };
+    let scan_mask = if cfg.meteor_export.is_some() {
+        let t_md = Instant::now();
+        if sky_mask.is_none() && cfg.found_scan_mask.is_none() {
+            let stage = "Finding the sky for the meteor scan".into();
+            on_progress(preparation_progress(stage, &input_frames[0], windows.len(), t0));
+        }
+        let found = install_or_run(worker_pool.as_ref(), || {
+            find_scan_mask(input_frames, sky_mask, cfg, cancel.as_deref())
+        })?;
+        timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
+        found
+    } else {
+        ScanMask::default()
+    };
     let gain_for = |idx: usize| {
         exif_gains.as_ref().map_or(1.0, |g| g[idx]) * flicker_gains.as_ref().map_or(1.0, |g| g[idx])
     };
@@ -1096,7 +1119,7 @@ pub fn process_sequence_with_masters(
                             0,
                             &ring,
                             input_frames,
-                            prepared_mask.as_ref(),
+                            prepared_scan_mask.as_ref(),
                             cfg,
                             tracker,
                             &mut scanned,
@@ -1140,6 +1163,8 @@ pub fn process_sequence_with_masters(
                     if sky_mask.is_some() {
                         prepared_mask = prepare_mask(sky_mask, image.width, image.height, cfg);
                     }
+                    prepared_scan_mask =
+                        scan_mask.mask.as_ref().map(|m| fit_mask(m, image.width, image.height, cfg));
                     if let (Some(vcfg), Some(ffmpeg)) = (&cfg.video_export, &ffmpeg) {
                         let t_vw = Instant::now();
                         let (vid_w, vid_h) =
@@ -1381,14 +1406,14 @@ pub fn process_sequence_with_masters(
                             let clean_bg = build_clean_neighbor_bg(
                                 &ref_frame.image,
                                 &neighbor_pairs,
-                                prepared_mask.as_ref(),
+                                prepared_scan_mask.as_ref(),
                             );
                             tracker.scan_frame(
                                 ref_frame.index,
                                 &cur_name,
                                 &ref_frame.image,
                                 &clean_bg,
-                                prepared_mask.as_ref(),
+                                prepared_scan_mask.as_ref(),
                             );
                         });
                         timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
@@ -1427,7 +1452,7 @@ pub fn process_sequence_with_masters(
                                     &cur_name,
                                     &ref_frame.image,
                                     &stacked,
-                                    prepared_mask.as_ref(),
+                                    prepared_scan_mask.as_ref(),
                                 )
                             });
                         } else {
@@ -1442,14 +1467,14 @@ pub fn process_sequence_with_masters(
                                 let clean_bg = build_clean_neighbor_bg(
                                     &ref_frame.image,
                                     &neighbor_pairs,
-                                    prepared_mask.as_ref(),
+                                    prepared_scan_mask.as_ref(),
                                 );
                                 tracker.scan_frame(
                                     ref_frame.index,
                                     &cur_name,
                                     &ref_frame.image,
                                     &clean_bg,
-                                    prepared_mask.as_ref(),
+                                    prepared_scan_mask.as_ref(),
                                 );
                             });
                         }
@@ -1745,7 +1770,7 @@ pub fn process_sequence_with_masters(
                     pos,
                     &ring,
                     input_frames,
-                    prepared_mask.as_ref(),
+                    prepared_scan_mask.as_ref(),
                     cfg,
                     &mut tracker,
                     &mut scanned,
@@ -1809,7 +1834,7 @@ pub fn process_sequence_with_masters(
                         pos,
                         &ring,
                         input_frames,
-                        prepared_mask.as_ref(),
+                        prepared_scan_mask.as_ref(),
                         cfg,
                         &mut tracker,
                         &mut scanned,
@@ -1872,6 +1897,7 @@ pub fn process_sequence_with_masters(
         frames_combined,
         in_parts,
         meteor_report,
+        scan_mask_note: scan_mask.note,
         passthrough_frames,
         exif_compensated_frames,
         unmatched_keyframes: resolved_keyframes.unmatched.clone(),
@@ -2385,17 +2411,59 @@ pub fn prepare_mask(
     if cfg.stack.ground_mode == GroundMode::AllSky {
         return None;
     }
-    sky_mask.map(|m| {
-        let resized = m.resized(width, height);
-        let feather_px =
-            ScaledRadius::from_px_at_ref(cfg.mask_feather_px, ScaledRadius::DEFAULT_REF_DIM)
-                .px_for(width, height);
-        if feather_px > 0.5 {
-            resized.feathered(feather_px)
-        } else {
-            resized
+    sky_mask.map(|m| fit_mask(m, width, height, cfg))
+}
+
+/// `mask` at the size of the frames, with its soft edge.
+fn fit_mask(mask: &SkyMask, width: u32, height: u32, cfg: &StackConfig) -> SkyMask {
+    let resized = mask.resized(width, height);
+    let feather_px = ScaledRadius::from_px_at_ref(cfg.mask_feather_px, ScaledRadius::DEFAULT_REF_DIM)
+        .px_for(width, height);
+    if feather_px > 0.5 {
+        resized.feathered(feather_px)
+    } else {
+        resized
+    }
+}
+
+/// Where the meteor scan looks. The stacking does not use it.
+#[derive(Default)]
+struct ScanMask {
+    mask: Option<Arc<SkyMask>>,
+    note: Option<String>,
+}
+
+/// The mask of the sequence, also when stacking ignores it, else one found earlier, else a search
+/// for one. Only a cancelled search is an error.
+fn find_scan_mask(
+    input_frames: &[PathBuf],
+    sky_mask: Option<&SkyMask>,
+    cfg: &StackConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<ScanMask> {
+    if let Some(mask) = sky_mask.map(|m| Arc::new(m.clone())).or_else(|| cfg.found_scan_mask.clone()) {
+        return Ok(ScanMask { mask: Some(mask), note: None });
+    }
+    let never = AtomicBool::new(false);
+    let open = input_frames.len() / 2;
+    let cancel = cancel.unwrap_or(&never);
+    match find_sky_mask(input_frames, open, cfg.orientation, cfg.input_color, cancel, |_, _| {}) {
+        Ok(found) => Ok(ScanMask {
+            mask: Some(Arc::new(found.mask)),
+            note: match found.note {
+                None | Some(AutoMaskNote::AllSky) => None,
+                Some(_) => Some(
+                    "The meteor scan is not sure where the sky ends. Set a sky mask for better results.".into(),
+                ),
+            },
+        }),
+        Err(TlError::Cancelled) => Err(TlError::Cancelled),
+        Err(e) => {
+            log::warn!("Sky mask for the meteor scan: {e}");
+            let note = "No sky mask was found, so the meteor scan searched the whole picture.";
+            Ok(ScanMask { mask: None, note: Some(note.into()) })
         }
-    })
+    }
 }
 
 #[cfg(test)]

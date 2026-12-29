@@ -1,0 +1,157 @@
+//! The meteor scan inside whole runs, on synthetic sequences.
+
+use std::path::{Path, PathBuf};
+
+use tlstack_core::image_buf::{LinearImage, SkyMask};
+use tlstack_core::io::{save_image, InputColorSpace, OutputFormat, OutputGamma};
+use tlstack_core::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
+use tlstack_core::pipeline::{process_sequence, RunReport, StackConfig};
+use tlstack_core::stack::GroundMode;
+use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig, SyntheticSequence};
+
+/// A folder that is removed again.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("tlstack_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Folder(dir)
+    }
+
+    fn save(&self, frames: &[LinearImage]) -> Vec<PathBuf> {
+        let save = |(i, img): (usize, &LinearImage)| {
+            let path = self.0.join(format!("frame_{i:02}.tif"));
+            save_image(img, &path, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+            path
+        };
+        frames.iter().enumerate().map(save).collect()
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn night(frames: usize) -> SyntheticSequence {
+    generate_synthetic_sequence(&SyntheticSceneConfig {
+        width: 640,
+        height: 400,
+        num_frames: frames,
+        rotation_per_frame_rad: 0.01,
+        radial_distortion_k1: -0.10,
+        noise_sigma: 0.015,
+        num_stars: 150,
+        satellite_frame: None,
+        num_hot_pixels: 0,
+    })
+}
+
+/// A line of light, brightest in the middle.
+fn streak(img: &mut LinearImage, p0: (f32, f32), p1: (f32, f32)) {
+    let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
+    let len = dx.hypot(dy);
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let v = (x as f32 - p0.0, y as f32 - p0.1);
+            let along = (v.0 * dx + v.1 * dy) / (len * len);
+            let beside = (v.0 * dy - v.1 * dx) / len;
+            if (0.0..=1.0).contains(&along) {
+                let light = 0.6 * (std::f32::consts::PI * along).sin() * (-0.5 * (beside / 1.3).powi(2)).exp();
+                let rgb = img.get_rgb_f32(x, y).map(|v| (v + light).min(1.0));
+                img.set_rgb_f32(x, y, rgb);
+            }
+        }
+    }
+}
+
+/// Rocks: a sharp pattern on the ground, the same in every frame, for the search of a mask.
+fn rocks(seq: &mut SyntheticSequence) {
+    for img in &mut seq.frames {
+        for y in 0..img.height {
+            for x in 0..img.width {
+                if seq.ground_truth_mask.get(x, y) < 0.5 {
+                    let (a, b) = (x / 5, y / 4);
+                    let level = 0.05 + 0.25 * ((a * 7 + b * 13 + a * b) % 5) as f32 / 4.0;
+                    img.set_rgb_f32(x, y, [level; 3]);
+                }
+            }
+        }
+    }
+}
+
+/// A streak that lies wholly on the ground.
+fn streak_on_the_ground(seq: &mut SyntheticSequence, frame: usize) {
+    let mask = &seq.ground_truth_mask;
+    let y = (0..mask.height - 30).find(|&y| (0..mask.width).all(|x| mask.get(x, y) < 0.01)).expect("ground") as f32;
+    streak(&mut seq.frames[frame], (120.0, y + 14.0), (330.0, y + 22.0));
+}
+
+fn settings(folder: &Folder) -> StackConfig {
+    StackConfig {
+        window_size: 3,
+        input_color: InputColorSpace::Linear,
+        output_gamma: OutputGamma::Linear,
+        meteor_export: Some(MeteorExportConfig {
+            output_path: folder.0.join("layers.tif"),
+            sensitivity: MeteorSensitivity::Medium,
+            coord_mode: MeteorCoordMode::Original,
+        }),
+        ..Default::default()
+    }
+}
+
+fn run(frames: &[PathBuf], out: &Path, mask: Option<&SkyMask>, cfg: &StackConfig) -> RunReport {
+    process_sequence(frames, out, mask, &[], &[], cfg, None, |_| {}).expect("run succeeds")
+}
+
+fn trails(report: &RunReport) -> usize {
+    let r = report.meteor_report.as_ref().expect("scanned");
+    r.meteor_count + r.plane_count + r.satellite_count
+}
+
+#[test]
+fn all_sky_stacking_still_scans_only_the_sky() {
+    let folder = Folder::new("scan_all_sky");
+    let mut seq = night(5);
+    streak_on_the_ground(&mut seq, 2);
+    let paths = folder.save(&seq.frames);
+    let mut cfg = settings(&folder);
+    cfg.stack.ground_mode = GroundMode::AllSky;
+    let report = run(&paths, &folder.0.join("out"), Some(&seq.ground_truth_mask), &cfg);
+    assert_eq!(trails(&report), 0);
+    assert_eq!(report.scan_mask_note, None);
+}
+
+#[test]
+fn without_a_mask_the_scan_looks_for_one() {
+    let folder = Folder::new("scan_finds_sky");
+    let mut seq = night(7);
+    rocks(&mut seq);
+    streak_on_the_ground(&mut seq, 3);
+    let paths = folder.save(&seq.frames);
+    let cfg = settings(&folder);
+    let with_scan = run(&paths, &folder.0.join("scan"), None, &cfg);
+    assert_eq!(trails(&with_scan), 0);
+    // The found mask is for the scan alone.
+    let plain = run(&paths, &folder.0.join("plain"), None, &StackConfig { meteor_export: None, ..cfg });
+    assert_eq!(with_scan.output_paths.len(), 5);
+    for (a, b) in with_scan.output_paths.iter().zip(&plain.output_paths) {
+        assert!(std::fs::read(a).unwrap() == std::fs::read(b).unwrap(), "{} differs", a.display());
+    }
+}
+
+#[test]
+fn an_unsure_mask_search_does_not_stop_the_run() {
+    let folder = Folder::new("scan_two_frames");
+    let mut seq = night(2);
+    rocks(&mut seq);
+    let paths = folder.save(&seq.frames);
+    let cfg = StackConfig { window_size: 2, ..settings(&folder) };
+    let report = run(&paths, &folder.0.join("out"), None, &cfg);
+    assert_eq!(report.output_frames, 1);
+    assert!(report.scan_mask_note.expect("a note").contains("Set a sky mask"));
+}

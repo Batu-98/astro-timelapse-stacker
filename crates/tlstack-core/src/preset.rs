@@ -347,6 +347,7 @@ impl StackPreset {
             output_prefix: self.output_prefix.clone(),
             video_export,
             meteor_export,
+            found_scan_mask: None,
             single_image: (self.output_mode == OutputMode::SingleImage).then(|| {
                 SingleImageConfig {
                     ref_index: None,
