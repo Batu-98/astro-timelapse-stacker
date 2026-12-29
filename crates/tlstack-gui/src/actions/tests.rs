@@ -521,6 +521,41 @@ fn layer_slider_and_brush_edits_redraw_the_proxy_quickly() {
 }
 
 #[test]
+fn the_crop_belongs_to_the_sequence() {
+    let dir = temp_frames_dir("crop_sidecar", &["a1.png", "a2.png"]);
+    let crop = Crop { rect: Some(CropRect { x: 0.1, y: 0.2, w: 0.5, h: 0.4 }), ratio: CropRatio::Fixed(16, 9) };
+    let mut app = TlStackApp::new_for_test();
+    app.load_input_dir(dir.clone());
+    app.cfg.crop = crop;
+    assert!(app.sidecar_is_unsaved());
+    assert_eq!(app.build_effective_config_for_output(None).crop, crop);
+    assert_eq!(app.to_stack_preset().to_stack_config(None).crop, Crop::default(), "not in presets");
+    app.apply_stack_preset(&StackPreset::builtin_presets()[0]);
+    app.reset_develop();
+    app.cfg.develop.enabled = false;
+    assert_eq!(app.cfg.crop, crop);
+    app.save_sidecar();
+    assert!(!app.sidecar_is_unsaved());
+
+    let mut fresh = TlStackApp::new_for_test();
+    fresh.load_input_dir(dir.clone());
+    assert_eq!(fresh.cfg.crop, crop);
+    // A queued folder uses its own crop, never the one of the open sequence.
+    let plain = temp_frames_dir("crop_plain", &["b1.png", "b2.png"]);
+    fresh.cfg.crop.ratio = CropRatio::Free;
+    fresh.add_folders_to_queue(vec![dir.clone(), plain.clone()]);
+    assert_eq!(fresh.batch_queue[0].cfg.crop, crop);
+    assert_eq!(fresh.batch_queue[1].cfg.crop, Crop::default());
+
+    fresh.load_input_dir(plain);
+    assert_eq!(fresh.cfg.crop, Crop::default());
+    let broken = temp_frames_dir("crop_broken", &["c1.png"]);
+    std::fs::write(sidecar_path_for_dir(&broken), b"<tlstack><crop").unwrap();
+    app.load_input_dir(broken);
+    assert_eq!(app.cfg.crop, Crop::default());
+}
+
+#[test]
 fn mask_layers_live_in_the_sidecar_and_never_in_presets() {
     let dir = temp_frames_dir("layers_sidecar", &["a1.png", "a2.png"]);
     let mut app = TlStackApp::new_for_test();

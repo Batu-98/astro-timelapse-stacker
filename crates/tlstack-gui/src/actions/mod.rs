@@ -37,6 +37,7 @@ impl TlStackApp {
         // Keyframes are per sequence and not part of a preset: hand them to the run directly.
         cfg.keyframes = self.cfg.keyframes.clone();
         cfg.masks = self.cfg.masks.clone();
+        cfg.crop = self.cfg.crop;
         cfg.plate_solve = self.star_color_solve_config();
         cfg.rc_astro_exe = self.rc_astro_program();
         cfg.ffmpeg_exe = self.ffmpeg_path.clone();
@@ -105,6 +106,7 @@ impl TlStackApp {
         let keep_develop = self.cfg.develop.clone();
         let keep_keyframes = self.cfg.keyframes.clone();
         let keep_masks = self.cfg.masks.clone();
+        let keep_crop = self.cfg.crop;
         let input_color_before = self.cfg.input_color;
         self.selected_preset_name = if p.name.trim().is_empty() {
             "Custom".to_string()
@@ -118,6 +120,7 @@ impl TlStackApp {
         self.cfg.develop = keep_develop;
         self.cfg.keyframes = keep_keyframes;
         self.cfg.masks = keep_masks;
+        self.cfg.crop = keep_crop;
         if self.cfg.input_color != input_color_before {
             self.after_input_color_change();
         }

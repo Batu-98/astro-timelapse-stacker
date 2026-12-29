@@ -14,7 +14,7 @@ use tlstack_core::platesolve::{
 };
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig};
 use tlstack_core::{
-    count_exif_steps, decode_frame, discover_frames_in_dir, find_rc_astro, import_xmp_sequence,
+    count_exif_steps, decode_frame, parse_ratio, Crop, CropRatio, CropRect, MIN_CROP_PX, discover_frames_in_dir, find_rc_astro, import_xmp_sequence,
     load_watermark_preset, process_sequence, read_frame_meta, read_sequence_meta, relative_ev,
     resolve_optics, save_image, ComputeMode, DecodedFrame, DevelopConfig, EdgeHandling, FrameMeta,
     GroundMode, InputColorSpace, LinearImage, MeteorCoordMode, MeteorExportConfig,
@@ -150,7 +150,13 @@ struct DevelopArgs {
     #[arg(long)]
     import_xmp: bool,
 
-    /// Write the develop settings, keyframes and mask layers in effect to `sequence.tlstack.xml` in the input folder
+    /// Keep only one part of the picture in every output: `16:9` for the largest centred part of
+    /// that ratio, `X,Y,W,H` in pixels of the rotated / flipped frame, or `none` to ignore the
+    /// crop of the sidecar
+    #[arg(long, value_name = "RATIO|X,Y,W,H|none")]
+    crop: Option<CropArg>,
+
+    /// Write the develop settings, keyframes, crop and mask layers in effect to `sequence.tlstack.xml` in the input folder
     #[arg(long)]
     save_sidecar: bool,
 
@@ -161,6 +167,61 @@ struct DevelopArgs {
     /// Without effect since the star shape correction learns the smear itself
     #[arg(long, hide = true)]
     star_shape_threshold: Option<f32>,
+}
+
+/// Value of `--crop`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CropArg {
+    None,
+    Ratio(u32, u32),
+    Pixels(u32, u32, u32, u32),
+}
+
+impl std::str::FromStr for CropArg {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        if s.eq_ignore_ascii_case("none") {
+            return Ok(Self::None);
+        }
+        if let Some((w, h)) = parse_ratio(s) {
+            return Ok(Self::Ratio(w, h));
+        }
+        let numbers: Option<Vec<u32>> = s.split(',').map(|v| v.trim().parse().ok()).collect();
+        match numbers.as_deref() {
+            Some(&[x, y, w, h]) if w > 0 && h > 0 => Ok(Self::Pixels(x, y, w, h)),
+            _ => Err("expected a ratio like 16:9, X,Y,W,H in pixels, or none".into()),
+        }
+    }
+}
+
+impl CropArg {
+    /// `sensor` is the size of the frames before rotate and flip.
+    fn to_crop(self, sensor: (u32, u32), o: Orientation) -> Result<Crop, TlError> {
+        let frame = o.output_dimensions(sensor.0, sensor.1);
+        let (view, ratio) = match self {
+            Self::None => return Ok(Crop::default()),
+            Self::Ratio(w, h) => (
+                CropRect::largest(w as f32 / h as f32, frame, (0.5, 0.5)),
+                CropRatio::from_view(w, h, o),
+            ),
+            Self::Pixels(x, y, w, h) => {
+                let inside = |start: u32, len: u32, size: u32| {
+                    len >= MIN_CROP_PX.min(size) && start.checked_add(len).is_some_and(|end| end <= size)
+                };
+                if !inside(x, w, frame.0) || !inside(y, h, frame.1) {
+                    return Err(TlError::InvalidConfig(format!(
+                        "--crop {x},{y},{w},{h} must be at least {MIN_CROP_PX} px wide and high, inside the frame of {} x {} px",
+                        frame.0, frame.1
+                    )));
+                }
+                let (fw, fh) = (frame.0 as f32, frame.1 as f32);
+                let view = CropRect { x: x as f32 / fw, y: y as f32 / fh, w: w as f32 / fw, h: h as f32 / fh };
+                (view, CropRatio::Free)
+            }
+        };
+        Ok(Crop { rect: Some(CropRect::from_view(view, o)), ratio })
+    }
 }
 
 impl DevelopArgs {
@@ -1597,6 +1658,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 cfg.develop = side.develop;
                 cfg.keyframes = side.keyframes;
                 cfg.masks = side.masks;
+                cfg.crop = side.crop;
             }
             if dev.import_xmp {
                 match import_xmp_sequence(&frames, &cfg.develop)? {
@@ -1622,11 +1684,25 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 let steps = count_exif_steps(&relative_ev(&read_sequence_meta(&frames)));
                 println!("Holy Grail: {steps} exposure step(s) found in the metadata");
             }
+            if let Some(arg) = dev.crop {
+                cfg.crop = match arg {
+                    CropArg::None => Crop::default(),
+                    _ => {
+                        let sensor = decode_frame(&frames[0], cfg.input_color)?.dimensions();
+                        let crop = arg.to_crop(sensor, cfg.orientation)?;
+                        if let Some(p) = crop.pixels(sensor, cfg.orientation) {
+                            println!("Crop:     {} x {} px at {},{}", p.w, p.h, p.x, p.y);
+                        }
+                        crop
+                    }
+                };
+            }
             if dev.save_sidecar {
                 let side = Sidecar {
                     develop: cfg.develop.clone(),
                     keyframes: cfg.keyframes.clone(),
                     masks: cfg.masks.clone(),
+                    crop: cfg.crop,
                 };
                 println!("Saved sidecar to {}", side.save_for_dir(&input)?.display());
             }
@@ -2078,5 +2154,26 @@ mod tests {
     #[test]
     fn fits32_format_is_accepted() {
         assert!(matches!(FormatArg::from_str("fits32", true), Ok(FormatArg::Fits32)));
+    }
+
+    #[test]
+    fn crop_argument() {
+        use tlstack_core::PxRect;
+        assert_eq!("16:9".parse(), Ok(CropArg::Ratio(16, 9)));
+        assert_eq!("10,20,300,200".parse(), Ok(CropArg::Pixels(10, 20, 300, 200)));
+        assert_eq!("none".parse(), Ok(CropArg::None));
+        for bad in ["", "16:0", "1,2,3", "0,0,0,5", "a:b"] {
+            assert!(bad.parse::<CropArg>().is_err(), "{bad}");
+        }
+        let sensor = (6000, 4000);
+        let turned = Orientation::from_degrees_and_flips(90, false, false);
+        let px = |arg: CropArg| arg.to_crop(sensor, turned).unwrap().pixels(sensor, turned);
+        assert_eq!(px(CropArg::Pixels(10, 20, 300, 200)), Some(PxRect { x: 10, y: 20, w: 300, h: 200 }));
+        assert_eq!(px(CropArg::Ratio(4, 5)), Some(PxRect { x: 0, y: 500, w: 4000, h: 5000 }));
+        assert_eq!(px(CropArg::None), None);
+        // The turned frame is 4000 px wide.
+        assert!(CropArg::Pixels(3900, 0, 200, 200).to_crop(sensor, turned).is_err());
+        assert!(CropArg::Pixels(u32::MAX, 0, 200, 200).to_crop(sensor, turned).is_err());
+        assert!(CropArg::Pixels(0, 0, 32, 200).to_crop(sensor, turned).is_err(), "below the smallest crop");
     }
 }

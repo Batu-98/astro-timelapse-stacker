@@ -308,6 +308,8 @@ pub struct MeteorTracker {
     exposure_stops: f32,
     /// Output orientation applied to the written layers so they register with the oriented export.
     orientation: crate::transform::Orientation,
+    /// Part of the oriented canvas that is written; the search covers the whole frame.
+    crop: Option<crate::crop::PxRect>,
     trails: Vec<DetectedTrail>,
     frame_stars: BTreeMap<usize, Vec<Star>>,
     scanned_frames: usize,
@@ -330,6 +332,7 @@ impl MeteorTracker {
             gamma,
             exposure_stops,
             orientation: crate::transform::Orientation::IDENTITY,
+            crop: None,
             trails: Vec::new(),
             frame_stars: BTreeMap::new(),
             scanned_frames: 0,
@@ -339,6 +342,12 @@ impl MeteorTracker {
     /// Write the layers in the given output orientation (detection still runs in source space).
     pub fn with_orientation(mut self, orientation: crate::transform::Orientation) -> Self {
         self.orientation = orientation;
+        self
+    }
+
+    /// Write only this part of the oriented canvas, like the cropped export.
+    pub fn with_crop(mut self, crop: Option<crate::crop::PxRect>) -> Self {
+        self.crop = crop;
         self
     }
 
@@ -492,13 +501,17 @@ impl MeteorTracker {
             }
         }
 
-        let (canvas_w, canvas_h) = self.orientation.output_dimensions(self.width, self.height);
+        let (mut canvas_w, mut canvas_h) = self.orientation.output_dimensions(self.width, self.height);
         if !self.orientation.is_identity() {
             tiff_layers = tiff_layers
                 .iter()
                 .map(|l| l.oriented(self.orientation, self.width, self.height))
                 .filter(|l| !l.spans.is_empty())
                 .collect();
+        }
+        if let Some(part) = self.crop {
+            tiff_layers = tiff_layers.iter().filter_map(|l| l.cut(part)).collect();
+            (canvas_w, canvas_h) = (part.w, part.h);
         }
 
         if tiff_layers.is_empty() {

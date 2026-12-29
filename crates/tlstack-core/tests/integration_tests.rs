@@ -1645,6 +1645,47 @@ fn test_meteor_detection_and_layered_tiff_e2e() {
     let rot_parsed = parse_layered_tiff_tag37724(&std::fs::read(&rot_tiff).unwrap()).unwrap();
     assert_eq!(rot_parsed.len(), 4);
 
+    // Cropped export: the layers share the cropped canvas, and the search still sees everything.
+    let run_crop = |name: &str, rect: tlstack_core::CropRect| {
+        let dir = tmp.join(name);
+        let mut c = rot_cfg.clone();
+        c.crop.rect = Some(tlstack_core::CropRect::from_view(rect, c.orientation));
+        c.meteor_export.as_mut().unwrap().output_path = dir.join("m.tif");
+        let mask = Some(&seq.ground_truth_mask);
+        let rep = process_sequence(&frame_paths, &dir, mask, &[], &[], &c, None, |_| {}).unwrap();
+        (rep.meteor_report.unwrap(), dir.join("m.tif"))
+    };
+    let meteor = rot_parsed.iter().find(|l| l.name == "[Meteor] frame_0002").unwrap();
+    // The turned canvas is 400 x 640. This part starts 20 px right of the left end of the meteor.
+    let part = tlstack_core::PxRect { x: meteor.left + 20, y: meteor.top - 10, w: 100, h: 200 };
+    let (fw, fh) = (400.0, 640.0);
+    let rect = tlstack_core::CropRect {
+        x: part.x as f32 / fw,
+        y: part.y as f32 / fh,
+        w: part.w as f32 / fw,
+        h: part.h as f32 / fh,
+    };
+    let (crop_mr, crop_tiff) = run_crop("out_crop", rect);
+    assert_eq!((crop_mr.meteor_count, crop_mr.plane_count), (mr.meteor_count, mr.plane_count));
+    let mut dec = tiff::decoder::Decoder::new(std::fs::File::open(&crop_tiff).unwrap()).unwrap();
+    assert_eq!(dec.dimensions().unwrap(), (100, 200));
+    let crop_parsed = parse_layered_tiff_tag37724(&std::fs::read(&crop_tiff).unwrap()).unwrap();
+    let cut = crop_parsed.iter().find(|l| l.name == meteor.name).unwrap();
+    assert!(cut.top >= 10 && cut.left + cut.width <= 100, "{} {} {}", cut.left, cut.top, cut.width);
+    for y in 0..cut.height {
+        for x in 0..cut.width {
+            let at = ((y * cut.width + x) * 4) as usize;
+            let (ox, oy) = (part.x + cut.left + x - meteor.left, part.y + cut.top + y - meteor.top);
+            let from = ((oy * meteor.width + ox) * 4) as usize;
+            assert_eq!(cut.rgba16[at..at + 4], meteor.rgba16[from..from + 4], "({x}, {y})");
+        }
+    }
+    // Away from every trail nothing is written, but the count stays.
+    let corner = tlstack_core::CropRect { x: 0.0, y: 0.84, w: 0.17, h: 0.16 };
+    let (none, no_tiff) = run_crop("out_crop_none", corner);
+    assert_eq!((none.meteor_count, none.layers_written, none.output_path.is_none()), (1, 0, true));
+    assert!(!no_tiff.exists());
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -4278,4 +4319,107 @@ fn fits_sequence_solves_and_writes_wcs() {
         std::fs::copy(&tif.output_paths[0], std::path::Path::new(&keep).join("wcs.tif")).unwrap();
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 3 frames of 160 x 120 px with a gradient, written to a new folder of the temp directory.
+fn crop_scene(tag: &str) -> (std::path::PathBuf, Vec<std::path::PathBuf>, StackConfig) {
+    let tmp = std::env::temp_dir().join(format!("tlstack_test_crop_{tag}"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut img = LinearImage::new_zeroed(160, 120);
+    for (i, px) in img.data.chunks_mut(3).enumerate() {
+        let (x, y) = ((i % 160) as u16, (i / 160) as u16);
+        px.copy_from_slice(&[2000 + x * 90, 3000 + y * 110, 4000 + (x ^ y) * 60]);
+    }
+    let paths = (0..3)
+        .map(|i| {
+            let p = tmp.join(format!("f_{i}.tif"));
+            save_image(&img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+            p
+        })
+        .collect();
+    let mut cfg = StackConfig::default();
+    cfg.window_size = 1;
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Linear;
+    cfg.orientation = tlstack_core::Orientation::from_degrees_and_flips(90, false, false);
+    cfg.develop.enabled = true;
+    cfg.develop.dehaze = 40.0;
+    cfg.develop.clarity = 30.0;
+    (tmp, paths, cfg)
+}
+
+const TEST_CROP: tlstack_core::CropRect = tlstack_core::CropRect { x: 0.25, y: 0.0, w: 0.5, h: 0.75 };
+
+#[test]
+fn a_cropped_frame_is_the_same_part_of_the_whole_one() {
+    let (tmp, paths, mut cfg) = crop_scene("frames");
+    let run = |cfg: &StackConfig, name: &str| {
+        let rep = process_sequence(&paths, &tmp.join(name), None, &[], &[], cfg, None, |_| {}).unwrap();
+        tiff_rgb(&rep.output_paths[0])
+    };
+    let full = run(&cfg, "full");
+    assert_eq!((full.width, full.height), (120, 160));
+    cfg.crop.rect = Some(TEST_CROP);
+    let part = cfg.crop.pixels((160, 120), cfg.orientation).unwrap();
+    assert_eq!((part.w, part.h), (90, 80));
+    let cropped = run(&cfg, "cropped");
+    assert_eq!((cropped.width, cropped.height), (part.w, part.h));
+    assert!(cropped.data == part.cut(&full).data, "colours must not depend on the crop");
+
+    // The watermark sits in the corner of the crop.
+    let logo = tmp.join("logo.png");
+    image::RgbaImage::from_pixel(20, 10, image::Rgba([255, 255, 255, 255])).save(&logo).unwrap();
+    cfg.watermark = tlstack_core::WatermarkConfig {
+        enabled: true,
+        image_path: Some(logo),
+        scale_pct: 20.0,
+        anchor: tlstack_core::WatermarkAnchor::BottomRight,
+        offset_x_pct: 0.0,
+        offset_y_pct: 0.0,
+        opacity: 1.0,
+    };
+    let marked = run(&cfg, "marked");
+    assert!(*marked.data.last().unwrap() > 60000 && marked.data[0] == cropped.data[0]);
+    cfg.watermark.enabled = false;
+
+    cfg.single_image = Some(tlstack_core::SingleImageConfig {
+        ref_index: None,
+        file_stem: "one".into(),
+        allow_parts: false,
+    });
+    let single = run(&cfg, "single");
+    assert_eq!((single.width, single.height), (part.w, part.h));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_cropped_video_has_the_size_of_the_crop() {
+    use std::process::Command;
+    let missing = |name: &str| Command::new(name).arg("-version").output().is_err();
+    if missing("ffmpeg") || missing("ffprobe") {
+        eprintln!("Skipping cropped video test: ffmpeg or ffprobe not found on PATH");
+        return;
+    }
+    let (tmp, paths, mut cfg) = crop_scene("video");
+    cfg.crop.rect = Some(TEST_CROP);
+    cfg.write_sequence = false;
+    let video = tmp.join("v.mp4");
+    cfg.video_export = Some(tlstack_core::pipeline::VideoExportConfig {
+        output_path: video.clone(),
+        fps: 24,
+        codec: tlstack_core::VideoCodec::H264Mp4,
+        resolution: tlstack_core::VideoResolution::Original,
+        aspect: tlstack_core::VideoAspect::Original,
+        fit_mode: tlstack_core::VideoFitMode::Crop,
+        quality: tlstack_core::VideoQuality::Balanced,
+    });
+    process_sequence(&paths, &tmp.join("out"), None, &[], &[], &cfg, None, |_| {}).unwrap();
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0"])
+        .arg(&video)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "90,80");
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -63,8 +63,11 @@ impl CropRect {
         }
         let x = self.x.clamp(0.0, 1.0);
         let y = self.y.clamp(0.0, 1.0);
-        let w = (self.x + self.w).min(1.0) - x;
-        let h = (self.y + self.h).min(1.0) - y;
+        // A side that is inside keeps its exact length, so that a saved crop reads back the same.
+        let length = |from: f32, len: f32| {
+            if from >= 0.0 && from + len <= 1.0 { len } else { (from + len).min(1.0) - from.clamp(0.0, 1.0) }
+        };
+        let (w, h) = (length(self.x, self.w), length(self.y, self.h));
         (w > 0.0 && h > 0.0).then_some(Self { x, y, w, h })
     }
 
@@ -90,6 +93,13 @@ impl CropRect {
             h,
         }
     }
+}
+
+/// Reads `16:9`; `None` unless both numbers are above 0.
+pub fn parse_ratio(text: &str) -> Option<(u32, u32)> {
+    let (w, h) = text.split_once(':')?;
+    let side = |v: &str| v.trim().parse::<u32>().ok().filter(|v| *v > 0);
+    Some((side(w)?, side(h)?))
 }
 
 fn is_turned(o: Orientation) -> bool {

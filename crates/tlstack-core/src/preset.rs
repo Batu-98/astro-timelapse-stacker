@@ -366,6 +366,7 @@ impl StackPreset {
             },
             // Mask layers belong to a sequence and live in its sidecar.
             masks: crate::masks::MaskStack::default(),
+            crop: Default::default(),
             plate_solve: None,
             rc_astro: self.rc_astro,
             rc_astro_exe: None,

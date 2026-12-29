@@ -10,6 +10,7 @@ use crate::catalog::StarCatalog;
 use crate::develop::{apply_develop, DevelopConfig};
 use crate::exif::{read_frame_meta, resolve_optics, FrameMeta, OpticsOverride};
 use crate::keyframes::{sequence_exif_gains, KeyframeConfig};
+use crate::crop::Crop;
 use crate::masks::{MaskPlanes, MaskStack};
 use crate::calibration::{
     build_master_dark_from_paths, build_master_flat_from_paths, calibrate_bayer, calibrate_rgb,
@@ -436,6 +437,10 @@ pub struct StackConfig {
     /// like keyframes: stored in the sidecar, not in presets.
     #[serde(default)]
     pub masks: MaskStack,
+    /// Part of the turned picture kept in every output, cut just before the watermark. Per
+    /// sequence, like the mask layers: stored in the sidecar, not in presets.
+    #[serde(default)]
+    pub crop: Crop,
     /// Optional plate solving of each stacked window before the astro stage.
     #[serde(skip)]
     pub plate_solve: Option<PlateSolveConfig>,
@@ -479,6 +484,7 @@ impl Default for StackConfig {
             develop: DevelopConfig::default(),
             keyframes: KeyframeConfig::default(),
             masks: MaskStack::default(),
+            crop: Crop::default(),
             plate_solve: None,
             rc_astro: RcAstroSettings::default(),
             rc_astro_exe: None,
@@ -1130,9 +1136,8 @@ pub fn process_sequence_with_masters(
                     }
                     if let (Some(vcfg), Some(ffmpeg)) = (&cfg.video_export, &ffmpeg) {
                         let t_vw = Instant::now();
-                        let (vid_w, vid_h) = cfg
-                            .orientation
-                            .output_dimensions(image.width, image.height);
+                        let (vid_w, vid_h) =
+                            cfg.crop.output_dimensions((image.width, image.height), cfg.orientation);
                         video_writer = Some(FfmpegVideoWriter::spawn_with_options(
                             ffmpeg,
                             &vcfg.output_path,
@@ -1158,7 +1163,8 @@ pub fn process_sequence_with_masters(
                             cfg.output_gamma,
                             cfg.exposure_stops,
                         )
-                        .with_orientation(cfg.orientation));
+                        .with_orientation(cfg.orientation)
+                        .with_crop(cfg.crop.pixels((image.width, image.height), cfg.orientation)));
                     }
                 }
                 Some((ew, eh)) => {
@@ -1622,13 +1628,16 @@ pub fn process_sequence_with_masters(
                     cfg.orientation.apply_to_image(&stacked)
                 }))
             };
-            let export_img = oriented_owned.as_ref().unwrap_or(&stacked);
+            let oriented = oriented_owned.as_ref().unwrap_or(&stacked);
+            let crop = cfg.crop.pixels((stacked.width, stacked.height), cfg.orientation);
+            let cropped = crop.map(|part| install_or_run(worker_pool.as_ref(), || part.cut(oriented)));
+            let export_img = cropped.as_ref().unwrap_or(oriented);
             // FITS output carries the plate solution of this window.
             let wcs = plate_solutions
                 .last()
                 .filter(|ws| cfg.output_format == OutputFormat::Fits32 && ws.output_index == out_idx)
                 .and_then(|ws| ws.result.as_ref().ok())
-                .map(|sol| wcs_cards(sol, stacked.width, stacked.height, cfg.orientation));
+                .map(|sol| wcs_cards(sol, stacked.width, stacked.height, cfg.orientation, crop));
             let save = |path: &Path| match &wcs {
                 Some(cards) => {
                     std::fs::create_dir_all(output_dir)?;

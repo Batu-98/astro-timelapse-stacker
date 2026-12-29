@@ -19,7 +19,7 @@ pub(crate) use tlstack_core::{
     gpu_device_info, import_xmp_sequence, read_frame_meta, resolve_optics,
     watermark_presets_dir, AstroConfig, AstroState, CurvePoints, DetailBase, DetailNeeds,
     BrushMask, DevelopConfig, GpuDeviceInfo, Keyframe, LocalAdjust, MaskLayer, MaskPlanes,
-    MaskShape, MaskStack, RadialMask, Sidecar, SIDECAR_FILE_NAME,
+    MaskShape, MaskStack, RadialMask, Sidecar, Crop, CropRatio, CropRect, PxRect, MIN_CROP_PX, SIDECAR_FILE_NAME,
     sidecar_path_for_dir,
     ComputeMode, ComputeSettings, DecodedFrame, EdgeHandling, FrameMeta, GroundMode, OpticsOverride,
     OpticsSource, PassthroughMode,

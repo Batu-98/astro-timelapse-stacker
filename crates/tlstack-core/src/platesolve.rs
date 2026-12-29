@@ -596,6 +596,7 @@ pub fn wcs_cards(
     width: u32,
     height: u32,
     orientation: crate::transform::Orientation,
+    crop: Option<crate::crop::PxRect>,
 ) -> Vec<(String, crate::fits::FitsValue)> {
     use crate::fits::FitsValue::{Float, Str};
     let camera = SolveCamera {
@@ -625,9 +626,13 @@ pub fn wcs_cards(
     let step_y = (py.0 - origin.0, py.1 - origin.1);
     let pp = camera.principal_point();
     let rel = (pp.0 - origin.0, pp.1 - origin.1);
-    let out_h = orientation.output_dimensions(width, height).1 as f64;
-    let crpix1 = rel.0 * step_x.0 + rel.1 * step_x.1 + 1.0;
-    let crpix2 = out_h - (rel.0 * step_y.0 + rel.1 * step_y.1);
+    // First column and one past the last row of the saved part.
+    let (left, bottom) = match crop {
+        Some(p) => (p.x as f64, (p.y + p.h) as f64),
+        None => (0.0, orientation.output_dimensions(width, height).1 as f64),
+    };
+    let crpix1 = rel.0 * step_x.0 + rel.1 * step_x.1 + 1.0 - left;
+    let crpix2 = bottom - (rel.0 * step_y.0 + rel.1 * step_y.1);
 
     let k = (1.0 / sol.focal_px).to_degrees();
     let along_x = rot * Vector3::new(step_x.0, step_x.1, 0.0) * k;
@@ -2213,7 +2218,8 @@ mod tests {
     /// Every saved pixel leads to the same sky position through the WCS cards as through the
     /// camera model, for all rotations and flips, also next to the pole.
     #[test]
-    fn wcs_cards_match_the_camera_in_every_orientation() {
+    fn wcs_cards_match_the_camera_in_every_orientation_and_crop() {
+        use crate::crop::PxRect;
         use crate::transform::Orientation;
         for (ra, dec) in [(280.0, 40.0), (10.0, -75.0), (30.0, 89.9995)] {
             let rot = rotation_looking_at(ra, dec, 25.0);
@@ -2239,14 +2245,17 @@ mod tests {
             for turns in 0..4 {
                 for (flip_h, flip_v) in [(false, false), (true, false), (false, true), (true, true)] {
                     let o = Orientation { rotation_quarter_turns: turns, flip_h, flip_v };
-                    let cards = wcs_cards(&sol, 120, 80, o);
+                  for crop in [None, Some(PxRect { x: 10, y: 6, w: 50, h: 40 })] {
+                    let cards = wcs_cards(&sol, 120, 80, o, crop);
                     let get = |k: &str| match cards.iter().find(|(n, _)| n == k).unwrap().1 {
                         crate::fits::FitsValue::Float(v) => v,
                         _ => panic!("{k} is not a number"),
                     };
-                    let (w, h) = o.output_dimensions(120, 80);
+                    let whole = o.output_dimensions(120, 80);
+                    let PxRect { x: left, y: top, w, h } =
+                        crop.unwrap_or(PxRect { x: 0, y: 0, w: whole.0, h: whole.1 });
                     for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w / 2, h / 3)] {
-                        let (sx, sy) = o.dst_to_src_px(x, y, 120, 80);
+                        let (sx, sy) = o.dst_to_src_px(x + left, y + top, 120, 80);
                         let want = rot * Vector3::from(camera.ray(sx as f64, sy as f64));
                         // Inverse gnomonic projection from FITS pixel coordinates.
                         let dx = x as f64 + 1.0 - get("CRPIX1");
@@ -2259,8 +2268,9 @@ mod tests {
                         let d = (d0.sin() + eta * d0.cos()).atan2(xi.hypot(den));
                         let got = Vector3::from(radec_to_vector(a.to_degrees(), d.to_degrees()));
                         let err_px = (got - want).norm() * camera.focal_px;
-                        assert!(err_px < 1e-3, "dec {dec} {o:?} ({x}, {y}): {err_px} px");
+                        assert!(err_px < 1e-3, "dec {dec} {o:?} {crop:?} ({x}, {y}): {err_px} px");
                     }
+                  }
                 }
             }
         }
