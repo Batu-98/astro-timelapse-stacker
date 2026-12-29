@@ -1856,10 +1856,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                         mr.scanned_frames
                     );
                 } else {
-                    println!(
-                        "Meteor scan: 0 trails detected across {} frames (no TIFF written).",
-                        mr.scanned_frames
-                    );
+                    println!("Meteor scan: {}; no TIFF written.", mr.nothing_written());
                 }
             }
             if let Some(warn) = &report.gpu_fallback_warning {

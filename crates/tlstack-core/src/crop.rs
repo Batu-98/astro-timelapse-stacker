@@ -140,15 +140,13 @@ impl CropRatio {
     }
 }
 
-/// Start and length of one side: whole pixels, long enough, even and inside `size`.
-fn whole_pixels(from: f32, to: f32, size: u32) -> (u32, u32) {
-    let px = |v: f32| ((v * size as f32).round() as u32).min(size);
-    let (a, b) = (px(from), px(to));
-    let mut len = b.saturating_sub(a).max(MIN_CROP_PX.min(size));
-    if len > 1 {
-        len -= len % 2;
-    }
-    (a.min(size - len), len)
+/// Start and length of one side: whole pixels, long enough, even and inside `size`. The length
+/// does not depend on the position, so that moving a crop keeps its size.
+fn whole_pixels(from: f32, len: f32, size: u32) -> (u32, u32) {
+    let px = |v: f32| (v * size as f32).round() as u32;
+    let even = (len * size as f32 / 2.0).round() as u32 * 2;
+    let len = even.max(MIN_CROP_PX).min((size - size % 2).max(1));
+    (px(from).min(size - len), len)
 }
 
 impl Crop {
@@ -163,8 +161,8 @@ impl Crop {
         if whole(view.x, view.x + view.w, fw) && whole(view.y, view.y + view.h, fh) {
             return None;
         }
-        let (x, w) = whole_pixels(view.x, view.x + view.w, fw);
-        let (y, h) = whole_pixels(view.y, view.y + view.h, fh);
+        let (x, w) = whole_pixels(view.x, view.w, fw);
+        let (y, h) = whole_pixels(view.y, view.h, fh);
         Some(PxRect { x, y, w, h })
     }
 
@@ -266,6 +264,18 @@ mod tests {
                     assert!(p.w >= MIN_CROP_PX.min(fw / 2 * 2) && p.h >= MIN_CROP_PX.min(fh / 2 * 2), "{p:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn moving_the_crop_keeps_its_size() {
+        let size = |x: f32| {
+            let crop = Crop { rect: Some(CropRect { x, y: 0.0, w: 3219.2 / 6048.0, h: 1.0 }), ..Default::default() };
+            let p = crop.pixels((6048, 4024), Orientation::IDENTITY).unwrap();
+            (p.w, p.h)
+        };
+        for i in 0..400 {
+            assert_eq!(size(i as f32 * 0.00113), (3220, 4024), "step {i}");
         }
     }
 

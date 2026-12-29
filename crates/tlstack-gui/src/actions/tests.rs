@@ -3096,3 +3096,21 @@ fn turning_the_picture_keeps_the_locked_crop() {
     let square = app.cfg.crop.pixels(sensor, Orientation::IDENTITY).unwrap();
     assert_eq!((square.x, square.w, square.h), (300, 600, 600));
 }
+
+#[test]
+fn a_layer_brush_does_not_paint_what_the_crop_hides() {
+    let mut app = canvas_app();
+    app.cfg.crop.rect = Some(RIGHT_HALF);
+    app.open_section = Some(crate::panels::sidebar::Section::Develop);
+    app.cfg.masks.enabled = true;
+    app.add_layer(LayerKind::Brush);
+    assert!(app.tool == CanvasTool::EditLayer);
+    app.layer_brush_radius = 0.02;
+    app.layer_brush_flow = 1.0;
+    let move_to = |x| egui::Event::PointerMoved(egui::pos2(x, 300.0));
+    // Beside the picture: its left edge is painted, nothing further left.
+    drive_canvas(&mut app, &[&[move_to(100.0)], &[button(100.0, 300.0, true)], &[button(100.0, 300.0, false)]]);
+    let planes = MaskPlanes::build(&app.cfg.masks, 900, 600, None);
+    assert_eq!(planes.layer_alpha(0, 325.0 / 900.0, 0.5), 0.0);
+    assert!(planes.layer_alpha(0, 452.0 / 900.0, 0.5) > 0.5);
+}

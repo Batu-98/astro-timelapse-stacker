@@ -70,6 +70,17 @@ pub struct MeteorReport {
     pub output_path: Option<PathBuf>,
 }
 
+impl MeteorReport {
+    /// Why no layered TIFF was written.
+    pub fn nothing_written(&self) -> String {
+        let place = match self.meteor_count + self.plane_count + self.satellite_count {
+            0 => "0 trails found".to_string(),
+            n => format!("{n} trails found, none inside the saved picture"),
+        };
+        format!("{place} ({} frames scanned)", self.scanned_frames)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SensitivityParams {
     seed_sigma: f32,
@@ -1800,6 +1811,14 @@ fn merge_group_into_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trails_beside_the_crop_are_not_called_no_trails() {
+        let mut report = MeteorReport { scanned_frames: 9, ..Default::default() };
+        assert_eq!(report.nothing_written(), "0 trails found (9 frames scanned)");
+        report.plane_count = 2;
+        assert_eq!(report.nothing_written(), "2 trails found, none inside the saved picture (9 frames scanned)");
+    }
 
     #[test]
     fn a_faint_trail_that_ends_outside_the_patch_of_a_bright_one_is_kept() {

@@ -301,10 +301,7 @@ impl TlStackApp {
                                 " | Meteor TIFF: {} layers ({} Meteor, {} Plane?, {} Sat?)",
                                 mr.layers_written, mr.meteor_count, mr.plane_count, mr.satellite_count
                             ),
-                            Some(mr) => format!(
-                                " | Meteor scan: 0 trails found ({} scanned)",
-                                mr.scanned_frames
-                            ),
+                            Some(mr) => format!(" | Meteor scan: {}", mr.nothing_written()),
                             None => String::new(),
                         };
                         let summary = if report.frames_combined > 0 {
