@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use tlstack_core::image_buf::{LinearImage, SkyMask};
 use tlstack_core::io::{save_image, InputColorSpace, OutputFormat, OutputGamma};
-use tlstack_core::meteor::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
+use tlstack_core::meteor::{scan_frames, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
 use tlstack_core::pipeline::{process_sequence, RunReport, StackConfig};
 use tlstack_core::stack::GroundMode;
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig, SyntheticSequence};
@@ -51,7 +51,7 @@ fn night(frames: usize) -> SyntheticSequence {
 }
 
 /// A line of light, brightest in the middle.
-fn streak(img: &mut LinearImage, p0: (f32, f32), p1: (f32, f32)) {
+fn streak(img: &mut LinearImage, p0: (f32, f32), p1: (f32, f32), peak: f32) {
     let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
     let len = dx.hypot(dy);
     for y in 0..img.height {
@@ -60,10 +60,23 @@ fn streak(img: &mut LinearImage, p0: (f32, f32), p1: (f32, f32)) {
             let along = (v.0 * dx + v.1 * dy) / (len * len);
             let beside = (v.0 * dy - v.1 * dx) / len;
             if (0.0..=1.0).contains(&along) {
-                let light = 0.6 * (std::f32::consts::PI * along).sin() * (-0.5 * (beside / 1.3).powi(2)).exp();
+                let light = peak * (std::f32::consts::PI * along).sin() * (-0.5 * (beside / 1.3).powi(2)).exp();
                 let rgb = img.get_rgb_f32(x, y).map(|v| (v + light).min(1.0));
                 img.set_rgb_f32(x, y, rgb);
             }
+        }
+    }
+}
+
+/// A cloud across the sky: `rise` px from dark to `light` at its edge, fading over `fade` times that
+/// behind it.
+fn cloud(img: &mut LinearImage, rise: f32, fade: f32, light: f32) {
+    for y in 0..230 {
+        for x in 0..img.width {
+            let depth = (y as f32 - 60.0 - 0.2 * x as f32) / rise;
+            let light = light * depth.clamp(0.0, 1.0) * (-(depth - 1.0).max(0.0) / fade).exp();
+            let rgb = img.get_rgb_f32(x, y).map(|v| (v + light).min(1.0));
+            img.set_rgb_f32(x, y, rgb);
         }
     }
 }
@@ -87,7 +100,7 @@ fn rocks(seq: &mut SyntheticSequence) {
 fn streak_on_the_ground(seq: &mut SyntheticSequence, frame: usize) {
     let mask = &seq.ground_truth_mask;
     let y = (0..mask.height - 30).find(|&y| (0..mask.width).all(|x| mask.get(x, y) < 0.01)).expect("ground") as f32;
-    streak(&mut seq.frames[frame], (120.0, y + 14.0), (330.0, y + 22.0));
+    streak(&mut seq.frames[frame], (120.0, y + 14.0), (330.0, y + 22.0), 0.6);
 }
 
 fn settings(folder: &Folder) -> StackConfig {
@@ -154,4 +167,24 @@ fn an_unsure_mask_search_does_not_stop_the_run() {
     let report = run(&paths, &folder.0.join("out"), None, &cfg);
     assert_eq!(report.output_frames, 1);
     assert!(report.scan_mask_note.expect("a note").contains("Set a sky mask"));
+}
+
+#[test]
+fn a_trail_is_found_with_its_faint_ends() {
+    let mut seq = night(5);
+    let (p0, p1) = ((80.0, 40.0), (480.0, 160.0));
+    streak(&mut seq.frames[2], p0, p1, 0.12);
+    let found = scan_frames(&seq.frames, Some(&seq.ground_truth_mask), MeteorSensitivity::Medium);
+    let [trail] = &found[..] else { panic!("{found:?}") };
+    let length = (trail.p1.0 - trail.p0.0).hypot(trail.p1.1 - trail.p0.1);
+    assert!((385.0..=450.0).contains(&length), "{length} px of 418: {trail:?}");
+}
+
+#[test]
+fn a_faint_band_of_cloud_is_no_trail() {
+    let mut seq = night(5);
+    // In the last frame, with neighbours on one side only.
+    cloud(&mut seq.frames[4], 6.0, 1.0, 0.25);
+    let found = scan_frames(&seq.frames, Some(&seq.ground_truth_mask), MeteorSensitivity::Medium);
+    assert!(found.is_empty(), "{found:?}");
 }
