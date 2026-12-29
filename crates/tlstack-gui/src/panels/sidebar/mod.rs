@@ -5,6 +5,7 @@ mod astro;
 pub(crate) mod develop;
 pub(crate) mod layers;
 mod card;
+mod crop;
 mod mask;
 mod model;
 mod output;

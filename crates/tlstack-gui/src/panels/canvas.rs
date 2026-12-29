@@ -192,7 +192,7 @@ impl TlStackApp {
             }
 
             // Double-click in Pan mode toggles Fit <-> 100%
-            if resp.double_clicked() && self.tool == CanvasTool::Pan {
+            if resp.double_clicked() && self.tool == CanvasTool::Pan && self.crop_before.is_none() {
                 if (self.zoom - 1.0).abs() > 0.05 || self.pan.length() > 2.0 {
                     self.zoom = 1.0;
                     self.pan = egui::Vec2::ZERO;
@@ -205,17 +205,24 @@ impl TlStackApp {
             }
 
             let draw_size = tex_size * fit_scale * self.zoom;
-            let img_rect = egui::Rect::from_center_size(rect.center() + self.pan, draw_size);
+            let view_rect = egui::Rect::from_center_size(rect.center() + self.pan, draw_size);
+            // Where the whole frame is, or would be when only a part of it is shown. Masks, stars
+            // and layers are placed in the whole frame.
+            let img_rect = whole_frame_rect(view_rect, self.shown_crop(), self.current_image.as_ref().map(|i| {
+                self.cfg.orientation.output_dimensions(i.width, i.height)
+            }));
+            let on_picture = painter.with_clip_rect(view_rect.intersect(rect));
+            let cropping = self.crop_before.is_some();
 
             // Direct dragging of Before/After split divider on canvas
             let split_active =
-                self.view_mode == PreviewViewMode::Split && self.stacked_tex.is_some();
-            let split_x = img_rect.left() + img_rect.width() * self.split_pos;
+                self.view_mode == PreviewViewMode::Split && self.stacked_tex.is_some() && !cropping;
+            let split_x = view_rect.left() + view_rect.width() * self.split_pos;
             let on_split = |p: egui::Pos2| {
                 split_active
                     && (p.x - split_x).abs() <= SPLIT_GRAB
-                    && p.y >= img_rect.top()
-                    && p.y <= img_rect.bottom()
+                    && p.y >= view_rect.top()
+                    && p.y <= view_rect.bottom()
             };
             let near_split = resp.hover_pos().or_else(|| resp.interact_pointer_pos()).is_some_and(on_split);
             // A drag is reported only after the pointer has moved, so where it began counts, not
@@ -232,7 +239,7 @@ impl TlStackApp {
                 if resp.dragged() {
                     if let Some(ptr) = resp.interact_pointer_pos() {
                         self.split_pos =
-                            ((ptr.x - img_rect.left()) / img_rect.width().max(1.0)).clamp(0.0, 1.0);
+                            ((ptr.x - view_rect.left()) / view_rect.width().max(1.0)).clamp(0.0, 1.0);
                     }
                 } else {
                     self.dragging_split = false;
@@ -244,23 +251,25 @@ impl TlStackApp {
                 ui.input(|i| i.pointer.middle_down() || i.pointer.secondary_down());
             if !self.dragging_split
                 && resp.dragged()
-                && (self.tool == CanvasTool::Pan || mid_or_right_drag)
+                && ((self.tool == CanvasTool::Pan && !cropping) || mid_or_right_drag)
             {
                 self.pan += resp.drag_delta();
             }
 
             // Draw original / split / stacked image
             let full_uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-            match (self.view_mode, &self.stacked_tex) {
+            // The split line would be in the way of the crop.
+            let view = if cropping && self.view_mode == PreviewViewMode::Split { PreviewViewMode::Stacked } else { self.view_mode };
+            match (view, &self.stacked_tex) {
                 (PreviewViewMode::Split, Some(stk_tex)) => {
-                    let split_x = img_rect.left() + img_rect.width() * self.split_pos;
+                    let split_x = view_rect.left() + view_rect.width() * self.split_pos;
                     let left_rect = egui::Rect::from_min_max(
-                        img_rect.min,
-                        egui::pos2(split_x, img_rect.max.y),
+                        view_rect.min,
+                        egui::pos2(split_x, view_rect.max.y),
                     );
                     let right_rect = egui::Rect::from_min_max(
-                        egui::pos2(split_x, img_rect.min.y),
-                        img_rect.max,
+                        egui::pos2(split_x, view_rect.min.y),
+                        view_rect.max,
                     );
                     let left_uv = egui::Rect::from_min_max(
                         egui::pos2(0.0, 0.0),
@@ -280,15 +289,15 @@ impl TlStackApp {
                     };
                     painter.line_segment(
                         [
-                            egui::pos2(split_x, img_rect.top()),
-                            egui::pos2(split_x, img_rect.bottom()),
+                            egui::pos2(split_x, view_rect.top()),
+                            egui::pos2(split_x, view_rect.bottom()),
                         ],
                         egui::Stroke::new(line_w, egui::Color32::from_rgb(250, 204, 21)),
                     );
                     // Draggable handle pill at vertical center
                     let handle_center = egui::pos2(
                         split_x,
-                        img_rect.center().y.clamp(rect.top() + 30.0, rect.bottom() - 30.0),
+                        view_rect.center().y.clamp(rect.top() + 30.0, rect.bottom() - 30.0),
                     );
                     let handle_rect =
                         egui::Rect::from_center_size(handle_center, egui::vec2(22.0, 28.0));
@@ -336,17 +345,17 @@ impl TlStackApp {
                     }
                 }
                 (PreviewViewMode::Stacked, Some(stk_tex)) => {
-                    painter.image(stk_tex.id(), img_rect, full_uv, egui::Color32::WHITE);
+                    painter.image(stk_tex.id(), view_rect, full_uv, egui::Color32::WHITE);
                 }
                 _ => {
-                    painter.image(orig_tex.id(), img_rect, full_uv, egui::Color32::WHITE);
+                    painter.image(orig_tex.id(), view_rect, full_uv, egui::Color32::WHITE);
                 }
             }
 
             // Sky mask overlay
             if self.show_mask_overlay && self.cfg.stack.ground_mode != GroundMode::AllSky {
                 if let Some(mtex) = &self.mask_tex {
-                    painter.image(mtex.id(), img_rect, full_uv, egui::Color32::WHITE);
+                    on_picture.image(mtex.id(), img_rect, full_uv, egui::Color32::WHITE);
                 }
             }
 
@@ -361,7 +370,7 @@ impl TlStackApp {
                             img_rect.left() + mx * img_rect.width(),
                             img_rect.top() + my * img_rect.height(),
                         );
-                        painter.circle_stroke(
+                        on_picture.circle_stroke(
                             pos,
                             4.0,
                             egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(74, 222, 128)),
@@ -374,8 +383,11 @@ impl TlStackApp {
             if self.cfg.stack.ground_mode != GroundMode::AllSky
                 && !mid_or_right_drag
                 && !self.dragging_split
+                && !cropping
             {
                 if let Some(pointer) = resp.interact_pointer_pos() {
+                    // Beside the picture its edge counts, never a part that the crop hides.
+                    let pointer = view_rect.clamp(pointer);
                     let nx = ((pointer.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
                     let ny = ((pointer.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
                     let (src_nx, src_ny) = self.cfg.orientation.unmap_norm_point(nx, ny);
@@ -390,6 +402,7 @@ impl TlStackApp {
                             }
                             if resp.drag_started() {
                                 self.mask_stroke_last = press.map(|p| {
+                                    let p = view_rect.clamp(p);
                                     let nx = ((p.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
                                     let ny = ((p.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
                                     self.cfg.orientation.unmap_norm_point(nx, ny)
@@ -485,7 +498,11 @@ impl TlStackApp {
                 }
             }
 
-            self.layer_canvas(ui, &resp, img_rect, mid_or_right_drag || self.dragging_split);
+            if cropping {
+                self.crop_canvas(ui, &resp, img_rect, mid_or_right_drag);
+            } else {
+                self.layer_canvas(ui, &resp, img_rect, view_rect, mid_or_right_drag || self.dragging_split);
+            }
 
             self.show_mask_toolbar(ui, rect);
 
@@ -552,6 +569,16 @@ impl TlStackApp {
             }
         });
     }
+}
+
+/// The rectangle of the whole turned frame of `frame` pixels when only its `part` is drawn in `view`.
+fn whole_frame_rect(view: egui::Rect, part: Option<PxRect>, frame: Option<(u32, u32)>) -> egui::Rect {
+    let (Some(part), Some((fw, fh))) = (part, frame) else {
+        return view;
+    };
+    let scale = egui::vec2(view.width() / part.w as f32, view.height() / part.h as f32);
+    let min = view.min - egui::vec2(part.x as f32, part.y as f32) * scale;
+    egui::Rect::from_min_size(min, egui::vec2(fw as f32, fh as f32) * scale)
 }
 
 /// How far from the split line, in points, it can still be grabbed; a little wider than its handle.

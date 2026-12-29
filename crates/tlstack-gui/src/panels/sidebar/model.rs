@@ -222,6 +222,10 @@ impl TlStackApp {
         if s != Some(Section::Develop) && self.tool == CanvasTool::EditLayer {
             self.tool = CanvasTool::Pan;
         }
+        // So does the crop tool; the crop itself stays.
+        if s != Some(Section::Develop) {
+            self.finish_crop();
+        }
         self.open_section = s;
     }
 

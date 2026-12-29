@@ -5,6 +5,7 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Crop** in *Photo Adjustments & Masks* (`C`): choose the part of the picture to keep on the preview, freely or with a locked aspect ratio. It applies to the image sequence, single images, FITS, the video and the meteor layers, and is saved in the sidecar. Stacking and adjustments still use the whole frame, so moving the crop does not change the colours. CLI: `--crop 16:9`, `--crop X,Y,W,H` or `--crop none`.
 - **Dehaze** in *Presence* (`--dev-dehaze 0..100`): removes the veil of haze and light pollution, so the Milky Way and clouds stand out. The haze is measured on each frame. The sky gets darker, and high values also bring out noise. It does not remove the glow at the horizon itself.
 - **Frames per stack can be 1:** every frame becomes one output frame without stacking, with all other settings still applied. Noise is not reduced.
 

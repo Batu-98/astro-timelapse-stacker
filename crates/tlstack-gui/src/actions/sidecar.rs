@@ -188,6 +188,8 @@ impl TlStackApp {
         if new_folder {
             self.reset_undo = None;
         }
+        // The crop that Esc would bring back belongs to what was open before.
+        self.finish_crop();
         match Sidecar::load_for_dir(dir) {
             Ok(Some(side)) => {
                 if new_folder || side != self.sidecar_baseline {

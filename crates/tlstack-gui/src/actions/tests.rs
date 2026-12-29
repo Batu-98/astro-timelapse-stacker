@@ -2915,3 +2915,184 @@ fn undo_keys_belong_to_the_layers_while_their_card_is_open() {
     press(&mut app, egui::Key::Z);
     assert!(!ground(&app) && app.cfg.masks.layers.len() == 1);
 }
+
+fn quarter_turn() -> Orientation {
+    Orientation::from_degrees_and_flips(90, false, false)
+}
+
+#[test]
+fn the_preview_shows_the_crop_as_the_export_does() {
+    let img = starry_image();
+    let sensor = (img.width, img.height);
+    for full_res in [false, true] {
+        for limit in [4096, 100] {
+            let mut app = TlStackApp::new_for_test();
+            app.preview_full_res = full_res;
+            app.stacked_preview_gen = 1;
+            app.cfg.develop.enabled = true;
+            app.cfg.develop.dehaze = 40.0;
+            app.cfg.orientation = quarter_turn();
+            let both = |app: &mut TlStackApp, wm: Option<&LoadedWatermark>| {
+                let stacked = app.build_stacked_preview_rgb(&img, limit, wm);
+                assert!(stacked == app.build_preview_rgb(StageId::DecodedProxy, 1, &img, limit, wm));
+                stacked
+            };
+            let whole = both(&mut app, None);
+            app.cfg.crop.rect = Some(CropRect { x: 0.25, y: 0.1, w: 0.5, h: 0.6 });
+            let turned = app.cfg.orientation.output_dimensions(sensor.0, sensor.1);
+            let part = app.cfg.crop.pixels(sensor, app.cfg.orientation).unwrap().scaled(turned, (whole.0, whole.1));
+            let cropped = both(&mut app, None);
+            assert_eq!((cropped.0, cropped.1), (part.w, part.h));
+            assert!(cropped.2 == part.cut_rgb8(&whole.2, whole.0), "full_res {full_res}, limit {limit}");
+
+            // The watermark goes on the cropped picture. While the tool is open there is none, and
+            // the whole frame is shown.
+            app.cfg.watermark.enabled = true;
+            app.cfg.watermark.opacity = 1.0;
+            app.cfg.watermark.anchor = WatermarkAnchor::BottomRight;
+            (app.cfg.watermark.offset_x_pct, app.cfg.watermark.offset_y_pct) = (0.0, 0.0);
+            let wm = LoadedWatermark::from_rgba8(4, 4, vec![255; 64]);
+            assert_eq!(both(&mut app, Some(&wm)).2.last(), Some(&255));
+            app.crop_before = Some(Crop::default());
+            assert!(both(&mut app, Some(&wm)) == whole);
+        }
+    }
+}
+
+const RIGHT_HALF: CropRect = CropRect { x: 0.5, y: 0.0, w: 0.5, h: 1.0 };
+
+#[test]
+fn a_brush_stroke_on_a_cropped_preview_lands_in_the_frame() {
+    let mut app = canvas_app();
+    app.cfg.crop.rect = Some(RIGHT_HALF);
+    app.cfg.stack.ground_mode = GroundMode::ReferenceOnly;
+    app.sky_mask = Some(SkyMask { width: 900, height: 600, alpha: vec![0.0; 900 * 600] });
+    app.tool = CanvasTool::PaintSky;
+    app.brush_radius_norm = 0.02;
+    let move_to = |x| egui::Event::PointerMoved(egui::pos2(x, 300.0));
+    let click = |x| [[move_to(x)], [button(x, 300.0, true)], [button(x, 300.0, false)]];
+    // The middle of the picture, then a point beside it: that one counts as its left edge.
+    let (a, b) = (click(450.0), click(100.0));
+    drive_canvas(&mut app, &[&a[0], &a[1], &a[2], &b[0], &b[1], &b[2]]);
+    let mask = app.sky_mask.as_ref().unwrap();
+    assert!(mask.get(675, 300) > 0.5 && mask.get(452, 300) > 0.5);
+    assert_eq!((mask.get(325, 300), mask.get(560, 300)), (0.0, 0.0));
+}
+
+#[test]
+fn zoom_refers_to_the_cropped_picture() {
+    let ctx = egui::Context::default();
+    let mut app = canvas_app();
+    app.last_viewport_size = egui::vec2(900.0, 900.0);
+    assert_eq!(app.current_fit_img_scale(&ctx), Some(1.0));
+    app.cfg.crop.rect = Some(RIGHT_HALF);
+    assert_eq!(app.current_fit_img_scale(&ctx), Some(1.5));
+    assert_eq!(app.shown_dimensions(), Some((450, 600)));
+    app.crop_before = Some(Crop::default());
+    assert_eq!(app.shown_dimensions(), Some((900, 600)));
+}
+
+const MIDDLE: CropRect = CropRect { x: 0.25, y: 0.25, w: 0.5, h: 0.5 };
+
+#[test]
+fn the_crop_is_dragged_on_the_canvas_without_a_redraw() {
+    let mut app = canvas_app();
+    app.cfg.crop.rect = Some(MIDDLE);
+    app.cfg.stack.ground_mode = GroundMode::ReferenceOnly;
+    app.sky_mask = Some(SkyMask { width: 900, height: 600, alpha: vec![0.0; 900 * 600] });
+    app.open_crop_tool();
+    app.tool = CanvasTool::PaintSky;
+    let to = |x: f32, y: f32| egui::Event::PointerMoved(egui::pos2(x, y));
+    // The right edge is at x = 675.
+    let steps: [&[egui::Event]; 4] =
+        [&[to(675.0, 300.0)], &[button(675.0, 300.0, true)], &[to(575.0, 320.0)], &[to(575.0, 320.0)]];
+    drive_canvas(&mut app, &steps);
+    let r = app.cfg.crop.rect.unwrap();
+    // The canvas has a margin, so a point is a little more than a pixel of the photo.
+    assert!((r.w - 350.0 / 900.0).abs() < 0.006 && r.x == 0.25 && (r.h - 0.5).abs() < 1e-5, "{r:?}");
+    assert!(!app.textures_dirty && !app.mask_tex_dirty);
+    assert_eq!(app.pan, egui::Vec2::ZERO);
+    assert!(app.sky_mask.as_ref().unwrap().alpha.iter().all(|a| *a == 0.0));
+
+    // Inside the crop the whole rectangle moves.
+    let steps: [&[egui::Event]; 4] =
+        [&[to(400.0, 300.0)], &[button(400.0, 300.0, true)], &[to(490.0, 300.0)], &[button(490.0, 300.0, false)]];
+    drive_canvas(&mut app, &steps);
+    let moved = app.cfg.crop.rect.unwrap();
+    assert!((moved.x - r.x - 0.1).abs() < 0.006 && (moved.w - r.w).abs() < 1e-5, "{moved:?}");
+}
+
+#[test]
+fn esc_restores_and_enter_keeps_the_crop() {
+    let mut app = canvas_app();
+    let press = |app: &mut TlStackApp, key| {
+        let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let input = egui::RawInput { events: vec![event], ..Default::default() };
+        let _ = egui::Context::default().run(input, |ctx| app.handle_keyboard_shortcuts(ctx));
+    };
+    press(&mut app, egui::Key::C);
+    assert!(app.crop_before.is_some() && app.open_section == Some(crate::panels::sidebar::Section::Develop));
+    app.cfg.crop.rect = Some(MIDDLE);
+    app.show_about = true;
+    press(&mut app, egui::Key::Escape);
+    assert!(!app.show_about && app.crop_before.is_some(), "Esc closes the window first");
+    press(&mut app, egui::Key::Escape);
+    assert_eq!((app.crop_before, app.cfg.crop), (None, Crop::default()));
+
+    for key in [egui::Key::Enter, egui::Key::C] {
+        app.cfg.crop = Crop::default();
+        press(&mut app, egui::Key::C);
+        app.cfg.crop.rect = Some(MIDDLE);
+        press(&mut app, key);
+        assert_eq!((app.crop_before, app.cfg.crop.rect), (None, Some(MIDDLE)));
+    }
+    // The whole frame is no crop.
+    press(&mut app, egui::Key::C);
+    app.cfg.crop.rect = Some(CropRect::FULL);
+    press(&mut app, egui::Key::Enter);
+    assert_eq!(app.cfg.crop.rect, None);
+    // Without a photo there is nothing to crop.
+    let mut empty = TlStackApp::new_for_test();
+    press(&mut empty, egui::Key::C);
+    assert!(empty.crop_before.is_none());
+}
+
+#[test]
+fn the_crop_tool_closes_with_its_sequence() {
+    let cropping = || {
+        let mut app = canvas_app();
+        app.cfg.crop.rect = Some(MIDDLE);
+        app.open_crop_tool();
+        assert!(app.crop_before.is_some());
+        app
+    };
+    let mut app = cropping();
+    app.load_input_dir(temp_frames_dir("crop_tool", &["a1.png"]));
+    assert_eq!((app.crop_before, app.cfg.crop), (None, Crop::default()));
+    let mut app = cropping();
+    app.new_session();
+    assert_eq!((app.crop_before, app.cfg.crop), (None, Crop::default()));
+    let mut app = cropping();
+    app.set_open_section(None);
+    assert_eq!((app.crop_before, app.cfg.crop.rect), (None, Some(MIDDLE)));
+}
+
+#[test]
+fn turning_the_picture_keeps_the_locked_crop() {
+    let mut app = canvas_app();
+    let sensor = (900, 600);
+    app.open_crop_tool();
+    app.set_crop_ratio(CropRatio::from_view(16, 9, app.cfg.orientation));
+    let before = app.cfg.crop;
+    assert_eq!(before.pixels(sensor, Orientation::IDENTITY), Some(PxRect { x: 0, y: 47, w: 900, h: 506 }));
+    app.cfg.orientation.rotate_cw();
+    assert_eq!(app.cfg.crop, before);
+    let turned = before.pixels(sensor, app.cfg.orientation).unwrap();
+    assert_eq!((turned.w, turned.h), (506, 900));
+    assert!((before.ratio.view_value(sensor, app.cfg.orientation).unwrap() - 9.0 / 16.0).abs() < 1e-6);
+    // A new ratio is fitted around the middle of the crop.
+    app.cfg.crop.rect = Some(CropRect { x: 0.6, y: 0.0, w: 0.4, h: 1.0 });
+    app.set_crop_ratio(CropRatio::from_view(1, 1, app.cfg.orientation));
+    let square = app.cfg.crop.pixels(sensor, Orientation::IDENTITY).unwrap();
+    assert_eq!((square.x, square.w, square.h), (300, 600, 600));
+}

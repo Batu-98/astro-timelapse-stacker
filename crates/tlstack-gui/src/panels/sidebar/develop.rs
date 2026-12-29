@@ -44,6 +44,8 @@ impl TlStackApp {
             return;
         }
 
+        self.crop_block(ui);
+
         let channel = &mut self.curve_channel;
         let d = &mut self.cfg.develop;
         ui.add_enabled_ui(d.enabled, |ui| {

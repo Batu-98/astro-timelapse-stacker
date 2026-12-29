@@ -34,6 +34,7 @@ pub(crate) use tlstack_core::{
 };
 
 pub(crate) use crate::app::TlStackApp;
+pub(crate) use crate::panels::crop_canvas::CropDrag;
 pub(crate) use crate::panels::layer_canvas::LayerHandle;
 pub(crate) use crate::panels::sidebar::layers::LayerKind;
 pub(crate) use crate::state::*;

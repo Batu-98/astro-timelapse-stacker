@@ -20,11 +20,10 @@ use crate::prelude::*;
 
 impl TlStackApp {
     pub(crate) fn current_fit_img_scale(&self, ctx: &egui::Context) -> Option<f32> {
-        let img = self.current_image.as_ref()?;
+        let (ow, oh) = self.shown_dimensions()?;
         if self.last_viewport_size.x <= 1.0 || self.last_viewport_size.y <= 1.0 {
             return None;
         }
-        let (ow, oh) = self.cfg.orientation.output_dimensions(img.width, img.height);
         let ppp = ctx.pixels_per_point();
         let sx = (self.last_viewport_size.x * ppp) / (ow.max(1) as f32);
         let sy = (self.last_viewport_size.y * ppp) / (oh.max(1) as f32);
@@ -373,6 +372,9 @@ impl TlStackApp {
             guard.pending = None;
         }
         self.reset_undo = None;
+        self.crop_before = None;
+        self.crop_drag = None;
+        self.cfg.crop = Crop::default();
         self.input_dir = None;
         self.input_frames.clear();
         self.frame_enabled.clear();
