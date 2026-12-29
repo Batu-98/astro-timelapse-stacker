@@ -7,7 +7,11 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 ### Added
 - **Crop** in *Photo Adjustments & Masks* (`C`): choose the part of the picture to keep on the preview, freely or with a locked aspect ratio. It applies to the image sequence, single images, FITS, the video and the meteor layers, and is saved in the sidecar. Stacking and adjustments still use the whole frame, so moving the crop does not change the colours. CLI: `--crop 16:9`, `--crop X,Y,W,H` or `--crop none`.
 - **Dehaze** in *Presence* (`--dev-dehaze 0..100`): removes the veil of haze and light pollution, so the Milky Way and clouds stand out. The haze is measured on each frame. The sky gets darker, and high values also bring out noise. It does not remove the glow at the horizon itself.
+- **Stretch** in *Photo Adjustments & Masks* (`--dev-stretch`, `--dev-sky-black`, `--dev-sky-level`): opens the faint night sky and holds bright stars back, without changing colours. **Auto** measures the sky of the stack on screen once and sets both sliders; the values then stay the same for every frame, so they add no flicker. Set a sky mask first. Made for night sequences: sunset and sunrise are not supported yet.
 - **Frames per stack can be 1:** every frame becomes one output frame without stacking, with all other settings still applied. Noise is not reduced.
+
+### Fixed
+- **Image sequences and videos flicker less.** Each stack took over the sky brightness of its middle frame, so it repeated the flicker of that one frame. It now has the mean brightness of all its frames. On a real night sequence with 5 frames per stack, the sky flicker fell from 0.40% to 0.05%. Single images are unchanged.
 
 ## [0.7.1] — 2026-12-27
 

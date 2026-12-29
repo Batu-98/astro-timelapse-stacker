@@ -632,6 +632,9 @@ impl TlStackApp {
                     allow_parts_in_queue(&mut cfg);
                     // A folder with its own sidecar is developed with it; any other folder
                     // gets the adjustments shown now, without this sequence's keyframes.
+                    if self.input_dir.as_deref() != Some(dir.as_path()) {
+                        cfg.develop.sky_level = 0.0; // measured on this sequence
+                    }
                     match Sidecar::load_for_dir(&dir) {
                         Ok(Some(side)) => {
                             cfg.develop = side.develop;

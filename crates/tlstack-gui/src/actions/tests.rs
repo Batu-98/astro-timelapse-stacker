@@ -194,6 +194,18 @@ fn develop_shows_in_both_previews_and_follows_the_master_switch() {
         assert!(shown == want.to_srgb_u8_preview(4096, 0.0).2, "dehaze {dehaze}");
     }
 
+    // And the Stretch sliders.
+    let before_stretch = app.cfg.develop.clone();
+    app.cfg.develop.sky_level = 0.03;
+    for (stretch, sky_black) in [(30.0, 0.0), (30.0, 60.0), (70.0, 60.0)] {
+        (app.cfg.develop.stretch, app.cfg.develop.sky_black) = (stretch, sky_black);
+        let shown = app.build_stacked_preview_rgb(&img, 4096, None).2;
+        let mut want = img.clone();
+        apply_develop(&mut want, &app.cfg.develop, None);
+        assert!(shown == want.to_srgb_u8_preview(4096, 0.0).2, "stretch {stretch}, black {sky_black}");
+    }
+    app.cfg.develop = before_stretch;
+
     // Develop runs before orientation in the export; the preview may run it after.
     app.cfg.orientation.rotate_cw();
     let turned = app.build_stacked_preview_rgb(&img, 4096, None);
@@ -543,7 +555,11 @@ fn the_crop_belongs_to_the_sequence() {
     // A queued folder uses its own crop, never the one of the open sequence.
     let plain = temp_frames_dir("crop_plain", &["b1.png", "b2.png"]);
     fresh.cfg.crop.ratio = CropRatio::Free;
+    // The same goes for the measured sky of Stretch.
+    (fresh.cfg.develop.stretch, fresh.cfg.develop.sky_level) = (40.0, 0.02);
     fresh.add_folders_to_queue(vec![dir.clone(), plain.clone()]);
+    let queued = &fresh.batch_queue[1].cfg.develop;
+    assert_eq!((queued.stretch, queued.sky_level), (40.0, 0.0));
     assert_eq!(fresh.batch_queue[0].cfg.crop, crop);
     assert_eq!(fresh.batch_queue[1].cfg.crop, Crop::default());
 
@@ -2666,6 +2682,66 @@ fn reset_all_and_clear_all_can_be_undone_until_the_next_edit() {
         }
         assert!(app.reset_undo.is_none());
     }
+}
+
+#[test]
+fn auto_stretch_sets_fixed_values_from_the_stack() {
+    let mut app = TlStackApp::new_for_test();
+    app.cfg.develop.enabled = true;
+    let neutral = app.cfg.develop.clone();
+    app.auto_stretch();
+    assert_eq!(app.cfg.develop, neutral, "without a stack nothing happens");
+
+    // Dark ground below the horizon must not count as sky, also when the output is turned.
+    let mut img = starry_image();
+    let ground = 160 * img.width as usize * 3;
+    img.data[ground..].fill(0);
+    app.stacked_preview = Some(img.clone());
+    app.auto_stretch();
+    assert!(app.cfg.develop.sky_level < 1e-4 && app.toasts.visible()[0].text.contains("sky mask"), "the user hears that a mask is missing");
+    app.cfg.orientation = quarter_turn();
+    app.sky_mask = Some(SkyMask::from_horizon_line(img.width, img.height, 160.0, 160.0, 0.0));
+    app.auto_stretch();
+    let set = app.cfg.develop.clone();
+    assert!((0.03..0.06).contains(&set.sky_level), "{}", set.sky_level);
+    assert!(set.sky_black == 50.0 && set.stretch > 0.0);
+    assert_eq!(app.build_effective_config().develop, set, "the export gets these numbers");
+
+    // No sky at all: a message, and the values stay.
+    app.sky_mask = Some(SkyMask { width: 2, height: 2, alpha: vec![0.0; 4] });
+    app.auto_stretch();
+    assert_eq!(app.cfg.develop, set);
+}
+
+#[test]
+fn the_sky_level_follows_dehaze_and_belongs_to_one_folder() {
+    let mut app = TlStackApp::new_for_test();
+    app.cfg.develop.enabled = true;
+    app.stacked_preview = Some(starry_image());
+    app.auto_stretch();
+    let measured = app.cfg.develop.clone();
+    let set_dehaze = |app: &mut TlStackApp, v: f32| {
+        let before = app.cfg.develop.clone();
+        app.cfg.develop.dehaze = v;
+        app.on_develop_edited(&before);
+    };
+    set_dehaze(&mut app, 80.0);
+    assert!(app.cfg.develop.sky_level < measured.sky_level);
+    assert_eq!(app.cfg.develop.stretch, measured.stretch);
+    set_dehaze(&mut app, 0.0);
+    assert_eq!(app.cfg.develop, measured);
+
+    // Without a stack it waits for the next one.
+    app.stacked_preview = None;
+    set_dehaze(&mut app, 80.0);
+    assert!(app.sky_level_stale && app.cfg.develop.sky_level == measured.sky_level);
+    app.stacked_preview = Some(starry_image());
+    app.update_sky_level();
+    assert!(!app.sky_level_stale && app.cfg.develop.sky_level < measured.sky_level);
+
+    let dir = temp_frames_dir("stretch_folder", &[]);
+    app.load_sidecar_for(&dir, true);
+    assert_eq!((app.cfg.develop.sky_level, app.cfg.develop.stretch), (0.0, measured.stretch));
 }
 
 #[test]

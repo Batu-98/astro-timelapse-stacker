@@ -58,6 +58,10 @@ pub(crate) struct TlStackApp {
     pub(crate) current_frame_idx: usize,
     pub(crate) current_image: Option<LinearImage>,
     pub(crate) stacked_preview: Option<LinearImage>,
+    /// The sky level of Stretch has to be measured again, but there was no stack to do it on.
+    pub(crate) sky_level_stale: bool,
+    /// Small copy of the stack with this `stacked_preview_gen`, for measuring the sky.
+    pub(crate) sky_probe: Option<(u64, Arc<LinearImage>)>,
     /// `stacked_preview` with all smeared stars corrected; shown mixed with it by strength.
     pub(crate) corrected_preview: Option<Arc<LinearImage>>,
     /// What the star shape correction did for `stacked_preview` (`None`: it was off).
@@ -309,6 +313,8 @@ impl TlStackApp {
             preview_star_correction: None,
             star_shape_shown: false,
             star_color_refs: None,
+            sky_level_stale: false,
+            sky_probe: None,
             current_image_gen: 0,
             stacked_preview_gen: 0,
             preview_stars: Vec::new(),

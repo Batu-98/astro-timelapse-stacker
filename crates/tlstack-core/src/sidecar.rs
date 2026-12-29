@@ -39,9 +39,12 @@ fn xml_err(context: &str, e: impl std::fmt::Display) -> TlError {
     TlError::InvalidConfig(format!("{context}: {e}"))
 }
 
-const DEVELOP_FIELDS: [&str; 14] = [
+const DEVELOP_FIELDS: [&str; 17] = [
     "temperature",
     "tint",
+    "stretch",
+    "sky_black",
+    "sky_level",
     "exposure",
     "contrast",
     "highlights",
@@ -60,6 +63,9 @@ fn develop_field<'a>(d: &'a mut DevelopConfig, name: &str) -> Option<&'a mut f32
     Some(match name {
         "temperature" => &mut d.temperature,
         "tint" => &mut d.tint,
+        "stretch" => &mut d.stretch,
+        "sky_black" => &mut d.sky_black,
+        "sky_level" => &mut d.sky_level,
         "exposure" => &mut d.exposure,
         "contrast" => &mut d.contrast,
         "highlights" => &mut d.highlights,
@@ -850,6 +856,9 @@ mod tests {
                 texture: 10.0,
                 clarity: 15.0,
                 dehaze: 35.0,
+                stretch: 48.0,
+                sky_black: 50.0,
+                sky_level: 0.0040512,
                 deblur: 30.0,
                 vibrance: 20.0,
                 saturation: -5.0,

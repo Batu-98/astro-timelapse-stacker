@@ -365,6 +365,8 @@ Across typical timelapse focal lengths (14–50 mm; narrowest case D5300 + 50 mm
    - *First idea, not tested:* measure the mean star of each region (its PSF) from bright single stars, then deconvolve towards a round star, limited by the noise and by the sky mask.
    - *Limits that stay:* classical and deterministic (no AI model, see *AI Modules* above), written from published methods and not from RC Astro's software or its output, no invented stars, ground untouched, no visible flicker in a sequence.
    - *Judge it by:* the light in the wings and a 1:1 view, not only by ellipticity. Ellipticity of the core fell from 0.38 to 0.20 while the picture hardly changed.
+8. **Stretch: Twilight Transitions (2026-12-29):**
+   - The first version of Stretch is for night only: one fixed curve for the whole sequence. Sunset and sunrise support, by adding Amount and Sky black to the develop keyframes, follows if it is needed. Design: `docs/superpowers/specs/2026-12-29-stretch-design.md`.
 
 ---
 

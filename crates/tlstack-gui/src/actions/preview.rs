@@ -240,11 +240,11 @@ impl TlStackApp {
 
         let mut develop = develop_on.then(|| self.cfg.develop.clone());
         let mut base_slot = base_slot;
-        if let Some(dev) = develop.as_mut().filter(|d| d.needs_dehaze()) {
-            // First, so that the cached planes below belong to the dehazed picture.
-            self.compute.run_in_pool(|| apply_dehaze(&mut out, dev.dehaze));
-            base_slot = base_slot.map(|(slot, key)| (slot, hash_stage_key(&(key, dev.dehaze.to_bits()))));
-            *dev = dev.without_dehaze();
+        if let Some(dev) = develop.as_mut().filter(|d| d.needs_whole_picture_steps()) {
+            // First, so that the cached planes below belong to the picture after these steps.
+            self.compute.run_in_pool(|| apply_whole_picture_steps(&mut out, dev));
+            base_slot = base_slot.map(|(slot, key)| (slot, hash_stage_key(&(key, dev.whole_picture_key()))));
+            *dev = dev.without_whole_picture_steps();
         }
         let base = match (&develop, base_slot) {
             (Some(dev), Some((slot, key))) if dev.needs_detail() => {
@@ -281,6 +281,59 @@ impl TlStackApp {
             }
         });
         Some(out)
+    }
+
+    /// Choose the Stretch values from the stack on screen. They are fixed numbers for the whole
+    /// sequence from then on.
+    pub(crate) fn auto_stretch(&mut self) {
+        let Some(stk) = self.sky_probe() else {
+            return;
+        };
+        let mut develop = self.cfg.develop.clone();
+        let mask = self.layer_sky_mask();
+        let ground_counts = mask.is_none() && self.cfg.stack.ground_mode != GroundMode::AllSky;
+        if !self.compute.run_in_pool(|| develop.auto_stretch(&stk, mask)) {
+            self.notify(ToastKind::Warning, "Auto found no part of the picture that is mostly sky. Check the sky mask.");
+            return;
+        }
+        self.cfg.develop = develop;
+        self.sky_level_stale = false;
+        self.textures_dirty = true;
+        if ground_counts {
+            self.notify(
+                ToastKind::Info,
+                "Without a sky mask, dark ground counts as sky and Sky black has little effect. Set a sky mask and press Auto again.",
+            );
+        }
+    }
+
+    /// Small copy of the stack on screen, kept because Dehaze measures it at every slider step.
+    fn sky_probe(&mut self) -> Option<Arc<LinearImage>> {
+        let stk = self.stacked_preview.as_ref()?;
+        let gen = self.stacked_preview_gen;
+        if self.sky_probe.as_ref().is_none_or(|(g, _)| *g != gen) {
+            let small = self.compute.run_in_pool(|| downsample_to(stk, SKY_MEASURE_EDGE));
+            self.sky_probe = Some((gen, Arc::new(small)));
+        }
+        self.sky_probe.as_ref().map(|(_, img)| Arc::clone(img))
+    }
+
+    /// Measure the sky level of Stretch again, now or with the next stack: Dehaze has changed, or
+    /// the level comes from another night.
+    pub(crate) fn update_sky_level(&mut self) {
+        if self.cfg.develop.sky_level <= 0.0 {
+            self.sky_level_stale = false;
+            return;
+        }
+        let mut develop = self.cfg.develop.clone();
+        self.sky_level_stale = match self.sky_probe() {
+            Some(stk) => {
+                let mask = self.layer_sky_mask();
+                !self.compute.run_in_pool(|| develop.update_sky_level(&stk, mask))
+            }
+            None => true,
+        };
+        self.cfg.develop = develop;
     }
 
     /// The sky mask as mask layers see it: `None` (all sky) in All-Sky mode.

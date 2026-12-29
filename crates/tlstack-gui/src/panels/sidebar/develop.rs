@@ -46,6 +46,11 @@ impl TlStackApp {
 
         self.crop_block(ui);
 
+        let has_stack = self.stacked_preview.is_some();
+        let sky_level_stale = self.sky_level_stale;
+        let show_flicker_note = !self.cfg.flicker.is_active() && self.output_mode != OutputMode::SingleImage;
+        let mut auto_stretch = false;
+
         let channel = &mut self.curve_channel;
         let d = &mut self.cfg.develop;
         ui.add_enabled_ui(d.enabled, |ui| {
@@ -62,6 +67,45 @@ impl TlStackApp {
                 "Cooler (blue) to warmer (yellow), relative to the camera's white balance",
             );
             slider(ui, "Tint", &mut d.tint, -100.0, 100.0, "Green to magenta");
+
+            sub_header(ui, "Stretch");
+            auto_stretch = ui
+                .add_enabled(has_stack, egui::Button::new("Auto"))
+                .on_hover_text(
+                    "Measures the sky of this stack once and sets both sliders. The values then stay the same for every frame, so they add no flicker. Made for night skies",
+                )
+                .on_disabled_hover_text("Press Run Preview Window first: Auto measures the stacked picture")
+                .clicked();
+            slider(
+                ui,
+                "Amount",
+                &mut d.stretch,
+                0.0,
+                100.0,
+                "Opens the faint sky and holds bright stars back, without changing colours. Use it for night sequences, not for sunset or sunrise",
+            );
+            ui.add_enabled_ui(d.sky_level > 0.0, |ui| {
+                slider(
+                    ui,
+                    "Sky black",
+                    &mut d.sky_black,
+                    0.0,
+                    MAX_SKY_BLACK,
+                    "How much of the darkest sky becomes black. More contrast, but also more noise and flicker",
+                );
+            })
+            .response
+            .on_disabled_hover_text("Press Auto first: it measures how dark the sky is");
+            if sky_level_stale && d.sky_level > 0.0 && d.needs_stretch() {
+                info_box(ui, ph::INFO, "Sky black still uses an older measurement of the sky. Press Run Preview Window to measure it again.");
+            }
+            if show_flicker_note && d.needs_stretch() {
+                info_box(
+                    ui,
+                    ph::INFO,
+                    "Stretch makes small brightness jumps easier to see. Switch on Anti-Flicker in Astro Settings.",
+                );
+            }
 
             sub_header(ui, "Tone");
             slider_row_reset(ui, "Exposure", &mut d.exposure, -5.0..=5.0, " EV", Some("Overall brightness in stops"), 0.0);
@@ -137,6 +181,9 @@ impl TlStackApp {
             }
         });
 
+        if auto_stretch {
+            self.auto_stretch();
+        }
         if self.cfg.develop != before {
             self.on_develop_edited(&before);
         }

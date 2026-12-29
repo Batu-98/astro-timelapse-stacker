@@ -40,6 +40,7 @@ pub mod star_correct;
 pub mod star_patterns;
 pub mod stars;
 pub mod synthetic;
+pub mod stretch;
 pub mod sysinfo;
 pub mod transform;
 pub mod warp;
@@ -65,8 +66,9 @@ pub use gpu::{
 };
 pub use crop::{parse_ratio, Crop, CropRatio, CropRect, PxRect, MIN_CROP_PX};
 pub use dehaze::apply_dehaze;
+pub use stretch::{MAX_SKY_BLACK, SKY_MEASURE_EDGE};
 pub use develop::{
-    apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,
+    apply_develop, apply_whole_picture_steps, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,
 };
 pub use error::{Result, TlError};
 pub use star_color::StarColorRefs;

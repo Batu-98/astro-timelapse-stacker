@@ -151,6 +151,9 @@ impl TlStackApp {
         // Cheap enough to redraw at once instead of waiting for the debounce.
         self.preview_full_res = false;
         self.textures_dirty = true;
+        if self.cfg.develop.dehaze != before.dehaze && self.cfg.develop.sky_level == before.sky_level {
+            self.update_sky_level();
+        }
         let d = &self.cfg.develop;
         let keyed_changed = d.exposure != before.exposure
             || d.temperature != before.temperature
@@ -211,10 +214,12 @@ impl TlStackApp {
             }
             Ok(None) => {
                 if new_folder {
-                    // Keyframes, mask layers and the crop belong to the sequence that was open before.
+                    // Keyframes, mask layers, the crop and the measured sky belong to the sequence that
+                    // was open before.
                     self.cfg.keyframes.keyframes.clear();
                     self.cfg.masks.layers.clear();
                     self.cfg.crop = Crop::default();
+                    self.cfg.develop.sky_level = 0.0;
                     self.reset_layer_session();
                     self.sidecar_baseline = self.current_sidecar();
                 }
@@ -225,6 +230,7 @@ impl TlStackApp {
                     self.cfg.keyframes.keyframes.clear();
                     self.cfg.masks.layers.clear();
                     self.cfg.crop = Crop::default();
+                    self.cfg.develop.sky_level = 0.0;
                     self.reset_layer_session();
                     self.sidecar_baseline = self.current_sidecar();
                 }
@@ -235,6 +241,7 @@ impl TlStackApp {
             }
         }
         self.develop_bases = [None, None];
+        self.sky_level_stale = false;
         self.textures_dirty = true;
     }
 

@@ -94,6 +94,7 @@ fn test_snr_improvement_freeze_ground_and_satellite_removal() {
         ground_mode: GroundMode::WindowStack,
         bright_outlier_guard_n2: true,
         normalize_sky_brightness: true,
+        match_reference: false,
     };
     let stacked = stack_window(
         &refs,
@@ -3181,8 +3182,9 @@ fn test_gpu_pipeline_parity_and_forced_cpu_fallback() {
 }
 
 /// With plate solving off (the default) the pipeline output must stay bit-identical.
-/// The first baseline was v0.5.3. It was rewritten once, for the sky background next to the ground
+/// The first baseline was v0.5.3. It was rewritten for the sky background next to the ground
 /// in `detect_stars`: that moves the alignment by a fraction of a pixel when there is a sky mask.
+/// A second time for stacks that take the mean brightness of their window (2026-12-29).
 /// Set `TLSTACK_WRITE_BASELINE=1` to rewrite it, only for a change of the output that is meant.
 #[test]
 fn plate_solve_off_is_bit_identical() {

@@ -144,10 +144,10 @@ pub fn apply_develop_and_masks_with_compute(
     masks: Option<(&MaskStack, &MaskPlanes, Orientation)>,
     mode: ComputeMode,
 ) -> ComputeRunInfo {
-    // Dehaze has no shader: it runs here once, and never again in a fallback below.
-    if develop.needs_dehaze() && img.width > 0 && img.height > 0 {
-        crate::dehaze::apply_dehaze(img, develop.dehaze);
-        return apply_develop_and_masks_with_compute(img, &develop.without_dehaze(), None, masks, mode);
+    // These steps have no shader: they run here once, and never again in a fallback below.
+    if develop.needs_whole_picture_steps() && img.width > 0 && img.height > 0 {
+        crate::develop::apply_whole_picture_steps(img, develop);
+        return apply_develop_and_masks_with_compute(img, &develop.without_whole_picture_steps(), None, masks, mode);
     }
     let dev_active = develop.is_active();
     let mask_active = masks.is_some_and(|(s, _, _)| s.is_active());
@@ -404,7 +404,7 @@ mod imp {
     use crate::cache::ScaledRadius;
     use crate::develop::{build_luts, DetailNeeds};
     use crate::masks::Plane;
-    use crate::stack::{estimate_sky_median_rgb, GroundMode, StackMode};
+    use crate::stack::{sky_offsets, GroundMode, StackMode};
     use bytemuck::{Pod, Zeroable};
     use rayon::prelude::*;
     use std::borrow::Cow;
@@ -1712,23 +1712,7 @@ mod imp {
         };
 
         // Compute per-frame sky normalization offsets on CPU (samples 8192 pts = <0.5 ms)
-        let offsets: Vec<[f32; 3]> = if params.normalize_sky_brightness && n > 1 {
-            let ref_med = estimate_sky_median_rgb(ref_img, effective_mask);
-            frames
-                .iter()
-                .enumerate()
-                .map(|(k, img)| {
-                    if k == ref_idx {
-                        [0.0, 0.0, 0.0]
-                    } else {
-                        let m = estimate_sky_median_rgb(img, effective_mask);
-                        [ref_med[0] - m[0], ref_med[1] - m[1], ref_med[2] - m[2]]
-                    }
-                })
-                .collect()
-        } else {
-            vec![[0.0, 0.0, 0.0]; n]
-        };
+        let offsets = sky_offsets(frames, ref_idx, effective_mask, params);
 
         // Upload SkyMask once as packed u16 (parallel conversion, exact 1/65535 precision)
         let mask_buf = if let Some(m) = effective_mask {
@@ -2065,7 +2049,10 @@ mod tests {
             exposure: 0.6,
             contrast: 20.0,
             clarity: 25.0,
-            dehaze: 40.0, // must not run twice
+            dehaze: 40.0, // these must not run twice
+            stretch: 30.0,
+            sky_black: 50.0,
+            sky_level: 0.02,
             vibrance: 15.0,
             ..Default::default()
         };
@@ -2102,23 +2089,24 @@ mod tests {
     }
 
     #[test]
-    fn gpu_develop_after_dehaze_matches_cpu() {
+    fn gpu_develop_after_whole_picture_steps_matches_cpu() {
         let _guard = lock_gpu_test();
         if !gpu_device_info().available {
             return;
         }
         let orig = sample_image(321, 213, 0);
-        let dehaze_only = DevelopConfig {
+        let steps_only = DevelopConfig {
             enabled: true,
             dehaze: 45.0,
+            stretch: 25.0,
             ..Default::default()
         };
         let with_detail = DevelopConfig {
             clarity: 30.0,
             texture: 20.0,
-            ..dehaze_only.clone()
+            ..steps_only.clone()
         };
-        for (dev, limit) in [(dehaze_only, 0), (with_detail, 2)] {
+        for (dev, limit) in [(steps_only, 0), (with_detail, 2)] {
             let (mut cpu, mut gpu) = (orig.clone(), orig.clone());
             apply_develop(&mut cpu, &dev, None);
             let info = apply_develop_and_masks_with_compute(&mut gpu, &dev, None, None, ComputeMode::Gpu);
@@ -2140,6 +2128,9 @@ mod tests {
             enabled: true,
             temperature: 18.0,
             tint: -9.0,
+            stretch: 0.0,
+            sky_black: 0.0,
+            sky_level: 0.0,
             exposure: 0.45,
             contrast: 22.0,
             highlights: -15.0,
@@ -2148,7 +2139,7 @@ mod tests {
             blacks: -8.0,
             texture: 25.0,
             clarity: 30.0,
-            dehaze: 0.0, // see gpu_develop_after_dehaze_matches_cpu
+            dehaze: 0.0, // see gpu_develop_after_whole_picture_steps_matches_cpu
             deblur: 20.0,
             vibrance: 20.0,
             saturation: 12.0,
@@ -2364,6 +2355,7 @@ mod tests {
             ground_mode: GroundMode::AllSky,
             bright_outlier_guard_n2: false,
             normalize_sky_brightness: false,
+            match_reference: false,
         };
         let cpu = stack_window(&frames, &tfs, 1, None, &params);
         let (gpu, info) = stack_window_with_compute(&frames, &tfs, 1, None, &params, ComputeMode::Gpu);
@@ -2402,7 +2394,8 @@ mod tests {
         let (w, h) = (256u32, 192u32);
         let mut f0 = sample_image(w, h, 0);
         let f1 = sample_image(w, h, 1);
-        let f2 = sample_image(w, h, 2);
+        let mut f2 = sample_image(w, h, 2);
+        crate::flicker::apply_gain_in_place(&mut f2, 0.9); // the reference gets an offset too
         let mut f3 = sample_image(w, h, 3);
         let f4 = sample_image(w, h, 4);
         // Inject a bright satellite streak into frame 3 to exercise Kappa-Sigma rejection
@@ -2449,6 +2442,7 @@ mod tests {
                 ground_mode: GroundMode::WindowStack,
                 bright_outlier_guard_n2: true,
                 normalize_sky_brightness: true,
+                match_reference: false,
             };
             let cpu = stack_window(&frames, &tfs, 2, Some(&mask), &params);
             let (gpu, info) =

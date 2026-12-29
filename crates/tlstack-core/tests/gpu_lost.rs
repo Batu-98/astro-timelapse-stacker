@@ -33,6 +33,7 @@ fn work_goes_on_with_the_cpu_when_the_gpu_is_lost() {
         ground_mode: GroundMode::AllSky,
         bright_outlier_guard_n2: true,
         normalize_sky_brightness: true,
+        match_reference: false,
     };
     let stack = |mode| stack_window_with_compute(&frames, &transforms, 2, None, &params, mode);
     let look = DevelopConfig { enabled: true, exposure: 0.5, clarity: 40.0, ..Default::default() };

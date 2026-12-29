@@ -45,6 +45,10 @@ pub struct StackParams {
     /// Match per-window sky median brightness across neighbor frames so twilight/moonlight transitions
     /// do not trigger false rejections in Kappa-Sigma clipping.
     pub normalize_sky_brightness: bool,
+    /// Match to the reference frame instead of the mean of the window. For single images, which
+    /// have no flicker; set by the pipeline, not by the user.
+    #[serde(skip)]
+    pub match_reference: bool,
 }
 
 impl Default for StackParams {
@@ -54,6 +58,7 @@ impl Default for StackParams {
             ground_mode: GroundMode::WindowStack,
             bright_outlier_guard_n2: true,
             normalize_sky_brightness: true,
+            match_reference: false,
         }
     }
 }
@@ -86,24 +91,7 @@ pub fn stack_window(
         }
     };
 
-    // Optional per-frame additive sky-brightness offset so twilight ramps don't fool sigma-clipping
-    let offsets: Vec<[f32; 3]> = if params.normalize_sky_brightness && n > 1 {
-        let ref_med = estimate_sky_median_rgb(ref_img, effective_mask);
-        frames
-            .iter()
-            .enumerate()
-            .map(|(k, img)| {
-                if k == ref_idx {
-                    [0.0, 0.0, 0.0]
-                } else {
-                    let m = estimate_sky_median_rgb(img, effective_mask);
-                    [ref_med[0] - m[0], ref_med[1] - m[1], ref_med[2] - m[2]]
-                }
-            })
-            .collect()
-    } else {
-        vec![[0.0, 0.0, 0.0]; n]
-    };
+    let offsets = sky_offsets(frames, ref_idx, effective_mask, params);
 
     let mut out = LinearImage::new_zeroed(width, height);
 
@@ -309,6 +297,28 @@ pub(crate) fn combine_samples(
     }
 }
 
+/// What to add to each frame of a window so that all have the same sky brightness and satellites
+/// stand out from it. The target is the mean of the window, not the reference frame: the output
+/// then averages the flicker of its frames instead of repeating that of one frame. The offsets add
+/// up to zero, so errors of the measured medians cancel as well.
+pub(crate) fn sky_offsets(
+    frames: &[&LinearImage],
+    ref_idx: usize,
+    mask: Option<&SkyMask>,
+    params: &StackParams,
+) -> Vec<[f32; 3]> {
+    if !params.normalize_sky_brightness || frames.len() < 2 {
+        return vec![[0.0; 3]; frames.len()];
+    }
+    let medians: Vec<[f32; 3]> = frames.iter().map(|img| estimate_sky_median_rgb(img, mask)).collect();
+    let target: [f32; 3] = if params.match_reference {
+        medians[ref_idx]
+    } else {
+        std::array::from_fn(|c| medians.iter().map(|m| m[c]).sum::<f32>() / frames.len() as f32)
+    };
+    medians.iter().map(|m| std::array::from_fn(|c| target[c] - m[c])).collect()
+}
+
 pub(crate) fn estimate_sky_median_rgb(img: &LinearImage, mask: Option<&SkyMask>) -> [f32; 3] {
     let n_pix = img.pixel_count();
     let step = (n_pix / 8192).max(1);
@@ -361,5 +371,82 @@ mod tests {
         let got = combine_samples(&mut vals, StackMode::KappaSigma { kappa: 2.5 }, true, &mut scratch);
         assert_eq!(got, want);
         assert!((got - 0.2).abs() < 0.001, "{got}");
+    }
+
+    /// Uneven sky of about `level`, the same pattern in every frame.
+    fn sky(level: u16) -> LinearImage {
+        let mut img = LinearImage::new_zeroed(64, 48);
+        for (i, v) in img.data.iter_mut().enumerate() {
+            *v = level + (i % 7) as u16 * 10;
+        }
+        img
+    }
+
+    fn stack_all(frames: &[LinearImage], ref_idx: usize, mask: Option<&SkyMask>, params: &StackParams) -> LinearImage {
+        let refs: Vec<&LinearImage> = frames.iter().collect();
+        stack_window(&refs, &vec![StarTransform::identity(); frames.len()], ref_idx, mask, params)
+    }
+
+    #[test]
+    fn a_stack_has_the_mean_brightness_of_its_window_whatever_the_reference() {
+        let frames = [1000, 1030, 960, 1100, 1010].map(sky);
+        let want = sky(1020);
+        for mode in [StackMode::Mean, StackMode::Median, StackMode::default()] {
+            for ref_idx in 0..frames.len() {
+                let params = StackParams { mode, ..Default::default() };
+                let got = stack_all(&frames, ref_idx, None, &params);
+                let worst = got.data.iter().zip(&want.data).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(worst <= 1, "{mode:?}, reference {ref_idx}: off by {worst}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_satellite_is_rejected_although_the_frames_differ_in_brightness() {
+        let mut frames = [1000, 1400, 900, 1200, 1000].map(sky);
+        for x in 0..64 {
+            frames[1].set_rgb_f32(x, 20, [0.6; 3]);
+        }
+        let got = stack_all(&frames, 2, None, &StackParams::default());
+        let worst = got.data.iter().zip(&sky(1100).data).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 1, "off by {worst}");
+    }
+
+    /// An exposure step of one stop inside the window: the output goes from one level to the
+    /// other in even parts, in the sky and in stacked ground alike.
+    #[test]
+    fn an_exposure_step_becomes_a_ramp() {
+        let mask = SkyMask::from_horizon_line(64, 48, 24.0, 24.0, 0.0);
+        let levels = [1000, 1000, 1000, 1000, 1000, 2000, 2000, 2000, 2000, 2000];
+        let frames: Vec<LinearImage> = levels.iter().map(|l| sky(*l)).collect();
+        for (start, want) in [1000, 1200, 1400, 1600, 1800, 2000].into_iter().enumerate() {
+            let params = StackParams { mode: StackMode::Mean, ..Default::default() };
+            let got = stack_all(&frames[start..start + 5], 2, Some(&mask), &params);
+            for y in [2, 45] {
+                let v = got.data[y * 64 * 3];
+                let expect = sky(want).data[y * 64 * 3];
+                assert!(v.abs_diff(expect) <= 1, "window {start}, row {y}: {v} instead of {expect}");
+            }
+            // Outlier rejection does not take the frames after the step for satellites.
+            let got = stack_all(&frames[start..start + 5], 2, Some(&mask), &StackParams::default());
+            for x in 0..64 {
+                let i = (2 * 64 + x) * 3;
+                assert!(got.data[i].abs_diff(sky(want).data[i]) <= 1, "window {start}, column {x}");
+            }
+            // Ground of the reference frame alone keeps its own level; the sky is averaged.
+            let params = StackParams { ground_mode: GroundMode::ReferenceOnly, ..params };
+            let got = stack_all(&frames[start..start + 5], 2, Some(&mask), &params);
+            assert!(got.data[2 * 64 * 3].abs_diff(sky(want).data[2 * 64 * 3]) <= 1);
+            assert_eq!(got.data[45 * 64 * 3], frames[start + 2].data[45 * 64 * 3]);
+        }
+    }
+
+    #[test]
+    fn without_matching_every_offset_is_zero() {
+        let frames = [1000, 2000].map(sky);
+        let refs: Vec<&LinearImage> = frames.iter().collect();
+        let off = StackParams { normalize_sky_brightness: false, ..Default::default() };
+        assert_eq!(sky_offsets(&refs, 0, None, &off), vec![[0.0; 3]; 2]);
+        assert_eq!(sky_offsets(&refs[..1], 0, None, &StackParams::default()), vec![[0.0; 3]]);
     }
 }
