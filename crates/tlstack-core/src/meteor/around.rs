@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 
-use super::trail::{Line, Step, STEP};
+use super::trail::{fit, Line, Step, STEP};
 use super::{estimate_sky_median_rgb_local, luma, sample_warped_sky_bilinear};
 use crate::align::{align_stars, AlignConfig, StarTransform};
 use crate::image_buf::{LinearImage, SkyMask};
@@ -65,7 +65,7 @@ pub(crate) fn continues(around: &Around, line: Line, width_px: f32, mask: Option
         let far = (3.0 * line.length() + 100.0) * k.abs_diff(around.centre) as f32;
         !others.is_empty()
             && [line, back].iter().any(|way| {
-                let strip = Strip::new(around.frames[k], &others, mask, way, far, width_px);
+                let strip = Strip::new((around.frames[k], sky[k]), &others, mask, way, far, width_px);
                 strip.holds_a_trail(width_px)
             })
     })
@@ -79,6 +79,9 @@ const BEND: f32 = 0.02;
 const ROW: usize = 4;
 const CLEAR: f32 = 4.0;
 
+/// Share of the light of a star cluster by which it may differ between frames.
+const UNSTEADY: f32 = 0.2;
+
 /// The light of a frame above the frames around it, along the line of a trail and past its end.
 struct Strip {
     /// Along the line from the end of the trail.
@@ -91,9 +94,9 @@ struct Strip {
 
 impl Strip {
     /// Past `way.p1`, up to `far` px or the border. `others` come with the offset that gives them
-    /// the brightness of `frame`.
+    /// the brightness of the frame, which comes with that of its sky.
     fn new(
-        frame: &LinearImage,
+        (frame, sky): (&LinearImage, f32),
         others: &[(&LinearImage, Arc<StarTransform>, f32)],
         mask: Option<&SkyMask>,
         way: &Line,
@@ -114,21 +117,18 @@ impl Strip {
         if len > 0 {
             light.par_chunks_mut(len).enumerate().for_each(|(row, out)| {
                 let beside = row as f32 - half as f32;
-                let mut behind = Vec::with_capacity(others.len());
                 for (along, out) in out.iter_mut().enumerate() {
                     let x = end.0 + along as f32 * d.0 - beside * d.1;
                     let y = end.1 + along as f32 * d.1 + beside * d.0;
                     let Some(own) = sample_warped_sky_bilinear(frame, &still, x, y, mask) else { continue };
-                    behind.clear();
-                    behind.extend(others.iter().filter_map(|(img, tf, offset)| {
+                    // The brightest of the others: a moving trail is at this place in one frame only,
+                    // while a star cluster is in all of them, a little brighter, fainter or shifted.
+                    let behind = others.iter().filter_map(|(img, tf, offset)| {
                         Some(luma(sample_warped_sky_bilinear(img, tf, x, y, mask)?) + offset)
-                    }));
-                    if behind.is_empty() {
-                        continue;
+                    });
+                    if let Some(behind) = behind.reduce(f32::max) {
+                        *out = luma(own) - behind - UNSTEADY * (behind - sky).max(0.0);
                     }
-                    // The lower one of two: the other may hold the trail itself.
-                    let middle = (behind.len() - 1) / 2;
-                    *out = luma(own) - *behind.select_nth_unstable_by(middle, f32::total_cmp).1;
                 }
             });
         }
@@ -164,7 +164,14 @@ impl Strip {
                 let step = Step::measure(&light, &line, along, width_px).filter(Step::is_ridge);
                 (row, clear) = step.map_or((0, 0.0), |s| (row + 1, clear + s.clearness()));
                 if row >= ROW && clear >= CLEAR * row as f32 {
-                    return true;
+                    // A trail that only crosses the line runs in another direction.
+                    let at = |along: f32| (along, slope * along);
+                    let start = along + STEP / 2.0 - row as f32 * STEP;
+                    let part = Line { p0: at(start), p1: at(along + STEP / 2.0) };
+                    let (dx, dy) = fit(&light, &part, width_px).dir();
+                    if dy.abs() <= 2.0 * BEND * dx.abs() {
+                        return true;
+                    }
                 }
                 along += STEP;
             }
@@ -271,6 +278,32 @@ mod tests {
             _ => 0.0,
         });
         assert!(!goes_on(&seq, 2, line(500.0, 800.0)));
+    }
+
+    #[test]
+    fn a_satellite_that_crosses_the_line_is_no_continuation() {
+        let mut seq = frames(5, |k, x| if k == 2 && (300.0..600.0).contains(&x) { 30.0 * NOISE } else { 0.0 });
+        // Six degrees askew, across the line at x = 900 of the next frame.
+        for x in 750..1050 {
+            for y in 0..H {
+                let beside = (y as f32 - y_at(900.0) - 0.205 * (x as f32 - 900.0)) / 1.6;
+                let light = 80.0 * NOISE * (-0.5 * beside * beside).exp();
+                let rgb = seq[3].get_rgb_f32(x, y).map(|v| v + light);
+                seq[3].set_rgb_f32(x, y, rgb);
+            }
+        }
+        assert!(!goes_on(&seq, 2, line(300.0, 600.0)));
+    }
+
+    #[test]
+    fn a_star_cluster_on_the_line_is_no_continuation() {
+        // Never quite as bright in two frames.
+        let bright = [1.0, 1.08, 1.12];
+        let seq = frames(3, |k, x| {
+            let cluster = 60.0 * NOISE * bright[k] * (-0.5 * ((x - 700.0) / 50.0).powi(2)).exp();
+            cluster + if k == 0 && (300.0..600.0).contains(&x) { 30.0 * NOISE } else { 0.0 }
+        });
+        assert!(!goes_on(&seq, 0, line(300.0, 600.0)));
     }
 
     #[test]

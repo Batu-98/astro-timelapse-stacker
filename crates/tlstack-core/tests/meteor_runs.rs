@@ -189,9 +189,27 @@ fn a_faint_band_of_cloud_is_no_trail() {
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// Lamps on the ground, brighter than the stars, in the same place in every frame.
+fn lamps(seq: &mut SyntheticSequence) {
+    for i in 0..160u32 {
+        let (cx, cy) = (8 + (i * 97) % 624, 240 + (i * 53) % 155);
+        if (cx - 4..cx + 5).any(|x| (cy - 4..cy + 5).any(|y| seq.ground_truth_mask.get(x, y) > 0.01)) {
+            continue;
+        }
+        for img in &mut seq.frames {
+            for (x, y) in (cx - 3..cx + 4).flat_map(|x| (cy - 3..cy + 4).map(move |y| (x, y))) {
+                let d2 = (x as f32 - cx as f32).powi(2) + (y as f32 - cy as f32).powi(2);
+                let rgb = img.get_rgb_f32(x, y).map(|v| (v + 0.9 * (-0.5 * d2 / 1.4).exp()).min(1.0));
+                img.set_rgb_f32(x, y, rgb);
+            }
+        }
+    }
+}
+
 /// Two meteors, near the start and the end, and a satellite in between.
 fn busy_night() -> SyntheticSequence {
     let mut seq = night(9);
+    lamps(&mut seq);
     streak(&mut seq.frames[1], (90.0, 180.0), (260.0, 60.0), 0.5);
     streak(&mut seq.frames[7], (300.0, 40.0), (420.0, 190.0), 0.5);
     for k in 0..4 {
@@ -226,12 +244,18 @@ fn the_scan_does_not_depend_on_the_window() {
         (5, 1, sigma, full),
         (3, 3, sigma, all),
         (2, 6, mean, full),
+        // Ends long before the last frame.
+        (2, 8, mean, full),
     ] {
         let mut cfg = StackConfig { window_size, stride, edge_handling, ..base.clone() };
         cfg.stack.mode = mode;
         let name = format!("window {window_size}, step {stride}, {edge_handling:?}, {mode:?}");
         assert!(scan(&name, &cfg) == alone, "{name}: other layers");
     }
+    // The stack then uses the stars of the ground too, the scan does not.
+    let mut all_sky = base.clone();
+    all_sky.stack.ground_mode = GroundMode::AllSky;
+    assert!(scan("all sky", &all_sky) == alone, "all sky: other layers");
 }
 
 #[test]

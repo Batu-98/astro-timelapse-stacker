@@ -778,6 +778,14 @@ struct CachedFrame {
     index: usize,
     image: LinearImage,
     stars: Vec<Star>,
+    /// Stars of the sky alone, for the meteor scan, when `stars` also holds lights on the ground.
+    sky_stars: Option<Vec<Star>>,
+}
+
+impl CachedFrame {
+    fn scan_stars(&self) -> &[Star] {
+        self.sky_stars.as_ref().unwrap_or(&self.stars)
+    }
 }
 
 fn decode_and_calibrate_frame_timed(
@@ -1201,17 +1209,17 @@ pub fn process_sequence_with_masters(
             } else {
                 Vec::new()
             };
+            let scan_only = prepared_scan_mask.as_ref().filter(|m| prepared_mask.is_none() && !m.is_all_sky());
+            let sky_stars = scan_only.map(|mask| {
+                install_or_run(worker_pool.as_ref(), || detect_stars(&image, Some(mask), &cfg.star_detect))
+            });
             timings.star_detect_secs += t_sd.elapsed().as_secs_f64();
 
+            let frame = CachedFrame { index: frame_idx, image, stars, sky_stars };
             if let Some(tracker) = meteor_tracker.as_mut() {
-                tracker.record_frame_stars(frame_idx, &stars);
+                tracker.record_frame_stars(frame_idx, frame.scan_stars());
             }
-
-            ring.push_back(CachedFrame {
-                index: frame_idx,
-                image,
-                stars,
-            });
+            ring.push_back(frame);
             loaded = loaded.max(frame_idx + 1);
 
             if let (Some(tracker), Some(alignments)) = (meteor_tracker.as_mut(), &scan_alignments) {
@@ -1875,7 +1883,7 @@ fn scan_in_ring(
     };
     let between = |a: usize, b: usize| {
         let (a, b) = (near[a], near[b]);
-        alignments.get((a.index, &a.stars), (b.index, &b.stars))
+        alignments.get((a.index, a.scan_stars()), (b.index, b.scan_stars()))
     };
     let around = Around { frames: near.iter().map(|c| &c.image).collect(), centre, between: &between };
     let name = input_frames[index].file_name().and_then(|s| s.to_str()).unwrap_or("");

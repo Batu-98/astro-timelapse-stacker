@@ -172,6 +172,9 @@ fn recall(folder: (&str, &'static str), first: usize, by_peak: &mut [Recall; 4])
             row.found += 1;
             row.meteor += usize::from(class == TrailClass::Meteor);
             row.length.push(to - from);
+        } else {
+            let length = (p1.0 - p0.0).hypot(p1.1 - p0.1);
+            println!("{}: missed: peak {}, {length:.0} px at {p0:.0?}", folder.0, PEAKS[peak]);
         }
     }
     let others = middle
@@ -192,12 +195,21 @@ fn recall_of_drawn_streaks() {
     for (peak, row) in PEAKS.iter().zip(&mut by_peak) {
         println!("{peak:4} | {}/{} | {} | {:.2}", row.found, row.drawn, row.meteor, median(&mut row.length));
     }
+    if by_peak.iter().any(|row| row.drawn != 12) {
+        return;
+    }
+    // Not fewer than v0.7.1 found, whole, and with the right label.
+    for (row, (found, length)) in by_peak.iter_mut().zip([(0, 0.0), (3, 0.75), (9, 0.9), (11, 0.9)]) {
+        assert!(row.found >= found && median(&mut row.length) >= length);
+        assert!(10 * row.meteor >= 9 * row.found);
+    }
 }
 
 /// Photo, middle of the trail in it, and what it shows.
 type Known = (usize, Point, &'static str);
 
-/// Scan `first..=last` and print the trails of the photos in `known`.
+/// Scans `first..=last` and prints the trails of the photos in `known`. In those photos every meteor
+/// must be found, clouds must not, and nothing else may be called a meteor.
 fn show(sequence: &Sequence, mask: &SkyMask, first: usize, last: usize, known: &[Known]) {
     let frames = sequence.frames(first, last);
     let trails = scan_frames(&frames, Some(mask), MeteorSensitivity::Medium);
@@ -206,14 +218,18 @@ fn show(sequence: &Sequence, mask: &SkyMask, first: usize, last: usize, known: &
     for photo in photos {
         for t in trails.iter().filter(|t| first + t.frame == photo) {
             let name = known.iter().filter(|k| k.0 == photo).find(|k| on_trail(t, k.1)).map_or("other", |k| k.2);
+            assert!(name == "meteor" || t.class != TrailClass::Meteor, "{photo:04}: {name} called a meteor: {t:?}");
             println!(
                 "{}{photo:04} {name:9} {:?} ({:.0}, {:.0})-({:.0}, {:.0}) width {:.1}",
                 sequence.prefix, t.class, t.p0.0, t.p0.1, t.p1.0, t.p1.1, t.width_px
             );
         }
         for k in known.iter().filter(|k| k.0 == photo) {
-            if !trails.iter().any(|t| first + t.frame == photo && on_trail(t, k.1)) {
-                println!("{}{photo:04} {:9} not found at {:?}", sequence.prefix, k.2, k.1);
+            let found = trails.iter().find(|t| first + t.frame == photo && on_trail(t, k.1)).map(|t| t.class);
+            match k.2 {
+                "meteor" => assert_eq!(found, Some(TrailClass::Meteor), "{photo:04} at {:?}", k.1),
+                "cloud" => assert_eq!(found, None, "{photo:04} at {:?}", k.1),
+                _ => {}
             }
         }
     }
@@ -244,7 +260,11 @@ fn known_clouds_of_tl02() {
     let mask = tl02.mask(&tl02.frames(5271, 5271)[0]);
     show(&tl02, &mask, 5275, 5277, &[(5275, (4256.0, 3422.0), "cloud")]);
     show(&tl02, &mask, 5287, 5289, &[(5289, (3563.0, 3467.0), "cloud"), (5289, (3262.0, 3686.0), "cloud")]);
-    show(&tl02, &mask, 5602, 5604, &[(5604, (3287.0, 3521.0), "cloud")]);
+    show(&tl02, &mask, 5602, 5604, &[
+        (5604, (3287.0, 3521.0), "cloud"),
+        (5604, (797.0, 1697.0), "meteor"),
+        (5604, (2893.0, 2953.0), "meteor"),
+    ]);
     show(&tl02, &mask, 5870, 5872, &[(5870, (3783.0, 3256.0), "cloud")]);
     show(&tl02, &mask, 5882, 5884, &[(5884, (3922.0, 3383.0), "cloud"), (5884, (4478.0, 3395.0), "cloud")]);
 }
@@ -260,4 +280,23 @@ fn known_satellite_of_tl01() {
     ];
     let mask = tl01.mask(&tl01.frames(6, 6)[0]);
     show(&tl01, &mask, 7, 14, &satellite);
+}
+
+/// Prints every trail of a range of photos, to look at them: `TLSTACK_SURVEY=TL02:5271-5295`.
+#[test]
+#[ignore = "needs the local photos"]
+fn survey() {
+    let Ok(range) = std::env::var("TLSTACK_SURVEY") else { return };
+    let (folder, photos) = range.split_once(':').expect("folder:first-last");
+    let (first, last) = photos.split_once('-').expect("first-last");
+    let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+    let Some(sequence) = Sequence::open(if folder == TL01.0 { TL01 } else { TL02 }) else { return };
+    let frames = sequence.frames(first, last);
+    let mask = sequence.mask(&frames[0]);
+    for t in scan_frames(&frames, Some(&mask), MeteorSensitivity::Medium) {
+        println!(
+            "SURVEY {}{:04} {:?} {:.0} {:.0} {:.0} {:.0} {:.1}",
+            sequence.prefix, first + t.frame, t.class, t.p0.0, t.p0.1, t.p1.0, t.p1.1, t.width_px
+        );
+    }
 }

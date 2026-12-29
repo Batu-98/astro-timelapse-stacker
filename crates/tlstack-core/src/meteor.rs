@@ -751,7 +751,7 @@ fn compute_residual_map(
                             continue;
                         }
                         if let Some(m) = mask {
-                            if m.alpha[r_cur + x] < 0.55 {
+                            if m.alpha[r_cur + x] < 0.9 {
                                 continue;
                             }
                         }

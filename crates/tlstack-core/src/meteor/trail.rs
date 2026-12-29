@@ -81,6 +81,10 @@ impl Step {
             .flat_map(|i| [-1.0, 1.0].map(|sign| sign * (first + 4.0 * i as f32)))
             .filter_map(|b| strip(light, line, along, b, half).map(|s| s.median))
             .collect();
+        // Too few to know the noise.
+        if near.len() < 6 {
+            return None;
+        }
         let middle = median(&mut near)?;
         near.iter_mut().for_each(|v| *v = (*v - middle).abs());
         Some(Step { centre, sides, noise: 1.4826 * median(&mut near)? })
@@ -145,6 +149,9 @@ pub(crate) fn extend(light: &Sample, line: Line, width_px: f32) -> Line {
     let (from, to) = walk(light, &line, width_px);
     let whole = Line { p0: line.at(from, 0.0), p1: line.at(to, 0.0) };
     let fitted = fit(light, &whole, width_px);
+    // A few steps at one end say nothing about the other.
+    let shift = |a: Point, b: Point| (a.0 - b.0).hypot(a.1 - b.1);
+    let fitted = if shift(fitted.p0, whole.p0).max(shift(fitted.p1, whole.p1)) <= 2.0 * DRIFT { fitted } else { whole };
     // From the part that was found, now on the better line.
     let start = Line { p0: fitted.at(-from, 0.0), p1: fitted.at(-from + line.length(), 0.0) };
     let (from, to) = walk(light, &start, width_px);
@@ -172,7 +179,7 @@ fn walk(light: &Sample, line: &Line, width_px: f32) -> (f32, f32) {
 }
 
 /// The line through the brightest points across its steps.
-fn fit(light: &Sample, line: &Line, width_px: f32) -> Line {
+pub(crate) fn fit(light: &Sample, line: &Line, width_px: f32) -> Line {
     let half = (width_px / 2.0).max(1.5);
     let mut points = Vec::new();
     for along in middles(line) {
@@ -300,6 +307,25 @@ mod tests {
         assert!(whole.length() >= 480.0, "{whole:?}");
         assert!(whole.p0.0 >= 168.0 && whole.p1.0 <= 832.0, "{whole:?}");
         assert!((whole.p0.1 - 100.0).abs() < 1.5 && (whole.p1.1 - 100.0).abs() < 1.5, "{whole:?}");
+    }
+
+    #[test]
+    fn a_narrow_piece_of_sky_is_not_measured() {
+        // Noise needs more than a strip or two beside the line.
+        let sky = Sky::new(|_, _| 0.0);
+        let narrow = |x: f32, y: f32| sky.sample(x, y).filter(|_| (95.0..=114.0).contains(&y));
+        assert!(Step::measure(&narrow, &line(200.0, 400.0), 100.0, 2.5).is_none());
+    }
+
+    #[test]
+    fn pieces_at_one_end_do_not_swing_the_other() {
+        // Bright pieces in a row that lie askew, on a line of 600 px.
+        let light = |x: f32, y: f32| {
+            let beside = y - 100.0 - 0.07 * (x - 240.0);
+            Some(if (200.0..280.0).contains(&x) { 30.0 * (-0.5 * (beside / 1.2).powi(2)).exp() } else { 0.0 })
+        };
+        let whole = extend(&light, line(200.0, 800.0), 2.5);
+        assert!((whole.p1.1 - 100.0).abs() < 4.0, "{whole:?}");
     }
 
     #[test]
