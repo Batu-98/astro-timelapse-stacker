@@ -1408,7 +1408,7 @@ pub fn process_sequence_with_masters(
                                 &neighbor_pairs,
                                 prepared_scan_mask.as_ref(),
                             );
-                            tracker.scan_frame(
+                            tracker.scan_against(
                                 ref_frame.index,
                                 &cur_name,
                                 &ref_frame.image,
@@ -1447,7 +1447,7 @@ pub fn process_sequence_with_masters(
                         let t_md = Instant::now();
                         if aligned_imgs.len() >= 3 && !matches!(cfg.stack.mode, StackMode::Mean) {
                             install_or_run(worker_pool.as_ref(), || {
-                                tracker.scan_frame(
+                                tracker.scan_against(
                                     ref_frame.index,
                                     &cur_name,
                                     &ref_frame.image,
@@ -1469,7 +1469,7 @@ pub fn process_sequence_with_masters(
                                     &neighbor_pairs,
                                     prepared_scan_mask.as_ref(),
                                 );
-                                tracker.scan_frame(
+                                tracker.scan_against(
                                     ref_frame.index,
                                     &cur_name,
                                     &ref_frame.image,
@@ -2058,7 +2058,7 @@ fn scan_frame_using_ring(
         .to_string();
     install_or_run(pool, || {
         let clean_bg = build_clean_neighbor_bg(&target.image, &pairs, prepared_mask);
-        tracker.scan_frame(target.index, &frame_name, &target.image, &clean_bg, prepared_mask);
+        tracker.scan_against(target.index, &frame_name, &target.image, &clean_bg, prepared_mask);
     });
     scanned[target.index] = true;
 }

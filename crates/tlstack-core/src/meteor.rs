@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 
+pub(crate) mod around;
 mod trail;
+use around::{continues, Alignments, Around, SCAN_REACH};
 use trail::{extend, follows_the_ground, joined, peak, ridge_share, Line};
 
 /// Detection sensitivity preset controlling SNR hysteresis and minimum streak length.
@@ -84,22 +86,21 @@ pub fn scan_frames(
     };
     let (w, h) = (first.width, first.height);
     let align = AlignConfig::default();
+    let alignments = Alignments::new(align, (w, h));
     let stars: Vec<Vec<Star>> =
         frames.iter().map(|f| detect_stars(f, sky_mask, &StarDetectConfig::default())).collect();
     let cfg = MeteorExportConfig { output_path: PathBuf::new(), sensitivity, coord_mode: MeteorCoordMode::Original };
     let mut tracker = MeteorTracker::new(cfg, align, w, h, OutputGamma::Linear, 0.0);
-    for (i, frame) in frames.iter().enumerate() {
-        let near = (i.saturating_sub(2)..(i + 3).min(frames.len())).filter(|&k| k != i);
-        let transforms: Vec<(usize, StarTransform)> =
-            near.filter_map(|k| Some((k, align_stars(&stars[i], &stars[k], w, h, &align).ok()?))).collect();
-        if transforms.is_empty() {
-            continue;
-        }
-        let neighbors: Vec<_> = transforms.iter().map(|(k, tf)| (&frames[*k], tf)).collect();
-        let clean_bg = build_clean_neighbor_bg(frame, &neighbors, sky_mask);
-        tracker.scan_frame(i, "", frame, &clean_bg, sky_mask);
+    for i in 0..frames.len() {
+        let first = i.saturating_sub(SCAN_REACH);
+        let near = &frames[first..(i + SCAN_REACH + 1).min(frames.len())];
+        let between = |a: usize, b: usize| {
+            let (a, b) = (first + a, first + b);
+            alignments.get((a, &stars[a]), (b, &stars[b]))
+        };
+        let around = Around { frames: near.iter().collect(), centre: i - first, between: &between };
+        tracker.scan_frame(i, "", &around, sky_mask);
     }
-    classify_temporal_persistence(&mut tracker.trails, w, h);
     tracker
         .trails
         .iter()
@@ -228,8 +229,8 @@ pub fn build_clean_neighbor_bg(
                         if let Some(rgb) = sample_warped_sky_bilinear(
                             neighbors[k].0,
                             neighbors[k].1,
-                            x,
-                            y,
+                            x as f32,
+                            y as f32,
                             effective_mask,
                         ) {
                             let off = offsets[k];
@@ -268,11 +269,11 @@ pub fn build_clean_neighbor_bg(
 fn sample_warped_sky_bilinear(
     src: &LinearImage,
     transform: &StarTransform,
-    x_ref: u32,
-    y_ref: u32,
+    x_ref: f32,
+    y_ref: f32,
     sky_mask: Option<&SkyMask>,
 ) -> Option<[f32; 3]> {
-    let (sx, sy) = transform.map_point(x_ref as f32, y_ref as f32);
+    let (sx, sy) = transform.map_point(x_ref, y_ref);
     let w = src.width as i32;
     let h = src.height as i32;
     if sx < 0.0 || sy < 0.0 || sx > (w - 1) as f32 || sy > (h - 1) as f32 {
@@ -419,9 +420,38 @@ impl MeteorTracker {
         }
     }
 
+    /// Scans the middle frame of `around` against the others.
+    pub(crate) fn scan_frame(&mut self, frame_idx: usize, frame_name: &str, around: &Around, sky_mask: Option<&SkyMask>) {
+        let to: Vec<_> = (0..around.frames.len())
+            .filter(|&k| k != around.centre)
+            .filter_map(|k| Some((around.frames[k], (around.between)(around.centre, k)?)))
+            .collect();
+        if to.is_empty() {
+            return;
+        }
+        let neighbors: Vec<_> = to.iter().map(|(img, tf)| (*img, &**tf)).collect();
+        let frame = around.frames[around.centre];
+        let clean_bg = build_clean_neighbor_bg(frame, &neighbors, sky_mask);
+        let first = self.trails.len();
+        self.scan_against(frame_idx, frame_name, frame, &clean_bg, sky_mask);
+        let mask = sky_mask.filter(|m| !m.is_all_sky());
+        for trail in &mut self.trails[first..] {
+            let line = Line { p0: trail.p0, p1: trail.p1 };
+            trail.class = if trail.has_strobe {
+                TrailClass::PossiblePlane
+            } else if !continues(around, line, trail.width_px, mask) {
+                TrailClass::Meteor
+            } else if trail.width_px > 9.0 {
+                TrailClass::PossiblePlane
+            } else {
+                TrailClass::PossibleSatellite
+            };
+        }
+    }
+
     /// Scan a single frame against its star-aligned clean sky background (`clean_bg`),
     /// extracting cropped linear RGBA patches only if linear trails are detected.
-    pub fn scan_frame(
+    pub fn scan_against(
         &mut self,
         frame_idx: usize,
         frame_name: &str,
@@ -785,6 +815,10 @@ struct TrailCandidate {
     touches_border: bool,
 }
 
+fn luma(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
 /// Luminance of `frame` above the clean background, between the pixels; `None` outside the frame or
 /// the sky.
 fn light_above(
@@ -803,7 +837,6 @@ fn light_above(
         return None;
     }
     let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     let at = |x, y| luma(frame.get_rgb_f32(x, y)) - luma(clean_bg.get_rgb_f32(x, y));
     let row = |y| at(x0, y) * (1.0 - fx) + at(x0 + 1, y) * fx;
     Some(row(y0) * (1.0 - fy) + row(y0 + 1) * fy + luma(res.rgb_offset))

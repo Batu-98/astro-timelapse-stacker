@@ -49,14 +49,14 @@ pub(crate) fn peak(light: &Sample, line: Line, width_px: f32) -> f32 {
 }
 
 /// Length of the pieces a line is measured in.
-const STEP: f32 = 16.0;
+pub(crate) const STEP: f32 = 16.0;
 /// Steps without a trail that do not end it.
 const GAP: usize = 2;
 /// How far from the line the trail may be found when the line is fitted again.
 const DRIFT: f32 = 3.0;
 
 /// One piece of a line.
-struct Step {
+pub(crate) struct Step {
     centre: f32,
     /// The darker and the brighter side.
     sides: (f32, f32),
@@ -65,7 +65,7 @@ struct Step {
 
 impl Step {
     /// Measures the piece around `along`; `None` when it leaves the sky.
-    fn measure(light: &Sample, line: &Line, along: f32, width_px: f32) -> Option<Step> {
+    pub(crate) fn measure(light: &Sample, line: &Line, along: f32, width_px: f32) -> Option<Step> {
         let half = (width_px / 2.0).max(1.5);
         let centre = strip(light, line, along, 0.0, half).filter(|s| s.whole)?.median;
         let beside = 1.5 * width_px + 3.0;
@@ -86,8 +86,13 @@ impl Step {
         Some(Step { centre, sides, noise: 1.4826 * median(&mut near)? })
     }
 
-    fn is_ridge(&self) -> bool {
-        self.centre > self.sides.1 + 2.0 * self.noise
+    pub(crate) fn is_ridge(&self) -> bool {
+        self.clearness() > 2.0
+    }
+
+    /// How far it stands out from both sides, in units of the noise.
+    pub(crate) fn clearness(&self) -> f32 {
+        (self.centre - self.sides.1) / self.noise.max(1e-7)
     }
 
     fn above_lower_side(&self) -> bool {
