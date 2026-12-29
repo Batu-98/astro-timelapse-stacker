@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use tlstack_core::image_buf::{LinearImage, SkyMask};
 use tlstack_core::io::{save_image, InputColorSpace, OutputFormat, OutputGamma};
 use tlstack_core::meteor::{scan_frames, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
-use tlstack_core::pipeline::{process_sequence, RunReport, StackConfig};
-use tlstack_core::stack::GroundMode;
+use tlstack_core::pipeline::{process_sequence, EdgeHandling, RunReport, StackConfig};
+use tlstack_core::stack::{GroundMode, StackMode};
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig, SyntheticSequence};
 
 /// A folder that is removed again.
@@ -187,4 +187,67 @@ fn a_faint_band_of_cloud_is_no_trail() {
     cloud(&mut seq.frames[4], 6.0, 1.0, 0.25);
     let found = scan_frames(&seq.frames, Some(&seq.ground_truth_mask), MeteorSensitivity::Medium);
     assert!(found.is_empty(), "{found:?}");
+}
+
+/// Two meteors, near the start and the end, and a satellite in between.
+fn busy_night() -> SyntheticSequence {
+    let mut seq = night(9);
+    streak(&mut seq.frames[1], (90.0, 180.0), (260.0, 60.0), 0.5);
+    streak(&mut seq.frames[7], (300.0, 40.0), (420.0, 190.0), 0.5);
+    for k in 0..4 {
+        let x = 40.0 + 145.0 * k as f32;
+        streak(&mut seq.frames[2 + k], (x, 20.0 + 0.15 * x), (x + 135.0, 20.0 + 0.15 * (x + 135.0)), 0.4);
+    }
+    seq
+}
+
+#[test]
+fn the_scan_does_not_depend_on_the_window() {
+    let folder = Folder::new("scan_windows");
+    let seq = busy_night();
+    let paths = folder.save(&seq.frames);
+    let base = settings(&folder);
+    let layers = &base.meteor_export.as_ref().unwrap().output_path;
+    let scan = |name: &str, cfg: &StackConfig| {
+        let _ = std::fs::remove_file(layers);
+        let report = run(&paths, &folder.0.join("out"), Some(&seq.ground_truth_mask), cfg);
+        let found = report.meteor_report.expect("scanned");
+        let counts = (found.scanned_frames, found.meteor_count, found.satellite_count + found.plane_count);
+        assert_eq!(counts, (9, 2, 4), "{name}");
+        std::fs::read(layers).expect("layers written")
+    };
+    let alone = scan("scan alone", &StackConfig { write_sequence: false, ..base.clone() });
+    let (mean, sigma) = (StackMode::Mean, StackMode::default());
+    let (full, all) = (EdgeHandling::FullWindowsOnly, EdgeHandling::KeepFrameCount);
+    for (window_size, stride, mode, edge_handling) in [
+        (1, 1, mean, all),
+        (3, 1, sigma, all),
+        (3, 1, mean, full),
+        (5, 1, sigma, full),
+        (3, 3, sigma, all),
+        (2, 6, mean, full),
+    ] {
+        let mut cfg = StackConfig { window_size, stride, edge_handling, ..base.clone() };
+        cfg.stack.mode = mode;
+        let name = format!("window {window_size}, step {stride}, {edge_handling:?}, {mode:?}");
+        assert!(scan(&name, &cfg) == alone, "{name}: other layers");
+    }
+}
+
+#[test]
+fn the_scan_does_not_change_the_stack() {
+    let folder = Folder::new("scan_same_stack");
+    let seq = busy_night();
+    let paths = folder.save(&seq.frames);
+    for (window_size, stride) in [(5, 1), (3, 3), (2, 6)] {
+        let mut cfg = StackConfig { window_size, stride, edge_handling: EdgeHandling::KeepFrameCount, ..settings(&folder) };
+        let mask = Some(&seq.ground_truth_mask);
+        let with_scan = run(&paths, &folder.0.join("scan"), mask, &cfg);
+        cfg.meteor_export = None;
+        let plain = run(&paths, &folder.0.join("plain"), mask, &cfg);
+        assert_eq!(with_scan.output_paths.len(), plain.output_paths.len());
+        for (a, b) in with_scan.output_paths.iter().zip(&plain.output_paths) {
+            assert!(std::fs::read(a).unwrap() == std::fs::read(b).unwrap(), "{} differs", a.display());
+        }
+    }
 }
