@@ -57,9 +57,17 @@ pub(crate) fn drag_radial(mask: &mut RadialMask, handle: LayerHandle, p: (f32, f
 
 impl TlStackApp {
     /// Draw and edit the selected mask layer on the image. `resp` is the canvas response,
-    /// `img_rect` where the image is drawn; `busy` is true while the pointer is doing
+    /// `img_rect` where the whole frame is (or would be, with a crop) and `view_rect` the part of
+    /// it that is shown; `busy` is true while the pointer is doing
     /// something else (panning, moving the split).
-    pub(crate) fn layer_canvas(&mut self, ui: &egui::Ui, resp: &egui::Response, img_rect: egui::Rect, busy: bool) {
+    pub(crate) fn layer_canvas(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        img_rect: egui::Rect,
+        view_rect: egui::Rect,
+        busy: bool,
+    ) {
         if self.open_section != Some(Section::Develop) || !self.cfg.masks.enabled {
             return;
         }
@@ -88,7 +96,7 @@ impl TlStackApp {
         if self.show_layer_overlay {
             if let Some(tex) = self.layer_overlay_texture(ui.ctx(), idx, sensor) {
                 let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-                painter.image(tex, img_rect, uv, egui::Color32::WHITE);
+                painter.with_clip_rect(view_rect.intersect(ui.clip_rect())).image(tex, img_rect, uv, egui::Color32::WHITE);
             }
         }
 
@@ -147,10 +155,12 @@ impl TlStackApp {
                         self.push_layers_undo();
                     }
                     if let (true, Some(ptr)) = (resp.clicked() || resp.dragged(), pointer) {
-                        let p = to_sensor(ptr);
+                        // Beside a cropped picture its edge counts, never a part that the crop hides.
+                        let shown = |pos: egui::Pos2| if view_rect == img_rect { pos } else { view_rect.clamp(pos) };
+                        let p = to_sensor(shown(ptr));
                         // A drag is reported a little after the press: start where it began.
                         let press = painter.ctx().input(|i| i.pointer.press_origin()).filter(|_| resp.drag_started());
-                        let from = self.layer_stroke_last.or(press.map(to_sensor)).unwrap_or(p);
+                        let from = self.layer_stroke_last.or(press.map(|p| to_sensor(shown(p)))).unwrap_or(p);
                         let (radius, flow, erase) = (self.layer_brush_radius, self.layer_brush_flow, self.layer_brush_erase);
                         if let MaskShape::Brush(brush) = &mut self.cfg.masks.layers[idx].shape {
                             if from == p {
@@ -291,7 +301,7 @@ mod tests {
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
                     let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                    app.layer_canvas(ui, &resp, rect, false);
+                    app.layer_canvas(ui, &resp, rect, rect, false);
                 });
             });
         }

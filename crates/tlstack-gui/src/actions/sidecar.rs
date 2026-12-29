@@ -166,6 +166,7 @@ impl TlStackApp {
             develop: self.cfg.develop.clone(),
             keyframes: self.cfg.keyframes.clone(),
             masks: self.cfg.masks.clone(),
+            crop: self.cfg.crop,
         }
     }
 
@@ -187,12 +188,15 @@ impl TlStackApp {
         if new_folder {
             self.reset_undo = None;
         }
+        // The crop that Esc would bring back belongs to what was open before.
+        self.finish_crop();
         match Sidecar::load_for_dir(dir) {
             Ok(Some(side)) => {
                 if new_folder || side != self.sidecar_baseline {
                     self.cfg.develop = side.develop.clone();
                     self.cfg.keyframes = side.keyframes.clone();
                     self.cfg.masks = side.masks.clone();
+                    self.cfg.crop = side.crop;
                     self.reset_layer_session();
                     self.notify(
                         ToastKind::Info,
@@ -207,18 +211,20 @@ impl TlStackApp {
             }
             Ok(None) => {
                 if new_folder {
-                    // Keyframes and mask layers belong to the sequence that was open before.
+                    // Keyframes, mask layers and the crop belong to the sequence that was open before.
                     self.cfg.keyframes.keyframes.clear();
                     self.cfg.masks.layers.clear();
+                    self.cfg.crop = Crop::default();
                     self.reset_layer_session();
                     self.sidecar_baseline = self.current_sidecar();
                 }
             }
             Err(e) => {
                 if new_folder {
-                    // Never carry another sequence's keyframes or layers over an unreadable sidecar.
+                    // Never carry another sequence's keyframes, layers or crop over an unreadable sidecar.
                     self.cfg.keyframes.keyframes.clear();
                     self.cfg.masks.layers.clear();
+                    self.cfg.crop = Crop::default();
                     self.reset_layer_session();
                     self.sidecar_baseline = self.current_sidecar();
                 }

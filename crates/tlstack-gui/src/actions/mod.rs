@@ -20,11 +20,10 @@ use crate::prelude::*;
 
 impl TlStackApp {
     pub(crate) fn current_fit_img_scale(&self, ctx: &egui::Context) -> Option<f32> {
-        let img = self.current_image.as_ref()?;
+        let (ow, oh) = self.shown_dimensions()?;
         if self.last_viewport_size.x <= 1.0 || self.last_viewport_size.y <= 1.0 {
             return None;
         }
-        let (ow, oh) = self.cfg.orientation.output_dimensions(img.width, img.height);
         let ppp = ctx.pixels_per_point();
         let sx = (self.last_viewport_size.x * ppp) / (ow.max(1) as f32);
         let sy = (self.last_viewport_size.y * ppp) / (oh.max(1) as f32);
@@ -37,6 +36,7 @@ impl TlStackApp {
         // Keyframes are per sequence and not part of a preset: hand them to the run directly.
         cfg.keyframes = self.cfg.keyframes.clone();
         cfg.masks = self.cfg.masks.clone();
+        cfg.crop = self.cfg.crop;
         cfg.plate_solve = self.star_color_solve_config();
         cfg.rc_astro_exe = self.rc_astro_program();
         cfg.ffmpeg_exe = self.ffmpeg_path.clone();
@@ -105,6 +105,7 @@ impl TlStackApp {
         let keep_develop = self.cfg.develop.clone();
         let keep_keyframes = self.cfg.keyframes.clone();
         let keep_masks = self.cfg.masks.clone();
+        let keep_crop = self.cfg.crop;
         let input_color_before = self.cfg.input_color;
         self.selected_preset_name = if p.name.trim().is_empty() {
             "Custom".to_string()
@@ -118,6 +119,7 @@ impl TlStackApp {
         self.cfg.develop = keep_develop;
         self.cfg.keyframes = keep_keyframes;
         self.cfg.masks = keep_masks;
+        self.cfg.crop = keep_crop;
         if self.cfg.input_color != input_color_before {
             self.after_input_color_change();
         }
@@ -370,6 +372,9 @@ impl TlStackApp {
             guard.pending = None;
         }
         self.reset_undo = None;
+        self.crop_before = None;
+        self.crop_drag = None;
+        self.cfg.crop = Crop::default();
         self.input_dir = None;
         self.input_frames.clear();
         self.frame_enabled.clear();

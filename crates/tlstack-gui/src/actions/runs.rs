@@ -637,6 +637,7 @@ impl TlStackApp {
                             cfg.develop = side.develop;
                             cfg.keyframes = side.keyframes;
                             cfg.masks = side.masks;
+                            cfg.crop = side.crop;
                         }
                         Ok(None) => {}
                         Err(e) => self.notify(

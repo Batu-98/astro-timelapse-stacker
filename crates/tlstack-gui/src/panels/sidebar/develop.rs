@@ -44,6 +44,8 @@ impl TlStackApp {
             return;
         }
 
+        self.crop_block(ui);
+
         let channel = &mut self.curve_channel;
         let d = &mut self.cfg.develop;
         ui.add_enabled_ui(d.enabled, |ui| {
@@ -216,7 +218,7 @@ impl TlStackApp {
             if ui
                 .add_enabled(has_dir, egui::Button::new(crate::ui::icons::label(ph::FLOPPY_DISK, "Save sidecar")))
                 .on_hover_text(format!(
-                    "Write these adjustments, curves, keyframes and mask layers to {SIDECAR_FILE_NAME} in the photo folder. The photos themselves are never changed; the file is loaded automatically next time"
+                    "Write these adjustments, curves, keyframes, crop and mask layers to {SIDECAR_FILE_NAME} in the photo folder. The photos themselves are never changed; the file is loaded automatically next time"
                 ))
                 .clicked()
             {

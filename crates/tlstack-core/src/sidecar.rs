@@ -7,6 +7,7 @@
 //!   (`crs:Temperature`, `crs:Tint`, `crs:Exposure2012`, `crs:ToneCurvePV2012*`) are imported.
 //!   Nothing in this module ever opens an `.xmp` for writing.
 
+use crate::crop::{parse_ratio, Crop, CropRatio, CropRect};
 use crate::develop::{hermite, monotone_tangents, CurvePoints, DevelopConfig};
 use crate::error::{Result, TlError};
 use crate::io::is_supported_image_path;
@@ -31,6 +32,7 @@ pub struct Sidecar {
     pub develop: DevelopConfig,
     pub keyframes: KeyframeConfig,
     pub masks: MaskStack,
+    pub crop: Crop,
 }
 
 fn xml_err(context: &str, e: impl std::fmt::Display) -> TlError {
@@ -167,6 +169,22 @@ impl Sidecar {
         }
         w.write_event(Event::End(BytesEnd::new("keyframes"))).map_err(werr)?;
 
+        if self.crop != Crop::default() {
+            let mut crop = BytesStart::new("crop");
+            if let Some(r) = self.crop.rect {
+                for (name, value) in [("x", r.x), ("y", r.y), ("width", r.w), ("height", r.h)] {
+                    crop.push_attribute((name, value.to_string().as_str()));
+                }
+            }
+            let ratio = match self.crop.ratio {
+                CropRatio::Free => "free".to_string(),
+                CropRatio::Original => "original".to_string(),
+                CropRatio::Fixed(w, h) => format!("{w}:{h}"),
+            };
+            crop.push_attribute(("ratio", ratio.as_str()));
+            w.write_event(Event::Empty(crop)).map_err(werr)?;
+        }
+
         let flag = |on: bool| if on { "true" } else { "false" };
         let mut masks = BytesStart::new("masks");
         masks.push_attribute(("enabled", flag(self.masks.enabled)));
@@ -267,6 +285,16 @@ impl Sidecar {
                     {
                         points.push([x, y]);
                     }
+                }
+                b"crop" => {
+                    let side = |name: &str| num(name, f32::NAN);
+                    let rect = CropRect { x: side("x"), y: side("y"), w: side("width"), h: side("height") };
+                    let ratio = match get("ratio") {
+                        Some("original") => CropRatio::Original,
+                        Some(text) => parse_ratio(text).map_or(CropRatio::Free, |(w, h)| CropRatio::Fixed(w, h)),
+                        None => CropRatio::Free,
+                    };
+                    st.out.crop = Crop { rect: rect.sanitized(), ratio };
                 }
                 b"masks" => st.out.masks.enabled = get("enabled") != Some("false"),
                 b"layer" => {
@@ -808,6 +836,7 @@ mod tests {
     fn sample() -> Sidecar {
         Sidecar {
             masks: sample_masks(),
+            crop: Crop::default(),
             develop: DevelopConfig {
                 enabled: true,
                 temperature: 12.5,
@@ -895,6 +924,28 @@ mod tests {
         masks.layers[2].feather = 80.0;
         masks.layers[3].enabled = false;
         masks
+    }
+
+    #[test]
+    fn the_crop_survives_a_round_trip_and_damage() {
+        let rect = CropRect { x: 0.1, y: 0.2, w: 0.5, h: 0.4 };
+        for crop in [
+            Crop { rect: Some(rect), ratio: CropRatio::Fixed(16, 9) },
+            Crop { rect: Some(rect), ratio: CropRatio::Original },
+            Crop { rect: None, ratio: CropRatio::Fixed(4, 5) },
+        ] {
+            let side = Sidecar { crop, ..Default::default() };
+            assert_eq!(Sidecar::from_xml_str(&side.to_xml_string().unwrap()).unwrap(), side);
+        }
+        assert!(!Sidecar::default().to_xml_string().unwrap().contains("<crop"));
+
+        let read = |a: &str| Sidecar::from_xml_str(&format!("<tlstack version=\"1\"><crop {a}/></tlstack>")).unwrap().crop;
+        assert_eq!(read(r#"x="NaN" y="0" width="1" height="1""#).rect, None);
+        assert_eq!(read(r#"x="0.1" y="0" width="0.5""#).rect, None);
+        assert_eq!(
+            read(r#"x="0.5" y="0" width="0.9" height="1" ratio="7:0""#),
+            Crop { rect: Some(CropRect { x: 0.5, y: 0.0, w: 0.5, h: 1.0 }), ratio: CropRatio::Free }
+        );
     }
 
     #[test]

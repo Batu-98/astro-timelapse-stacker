@@ -9,6 +9,7 @@ pub mod catalog_download;
 pub mod compute;
 pub mod demosaic;
 pub mod error;
+pub mod crop;
 pub mod dehaze;
 pub mod develop;
 pub mod exif;
@@ -62,6 +63,7 @@ pub use gpu::{
     set_force_gpu_failure_for_test, stack_window_with_compute, with_forced_gpu_failure_for_test,
     ComputeRunInfo, GpuDeviceInfo, AUTO_GPU_MIN_PIXELS,
 };
+pub use crop::{parse_ratio, Crop, CropRatio, CropRect, PxRect, MIN_CROP_PX};
 pub use dehaze::apply_dehaze;
 pub use develop::{
     apply_develop, build_luts, CurvePoints, DetailBase, DetailNeeds, DevelopConfig, ToneCurves,

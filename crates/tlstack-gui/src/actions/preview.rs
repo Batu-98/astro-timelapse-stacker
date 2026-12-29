@@ -21,17 +21,19 @@ impl TlStackApp {
         self.mask_tex_dirty = true;
     }
 
-    /// Long side in pixels of the preview on screen and of the photo itself.
+    /// Long side in pixels of the preview on screen and of the same part of the photo.
     pub(crate) fn preview_resolution(&self) -> Option<(u32, u32)> {
         let [w, h] = self.orig_tex.as_ref()?.size();
-        let img = self.current_image.as_ref()?;
-        Some((w.max(h) as u32, img.width.max(img.height)))
+        let (sw, sh) = self.shown_dimensions()?;
+        Some((w.max(h) as u32, sw.max(sh)))
     }
 
     /// Long side the preview needs so that the screen shows no enlarged pixels, in steps of 10% of
     /// the photo. `None` when the fast reduced preview is enough.
     fn resolution_for_zoom(&self, ctx: &egui::Context) -> Option<u32> {
-        let (_, full) = self.preview_resolution()?;
+        self.orig_tex.as_ref()?;
+        // Of the whole photo, also with a crop: the limit applies before the crop.
+        let full = self.current_image.as_ref().map(|i| i.width.max(i.height))?;
         let on_screen = self.current_fit_img_scale(ctx)? * self.zoom * full as f32;
         if on_screen <= self.compute.effective_proxy_max_dim().min(full) as f32 * 1.02 {
             return None;
@@ -344,8 +346,7 @@ impl TlStackApp {
         max_tex_side: u32,
         wm_loaded: Option<&LoadedWatermark>,
     ) -> (u32, u32, Vec<u8>) {
-        let wm_cfg = self.cfg.watermark.clone();
-        let (w, h, mut rgb) = if self.preview_full_res {
+        let (w, h, rgb) = if self.preview_full_res {
             // Full-resolution Refresh: nothing full-size enters the StageCache.
             let mut img = self.stacked_source(source).full_size();
             if self.preview_res_limit < img.width.max(img.height) {
@@ -380,10 +381,7 @@ impl TlStackApp {
                 None => proxy.to_srgb_u8_preview(max_dim, self.preview_exposure),
             }
         };
-        if let Some(wm) = wm_loaded {
-            composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg, OutputGamma::Srgb);
-        }
-        (w, h, rgb)
+        self.cropped_and_marked((source.width, source.height), (w, h, rgb), wm_loaded)
     }
 
     /// Render an RGB8 preview buffer for `source` using either the full-resolution Refresh path
@@ -396,8 +394,7 @@ impl TlStackApp {
         max_tex_side: u32,
         wm_loaded: Option<&LoadedWatermark>,
     ) -> (u32, u32, Vec<u8>) {
-        let wm_cfg = self.cfg.watermark.clone();
-        let (w, h, mut rgb) = if self.preview_full_res {
+        let (w, h, rgb) = if self.preview_full_res {
             // Full-resolution Refresh: bypass StageCache completely so full-res frames never enter cache.
             let reduced = (self.preview_res_limit < source.width.max(source.height))
                 .then(|| downsample_to(source, self.preview_res_limit));
@@ -431,8 +428,24 @@ impl TlStackApp {
                 None => proxy.to_srgb_u8_preview(max_dim, self.preview_exposure),
             }
         };
-        if let Some(wm) = wm_loaded {
-            composite_watermark_u8_rgb(&mut rgb, w, h, wm, &wm_cfg, OutputGamma::Srgb);
+        self.cropped_and_marked((source.width, source.height), (w, h, rgb), wm_loaded)
+    }
+
+    /// The last steps of the export on a finished preview of the turned frame: crop, then watermark.
+    /// While the crop is edited the whole frame is shown, without a watermark.
+    fn cropped_and_marked(
+        &self,
+        sensor: (u32, u32),
+        (mut w, mut h, mut rgb): (u32, u32, Vec<u8>),
+        wm_loaded: Option<&LoadedWatermark>,
+    ) -> (u32, u32, Vec<u8>) {
+        if let Some(part) = self.shown_part(sensor) {
+            let part = part.scaled(self.cfg.orientation.output_dimensions(sensor.0, sensor.1), (w, h));
+            rgb = part.cut_rgb8(&rgb, w);
+            (w, h) = (part.w, part.h);
+        }
+        if let Some(wm) = wm_loaded.filter(|_| self.crop_before.is_none()) {
+            composite_watermark_u8_rgb(&mut rgb, w, h, wm, &self.cfg.watermark, OutputGamma::Srgb);
         }
         (w, h, rgb)
     }

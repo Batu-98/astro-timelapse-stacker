@@ -1,4 +1,5 @@
 use crate::error::{Result, TlError};
+use crate::crop::PxRect;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -113,6 +114,39 @@ impl SparseLayeredTiffLayer {
             visible: self.visible,
             spans,
         }
+    }
+
+    /// The part of this layer inside `part` of its canvas, on a canvas of that size. `None` when
+    /// nothing is left.
+    pub fn cut(&self, part: PxRect) -> Option<Self> {
+        // Runs that remain, as (row, first column, pixels) on the new canvas.
+        let kept: Vec<(u32, u32, &[[u16; 4]])> = self
+            .spans
+            .iter()
+            .filter_map(|sp| {
+                let (y, x) = (self.top + sp.y_rel, self.left + sp.x_rel);
+                let from = x.max(part.x);
+                let to = (x + sp.pixels.len() as u32).min(part.x + part.w);
+                let inside = from < to && (part.y..part.y + part.h).contains(&y);
+                inside.then(|| (y - part.y, from - part.x, &sp.pixels[(from - x) as usize..(to - x) as usize]))
+            })
+            .collect();
+        let top = kept.iter().map(|k| k.0).min()?;
+        let bottom = kept.iter().map(|k| k.0).max()?;
+        let left = kept.iter().map(|k| k.1).min()?;
+        let right = kept.iter().map(|k| k.1 + k.2.len() as u32).max()?;
+        Some(Self {
+            name: self.name.clone(),
+            left,
+            top,
+            width: right - left,
+            height: bottom - top + 1,
+            visible: self.visible,
+            spans: kept
+                .into_iter()
+                .map(|(y, x, px)| SparseRgbaSpan { y_rel: y - top, x_rel: x - left, pixels: px.to_vec() })
+                .collect(),
+        })
     }
 }
 
@@ -1050,6 +1084,30 @@ mod tests {
     use super::*;
     use std::fs;
     use tiff::decoder::{Decoder, DecodingResult};
+
+    #[test]
+    fn a_layer_is_cut_to_the_crop() {
+        let span = |y_rel| SparseRgbaSpan { y_rel, x_rel: 0, pixels: (0..20).map(|i| [i, y_rel as u16, 0, 9]).collect() };
+        let layer = SparseLayeredTiffLayer {
+            name: "m".into(),
+            left: 10,
+            top: 10,
+            width: 20,
+            height: 5,
+            visible: true,
+            spans: (0..5).map(span).collect(),
+        };
+        let cut = layer.cut(PxRect { x: 15, y: 12, w: 10, h: 50 }).unwrap();
+        assert_eq!((cut.left, cut.top, cut.width, cut.height), (0, 0, 10, 3));
+        assert_eq!(cut.spans.len(), 3);
+        assert_eq!((cut.spans[0].pixels[0], cut.spans[2].pixels[9]), ([5, 2, 0, 9], [14, 4, 0, 9]));
+        // Inside the crop it only moves, and its bounds stay tight.
+        let moved = layer.cut(PxRect { x: 4, y: 3, w: 100, h: 100 }).unwrap();
+        assert_eq!((moved.left, moved.top, moved.width, moved.height), (6, 7, 20, 5));
+        assert_eq!(moved.spans, layer.spans);
+        assert!(layer.cut(PxRect { x: 30, y: 0, w: 64, h: 64 }).is_none());
+        assert!(layer.cut(PxRect { x: 0, y: 15, w: 64, h: 64 }).is_none());
+    }
 
     #[test]
     fn test_layered_tiff_roundtrip_ifd0_and_tag37724() {

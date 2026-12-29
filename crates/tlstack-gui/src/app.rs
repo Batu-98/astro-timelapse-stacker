@@ -205,6 +205,9 @@ pub(crate) struct TlStackApp {
     pub(crate) layer_brush_erase: bool,
     /// Radial handle being dragged.
     pub(crate) layer_drag: Option<LayerHandle>,
+    /// The crop from before its tool was opened; `Some` while the tool is open.
+    pub(crate) crop_before: Option<Crop>,
+    pub(crate) crop_drag: Option<CropDrag>,
     /// Last point of the brush stroke in progress (sensor-normalised).
     pub(crate) layer_stroke_last: Option<(f32, f32)>,
     /// Tint the area covered by the selected layer.
@@ -392,6 +395,8 @@ impl TlStackApp {
             layer_brush_flow: 0.6,
             layer_brush_erase: false,
             layer_drag: None,
+            crop_before: None,
+            crop_drag: None,
             layer_stroke_last: None,
             show_layer_overlay: true,
             layer_overlay_tex: None,

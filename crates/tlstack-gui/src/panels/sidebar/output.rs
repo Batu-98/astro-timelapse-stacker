@@ -252,9 +252,21 @@ impl TlStackApp {
 
             let qual_tag = self.video_quality.summary_for(self.video_codec);
             let dim_summary = if let Some(img) = &self.current_image {
-                let (ow, oh) = self.cfg.orientation.output_dimensions(img.width, img.height);
+                let sensor = (img.width, img.height);
+                let (ow, oh) = self.cfg.crop.output_dimensions(sensor, self.cfg.orientation);
                 let (vw, vh) =
                     resolve_video_dimensions(ow, oh, self.video_resolution, self.video_aspect);
+                let cropped = self.cfg.crop.pixels(sensor, self.cfg.orientation).is_some();
+                if cropped && video_cuts_crop((ow, oh), (vw, vh)) {
+                    info_box(
+                        ui,
+                        ph::INFO,
+                        match self.video_fit_mode {
+                            VideoFitMode::Crop => "The video has another aspect ratio than the crop, so it is cut again.",
+                            VideoFitMode::Fit => "The video has another aspect ratio than the crop, so it gets black bars.",
+                        },
+                    );
+                }
                 format!("{vw} × {vh} · {qual_tag} · {} fps", self.video_fps)
             } else {
                 format!("{qual_tag} · {} fps", self.video_fps)
@@ -527,5 +539,23 @@ impl TlStackApp {
         if wm_changed {
             self.schedule_preview_refresh();
         }
+    }
+}
+
+/// The video has another shape than the cropped picture. Rounding to even sides does not count.
+fn video_cuts_crop(shown: (u32, u32), video: (u32, u32)) -> bool {
+    let ratio = |(w, h): (u32, u32)| w.max(1) as f32 / h.max(1) as f32;
+    (ratio(shown) / ratio(video) - 1.0).abs() > 0.01
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_video_note_shows_only_for_another_ratio() {
+        assert!(!video_cuts_crop((6000, 3374), (3840, 2160)));
+        assert!(!video_cuts_crop((506, 900), (1080, 1920)));
+        assert!(video_cuts_crop((3200, 4000), (3840, 2160)));
     }
 }

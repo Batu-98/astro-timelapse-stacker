@@ -70,6 +70,17 @@ pub struct MeteorReport {
     pub output_path: Option<PathBuf>,
 }
 
+impl MeteorReport {
+    /// Why no layered TIFF was written.
+    pub fn nothing_written(&self) -> String {
+        let place = match self.meteor_count + self.plane_count + self.satellite_count {
+            0 => "0 trails found".to_string(),
+            n => format!("{n} trails found, none inside the saved picture"),
+        };
+        format!("{place} ({} frames scanned)", self.scanned_frames)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SensitivityParams {
     seed_sigma: f32,
@@ -308,6 +319,8 @@ pub struct MeteorTracker {
     exposure_stops: f32,
     /// Output orientation applied to the written layers so they register with the oriented export.
     orientation: crate::transform::Orientation,
+    /// Part of the oriented canvas that is written; the search covers the whole frame.
+    crop: Option<crate::crop::PxRect>,
     trails: Vec<DetectedTrail>,
     frame_stars: BTreeMap<usize, Vec<Star>>,
     scanned_frames: usize,
@@ -330,6 +343,7 @@ impl MeteorTracker {
             gamma,
             exposure_stops,
             orientation: crate::transform::Orientation::IDENTITY,
+            crop: None,
             trails: Vec::new(),
             frame_stars: BTreeMap::new(),
             scanned_frames: 0,
@@ -339,6 +353,12 @@ impl MeteorTracker {
     /// Write the layers in the given output orientation (detection still runs in source space).
     pub fn with_orientation(mut self, orientation: crate::transform::Orientation) -> Self {
         self.orientation = orientation;
+        self
+    }
+
+    /// Write only this part of the oriented canvas, like the cropped export.
+    pub fn with_crop(mut self, crop: Option<crate::crop::PxRect>) -> Self {
+        self.crop = crop;
         self
     }
 
@@ -492,13 +512,17 @@ impl MeteorTracker {
             }
         }
 
-        let (canvas_w, canvas_h) = self.orientation.output_dimensions(self.width, self.height);
+        let (mut canvas_w, mut canvas_h) = self.orientation.output_dimensions(self.width, self.height);
         if !self.orientation.is_identity() {
             tiff_layers = tiff_layers
                 .iter()
                 .map(|l| l.oriented(self.orientation, self.width, self.height))
                 .filter(|l| !l.spans.is_empty())
                 .collect();
+        }
+        if let Some(part) = self.crop {
+            tiff_layers = tiff_layers.iter().filter_map(|l| l.cut(part)).collect();
+            (canvas_w, canvas_h) = (part.w, part.h);
         }
 
         if tiff_layers.is_empty() {
@@ -1787,6 +1811,14 @@ fn merge_group_into_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trails_beside_the_crop_are_not_called_no_trails() {
+        let mut report = MeteorReport { scanned_frames: 9, ..Default::default() };
+        assert_eq!(report.nothing_written(), "0 trails found (9 frames scanned)");
+        report.plane_count = 2;
+        assert_eq!(report.nothing_written(), "2 trails found, none inside the saved picture (9 frames scanned)");
+    }
 
     #[test]
     fn a_faint_trail_that_ends_outside_the_patch_of_a_bright_one_is_kept() {

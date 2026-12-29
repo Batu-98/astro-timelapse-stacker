@@ -14,6 +14,8 @@ pub(crate) const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Navigation", "Middle-drag / Right-drag", "Pan with any tool"),
     ("Frames", "Shift+click", "Include / exclude a range (on the checkboxes)"),
     ("Frames", "Right-click", "Exclude before / after, include only this frame"),
+    ("Crop", "C", "Open / finish the crop"),
+    ("Crop", "Enter / Esc", "Keep / undo the crop while the tool is open"),
     ("Mask", "P", "Pan"),
     ("Mask", "B", "Paint sky"),
     ("Mask", "E", "Erase ground"),
@@ -91,6 +93,7 @@ impl TlStackApp {
         let mut do_fit = false;
         let mut do_100 = false;
         let mut do_space = false;
+        let (mut do_crop, mut do_keep_crop) = (false, false);
         let mut do_undo_mask = false;
         let mut do_redo_layers = false;
         let mut do_toggle_mask = false;
@@ -133,6 +136,12 @@ impl TlStackApp {
                 }
                 if i.key_pressed(egui::Key::ArrowRight) {
                     do_next = true;
+                }
+                if i.key_pressed(egui::Key::C) {
+                    do_crop = true;
+                }
+                if i.key_pressed(egui::Key::Enter) {
+                    do_keep_crop = true;
                 }
                 if i.key_pressed(egui::Key::F) {
                     do_fit = true;
@@ -204,7 +213,18 @@ impl TlStackApp {
         }
         // Esc in a text field or an open list only leaves that.
         if do_esc && !left_text_field && !ctx.memory(|m| m.any_popup_open()) {
-            self.close_top_dialog();
+            if self.top_dialog().is_some() {
+                self.close_top_dialog();
+            } else {
+                self.cancel_crop();
+            }
+        }
+        if self.top_dialog().is_none() {
+            if self.crop_before.is_some() && (do_crop || do_keep_crop) {
+                self.finish_crop();
+            } else if do_crop {
+                self.open_crop_tool();
+            }
         }
         if do_frames && !self.input_frames.is_empty() {
             self.show_frames_panel = !self.show_frames_panel;
