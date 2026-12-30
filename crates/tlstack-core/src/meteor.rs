@@ -370,6 +370,8 @@ pub struct MeteorTracker {
     trails: Vec<DetectedTrail>,
     frame_stars: BTreeMap<usize, Vec<Star>>,
     scanned_frames: usize,
+    /// Whether the pixels of the trails are kept for the layers.
+    layers: bool,
 }
 
 impl MeteorTracker {
@@ -393,7 +395,24 @@ impl MeteorTracker {
             trails: Vec::new(),
             frame_stars: BTreeMap::new(),
             scanned_frames: 0,
+            layers: true,
         }
+    }
+
+    /// Only find the trails; no layers are written, so their pixels need no memory.
+    pub(crate) fn without_layers(mut self) -> Self {
+        self.layers = false;
+        self
+    }
+
+    /// The meteors of a scanned frame, with their widths.
+    pub(crate) fn meteors_of(&self, frame_idx: usize) -> Vec<(Line, f32)> {
+        let meteors = self.trails.iter().filter(|t| t.class == TrailClass::Meteor && t.frame_idx == frame_idx);
+        meteors.map(|t| (Line { p0: t.p0, p1: t.p1 }, t.width_px)).collect()
+    }
+
+    pub(crate) fn meteor_count(&self) -> usize {
+        self.trails.iter().filter(|t| t.class == TrailClass::Meteor).count()
     }
 
     /// Write the layers in the given output orientation (detection still runs in source space).
@@ -512,7 +531,7 @@ impl MeteorTracker {
                 top,
                 patch_w,
                 patch_h,
-                spans,
+                spans: if self.layers { spans } else { Vec::new() },
             });
         }
     }

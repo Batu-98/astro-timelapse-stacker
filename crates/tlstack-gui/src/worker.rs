@@ -299,6 +299,7 @@ impl TlStackApp {
                             .peak_rss_mb
                             .map(|mb| format!(" | peak {:.0} MB", mb))
                             .unwrap_or_default();
+                        let kept_part = report.kept_meteors.as_ref().map(|k| format!(" | {k}")).unwrap_or_default();
                         let meteor_part = match &report.meteor_report {
                             Some(mr) if mr.layers_written > 0 => format!(
                                 " | Meteor TIFF: {} layers ({} Meteor, {} Plane?, {} Sat?)",
@@ -306,7 +307,7 @@ impl TlStackApp {
                             ),
                             Some(mr) => format!(" | Meteor scan: {}", mr.nothing_written()),
                             None => String::new(),
-                        };
+                        } + &kept_part;
                         let summary = if report.frames_combined > 0 {
                             single_image_summary(&report, &peak_part)
                         } else if report.output_frames == 0 && report.meteor_report.is_some() {

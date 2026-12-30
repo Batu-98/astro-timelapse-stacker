@@ -51,6 +51,16 @@ pub struct StackParams {
     pub match_reference: bool,
 }
 
+impl StackParams {
+    /// The mask, if it separates sky and ground with these settings.
+    pub(crate) fn mask_in_use<'a>(&self, sky_mask: Option<&'a SkyMask>) -> Option<&'a SkyMask> {
+        match self.ground_mode {
+            GroundMode::AllSky => None,
+            GroundMode::WindowStack | GroundMode::ReferenceOnly => sky_mask.filter(|m| !m.is_all_sky()),
+        }
+    }
+}
+
 impl Default for StackParams {
     fn default() -> Self {
         Self {
@@ -84,12 +94,7 @@ pub fn stack_window(
     let height = ref_img.height;
     let n = frames.len();
 
-    let effective_mask = match params.ground_mode {
-        GroundMode::AllSky => None,
-        GroundMode::WindowStack | GroundMode::ReferenceOnly => {
-            sky_mask.filter(|m| !m.is_all_sky())
-        }
-    };
+    let effective_mask = params.mask_in_use(sky_mask);
 
     let offsets = sky_offsets(frames, ref_idx, effective_mask, params);
 

@@ -89,6 +89,8 @@ pub struct StackPreset {
     pub video_quality: VideoQuality,
     pub enable_meteor_tiff: bool,
     pub meteor_sensitivity: MeteorSensitivity,
+    /// Add each meteor back to one stacked frame, found with `meteor_sensitivity`.
+    pub keep_meteors: bool,
     pub meteor_align_to_ref: bool,
     pub meteor_filename: String,
     pub orientation: Orientation,
@@ -181,7 +183,7 @@ impl StackPreset {
                 }
                 None => (
                     false,
-                    MeteorSensitivity::Medium,
+                    cfg.keep_meteors.unwrap_or_default(),
                     false,
                     "meteors_layers.tif".to_string(),
                 ),
@@ -231,6 +233,7 @@ impl StackPreset {
             video_quality,
             enable_meteor_tiff,
             meteor_sensitivity,
+            keep_meteors: cfg.keep_meteors.is_some(),
             meteor_align_to_ref,
             meteor_filename,
             orientation: cfg.orientation,
@@ -347,6 +350,7 @@ impl StackPreset {
             output_prefix: self.output_prefix.clone(),
             video_export,
             meteor_export,
+            keep_meteors: self.keep_meteors.then_some(self.meteor_sensitivity),
             found_scan_mask: None,
             single_image: (self.output_mode == OutputMode::SingleImage).then(|| {
                 SingleImageConfig {
@@ -531,6 +535,24 @@ mod tests {
     }
 
     #[test]
+    fn keep_meteors_goes_through_a_preset_with_its_sensitivity() {
+        for enable_meteor_tiff in [false, true] {
+            let preset = StackPreset {
+                keep_meteors: true,
+                meteor_sensitivity: MeteorSensitivity::High,
+                enable_meteor_tiff,
+                ..Default::default()
+            };
+            let toml = preset.to_toml_string().unwrap();
+            assert_eq!(StackPreset::from_toml_str(&toml).unwrap(), preset);
+            let cfg = preset.to_stack_config(Some(Path::new("/tmp/out")));
+            assert_eq!(cfg.keep_meteors, Some(MeteorSensitivity::High));
+            let back = StackPreset::from_stack_config("x", &cfg);
+            assert_eq!((back.keep_meteors, back.meteor_sensitivity), (true, MeteorSensitivity::High));
+        }
+    }
+
+    #[test]
     fn test_preset_toml_roundtrip_and_partial_defaults() {
         let presets = StackPreset::builtin_presets();
         assert_eq!(presets.len(), 4);
@@ -561,6 +583,7 @@ mod tests {
         let m = cfg.meteor_export.expect("meteor enabled");
         assert!(m.output_path.ends_with("perseids.tif"));
         assert_eq!(m.sensitivity, MeteorSensitivity::High);
+        assert!(!parsed.keep_meteors && cfg.keep_meteors.is_none(), "older presets do not have it");
         assert!(matches!(
             m.coord_mode,
             MeteorCoordMode::AlignedToReference { ref_frame_index: None }

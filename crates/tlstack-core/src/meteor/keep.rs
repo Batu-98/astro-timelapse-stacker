@@ -45,16 +45,23 @@ struct Row {
 
 impl MeteorLight {
     /// Takes the light of the meteors at `lines`, given with their widths in pixels of the frame.
-    pub(crate) fn cut(&mut self, from: &Cut, lines: &[(Line, f32)]) {
+    /// Returns how many of them lie in the picture.
+    pub(crate) fn cut(&mut self, from: &Cut, lines: &[(Line, f32)]) -> usize {
+        let mut placed = 0;
         self.size = (from.plain_stack.width, from.plain_stack.height);
         for (i, &(line, width_px)) in lines.iter().enumerate() {
             let earlier = &lines[..i];
             let rows = from.rows_around(line, outer_radius(width_px));
-            self.rows.par_extend(rows.into_par_iter().filter_map(|(y, x0, x1)| {
+            let cut = rows.into_par_iter().filter_map(|(y, x0, x1)| {
                 let light: Vec<_> = (x0..x1).map(|x| from.light_at(x, y, (line, width_px), earlier)).collect();
-                light.iter().any(|v| *v != [0.0; 3]).then_some(Row { x: x0, y, light })
-            }));
+                let light = light.iter().any(Option::is_some).then(|| light.into_iter().map(Option::unwrap_or_default));
+                light.map(|light| Row { x: x0, y, light: light.collect() })
+            });
+            let before = self.rows.len();
+            self.rows.par_extend(cut);
+            placed += usize::from(self.rows.len() > before);
         }
+        placed
     }
 
     pub fn is_empty(&self) -> bool {
@@ -154,22 +161,21 @@ impl Cut<'_> {
     }
 
     /// The light of a meteor in a pixel of the stack, without what the `earlier` ones took there.
-    fn light_at(&self, x: u32, y: u32, meteor: (Line, f32), earlier: &[(Line, f32)]) -> [f32; 3] {
+    /// `None` where there is nothing of it.
+    fn light_at(&self, x: u32, y: u32, meteor: (Line, f32), earlier: &[(Line, f32)]) -> Option<[f32; 3]> {
         let p = self.to_frame(x as f32, y as f32);
         let taken = earlier.iter().map(|m| weight(p, *m)).fold(0.0, f32::max);
         let share = (weight(p, meteor) - taken).max(0.0) * self.mask.map_or(1.0, |m| m.get(x, y));
         if share <= 0.0 {
-            return [0.0; 3];
+            return None;
         }
         let frame = match self.from_reference {
-            None => Some(self.frame.get_rgb_f32(x, y)),
-            Some(tf) => sample_warped_sky(self.frame, tf, x, y, self.mask),
+            None => self.frame.get_rgb_f32(x, y),
+            Some(tf) => sample_warped_sky(self.frame, tf, x, y, self.mask)?,
         };
         let stack = self.plain_stack.get_rgb_f32(x, y);
         // The offset and the limits are those the stack used.
-        frame.map_or([0.0; 3], |f| {
-            std::array::from_fn(|c| share * ((f[c] + self.offset[c]).clamp(0.0, 1.0) - stack[c]))
-        })
+        Some(std::array::from_fn(|c| share * ((frame[c] + self.offset[c]).clamp(0.0, 1.0) - stack[c])))
     }
 }
 
@@ -260,7 +266,8 @@ mod tests {
         let from = Cut { frame: &frame, from_reference: None, offset: [-0.02; 3], plain_stack: &stack, mask: None };
         let across = Line { p0: (115.0, 20.0), p1: (115.0, 110.0) };
         let mut light = MeteorLight::default();
-        light.cut(&from, &[(LINE, WIDTH), (across, WIDTH)]);
+        let outside = Line { p0: (300.0, 20.0), p1: (300.0, 110.0) };
+        assert_eq!(light.cut(&from, &[(LINE, WIDTH), (across, WIDTH), (outside, WIDTH)]), 2);
         let (got, photo) = (with(&light).get_rgb_f32(115, 65)[1], frame.get_rgb_f32(115, 65)[1] - 0.02);
         assert!((got - photo).abs() <= 1.01 / 65535.0, "{got} instead of {photo}");
     }

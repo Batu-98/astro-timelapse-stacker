@@ -2,10 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use tlstack_core::image_buf::{LinearImage, SkyMask};
-use tlstack_core::io::{save_image, InputColorSpace, OutputFormat, OutputGamma};
+use tlstack_core::image_buf::{DecodedFrame, LinearImage, SkyMask};
+use tlstack_core::io::{decode_frame, save_image, InputColorSpace, OutputFormat, OutputGamma};
 use tlstack_core::meteor::{scan_frames, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
-use tlstack_core::pipeline::{process_sequence, EdgeHandling, RunReport, StackConfig};
+use tlstack_core::compute::ComputeMode;
+use tlstack_core::pipeline::{process_sequence, EdgeHandling, KeptMeteors, RunReport, StackConfig};
 use tlstack_core::stack::{GroundMode, StackMode};
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig, SyntheticSequence};
 
@@ -273,5 +274,176 @@ fn the_scan_does_not_change_the_stack() {
         for (a, b) in with_scan.output_paths.iter().zip(&plain.output_paths) {
             assert!(std::fs::read(a).unwrap() == std::fs::read(b).unwrap(), "{} differs", a.display());
         }
+    }
+}
+
+/// Nine frames with one meteor in each of the frames 0, 4, 7 and 8, and the light of each meteor.
+fn meteor_night() -> (SyntheticSequence, [(usize, f64); 4]) {
+    let mut seq = night(9);
+    let meteors = [
+        (0, (90.0, 180.0), (230.0, 60.0)),
+        (4, (300.0, 40.0), (400.0, 170.0)),
+        (7, (450.0, 60.0), (590.0, 110.0)),
+        (8, (120.0, 40.0), (150.0, 190.0)),
+    ];
+    let lights = meteors.map(|(frame, p0, p1)| {
+        let before = seq.frames[frame].clone();
+        streak(&mut seq.frames[frame], p0, p1, 0.5);
+        (frame, added(&seq.frames[frame], &before))
+    });
+    (seq, lights)
+}
+
+/// Sum of the green light that `img` has more than `plain`.
+fn added(img: &LinearImage, plain: &LinearImage) -> f64 {
+    let pairs = img.data.iter().zip(&plain.data).skip(1).step_by(3);
+    pairs.map(|(a, b)| (*a as f64 - *b as f64) / 65535.0).sum()
+}
+
+fn picture(path: &Path) -> LinearImage {
+    match decode_frame(path, InputColorSpace::Linear).unwrap() {
+        DecodedFrame::LinearRgb(img) => img,
+        _ => panic!("not a picture"),
+    }
+}
+
+fn keeping(folder: &Folder) -> StackConfig {
+    StackConfig { meteor_export: None, keep_meteors: Some(MeteorSensitivity::Medium), ..settings(folder) }
+}
+
+/// Runs with and without the switch: the report, and what the switch added to each output.
+/// Outputs without a meteor must be the same files.
+fn kept(
+    folder: &Folder,
+    seq: &SyntheticSequence,
+    paths: &[PathBuf],
+    cfg: &StackConfig,
+) -> (KeptMeteors, Vec<f64>) {
+    let mask = Some(&seq.ground_truth_mask);
+    let with = run(paths, &folder.0.join("with"), mask, cfg);
+    let plain = run(paths, &folder.0.join("plain"), mask, &StackConfig { keep_meteors: None, ..cfg.clone() });
+    assert_eq!(plain.kept_meteors, None);
+    assert_eq!(with.output_paths.len(), plain.output_paths.len());
+    let lights = with.output_paths.iter().zip(&plain.output_paths).map(|(a, b)| {
+        match std::fs::read(a).unwrap() == std::fs::read(b).unwrap() {
+            true => 0.0,
+            false => added(&picture(a), &picture(b)),
+        }
+    });
+    (with.kept_meteors.expect("meteors are kept"), lights.collect())
+}
+
+#[test]
+fn each_meteor_is_in_exactly_one_output() {
+    let folder = Folder::new("keep_once");
+    let (seq, meteors) = meteor_night();
+    let paths = folder.save(&seq.frames);
+    let (full, all) = (EdgeHandling::FullWindowsOnly, EdgeHandling::KeepFrameCount);
+    // The outputs that get the meteors of the frames 0, 4, 7 and 8.
+    for (stride, edge_handling, outputs) in [
+        (1, all, [Some(0), Some(4), Some(7), Some(8)]),
+        (1, full, [Some(0), Some(3), Some(6), Some(6)]),
+        (3, full, [Some(0), Some(1), Some(2), Some(2)]),
+        (3, all, [Some(0), Some(1), Some(2), None]),
+    ] {
+        for mode in [StackMode::default(), StackMode::Median] {
+            let mut cfg = StackConfig { stride, edge_handling, ..keeping(&folder) };
+            cfg.stack.mode = mode;
+            let name = format!("step {stride}, {edge_handling:?}, {mode:?}");
+            let (report, lights) = kept(&folder, &seq, &paths, &cfg);
+            let placed = outputs.iter().flatten().count();
+            assert_eq!((report.count, report.frames.len(), report.not_placed), (placed, placed, 4 - placed), "{name}");
+            assert_eq!(report.frames[1], "frame_04.tif", "{name}");
+            for (k, got) in lights.iter().enumerate() {
+                let mine = meteors.iter().zip(&outputs).filter(|(_, o)| **o == Some(k));
+                let want: f64 = mine.map(|((_, light), _)| light).sum();
+                assert!((got - want).abs() <= 0.15 * want, "{name}, output {k}: {got:.1} instead of {want:.1}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_passed_through_output_is_untouched() {
+    let folder = Folder::new("keep_passthrough");
+    let (mut seq, _) = meteor_night();
+    // The reference of the second block shows no stars, and frame 3 beside it has a meteor.
+    seq.frames[4] = LinearImage::new_zeroed(640, 400);
+    streak(&mut seq.frames[3], (300.0, 40.0), (400.0, 170.0), 0.5);
+    let paths = folder.save(&seq.frames);
+    let (report, lights) = kept(&folder, &seq, &paths, &StackConfig { stride: 3, ..keeping(&folder) });
+    assert_eq!((report.count, report.not_placed), (3, 1));
+    assert_eq!(lights[1], 0.0);
+}
+
+#[test]
+fn a_problem_leaves_the_run_as_without_the_switch() {
+    let folder = Folder::new("keep_problem");
+    let (seq, _) = meteor_night();
+    let paths = folder.save(&seq.frames);
+    let good = keeping(&folder);
+    assert_eq!(good.keep_meteors_problem(), None);
+    let mut mean = good.clone();
+    mean.stack.mode = StackMode::Mean;
+    let short = StackConfig { window_size: 2, ..good };
+    for (cfg, why) in [(mean, "Mean shows each meteor"), (short, "at least 3 frames")] {
+        assert!(cfg.keep_meteors_problem().unwrap().contains(why));
+        let mask = Some(&seq.ground_truth_mask);
+        let with = run(&paths, &folder.0.join("with"), mask, &cfg);
+        assert_eq!(with.kept_meteors, None);
+        let plain = run(&paths, &folder.0.join("plain"), mask, &StackConfig { keep_meteors: None, ..cfg });
+        for (a, b) in with.output_paths.iter().zip(&plain.output_paths) {
+            assert!(std::fs::read(a).unwrap() == std::fs::read(b).unwrap(), "{why}: {} differs", a.display());
+        }
+    }
+}
+
+#[test]
+fn without_the_switch_no_other_frame_is_read() {
+    let folder = Folder::new("keep_reads");
+    let (seq, _) = meteor_night();
+    let paths = folder.save(&seq.frames);
+    // In no window of these settings.
+    std::fs::write(&paths[3], "not a picture").unwrap();
+    let on = StackConfig { stride: 6, edge_handling: EdgeHandling::KeepFrameCount, ..keeping(&folder) };
+    let go = |cfg: &StackConfig| {
+        let mask = Some(&seq.ground_truth_mask);
+        process_sequence(&paths, &folder.0.join("out"), mask, &[], &[], cfg, None, |_| {}).is_ok()
+    };
+    assert!(go(&StackConfig { keep_meteors: None, ..on.clone() }));
+    assert!(!go(&on), "the scan reads every frame");
+}
+
+#[test]
+fn the_layers_and_the_kept_meteors_come_from_one_scan() {
+    let folder = Folder::new("keep_and_layers");
+    let (seq, _) = meteor_night();
+    let paths = folder.save(&seq.frames);
+    let both = StackConfig { keep_meteors: Some(MeteorSensitivity::Medium), ..settings(&folder) };
+    let (report, _) = kept(&folder, &seq, &paths, &both);
+    let layers = run(&paths, &folder.0.join("both"), Some(&seq.ground_truth_mask), &both).meteor_report.unwrap();
+    assert_eq!((report.count, layers.meteor_count, layers.scanned_frames), (4, 4, 9));
+}
+
+#[test]
+fn cpu_and_gpu_keep_the_same_meteor() {
+    let folder = Folder::new("keep_gpu");
+    let (seq, _) = meteor_night();
+    let paths = folder.save(&seq.frames);
+    let outputs = |mode: ComputeMode| {
+        let mut cfg = keeping(&folder);
+        cfg.compute.compute_mode = mode;
+        let report = run(&paths, &folder.0.join(format!("{mode:?}")), Some(&seq.ground_truth_mask), &cfg);
+        assert_eq!(report.kept_meteors.unwrap().count, 4);
+        (report.compute_backend_used, report.output_paths)
+    };
+    let (label, gpu) = outputs(ComputeMode::Gpu);
+    if !label.starts_with("GPU") {
+        return;
+    }
+    for (a, b) in gpu.iter().zip(&outputs(ComputeMode::Cpu).1) {
+        let (a, b) = (picture(a), picture(b));
+        let near = a.data.iter().zip(&b.data).filter(|(x, y)| x.abs_diff(**y) <= 4).count();
+        assert!(near as f64 >= 0.995 * a.data.len() as f64, "only {near} of {} values agree", a.data.len());
     }
 }

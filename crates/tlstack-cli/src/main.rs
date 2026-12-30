@@ -425,6 +425,10 @@ enum Commands {
         #[arg(long, num_args = 0..=1, default_missing_value = "meteors_layers.tif")]
         meteor_tiff: Option<PathBuf>,
 
+        /// Add each meteor back to one stacked frame, in full brightness (kappa-sigma or median, --window 3 or more)
+        #[arg(long, conflicts_with = "meteor_only")]
+        keep_meteors: bool,
+
         /// Meteor trail detection sensitivity (default: medium)
         #[arg(long, value_enum)]
         meteor_sensitivity: Option<MeteorSensitivityArg>,
@@ -1291,6 +1295,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
             video_quality,
             no_sequence,
             meteor_tiff,
+            keep_meteors,
             meteor_sensitivity,
             meteor_align,
             meteor_ref_frame,
@@ -1337,6 +1342,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     ("--video", video.is_some()),
                     ("--meteor-tiff", meteor_tiff.is_some()),
                     ("--meteor-only", meteor_only),
+                    ("--keep-meteors", keep_meteors),
                     ("--anti-flicker", anti_flicker),
                 ],
             )?;
@@ -1424,6 +1430,12 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     MeteorSensitivityArg::Medium => MeteorSensitivity::Medium,
                     MeteorSensitivityArg::High => MeteorSensitivity::High,
                 };
+            }
+            if keep_meteors {
+                active_preset.keep_meteors = true;
+                if let Some(problem) = active_preset.to_stack_config(None).keep_meteors_problem() {
+                    return Err(TlError::InvalidConfig(format!("--keep-meteors: {problem}")));
+                }
             }
             if let Some(ma) = meteor_align {
                 active_preset.meteor_align_to_ref = matches!(ma, MeteorAlignArg::Reference);
@@ -1643,6 +1655,10 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                         };
                     }
                 }
+            }
+
+            if let Some(problem) = cfg.keep_meteors.filter(|_| !meteor_only).and_then(|_| cfg.keep_meteors_problem()) {
+                eprintln!("Warning: the preset asks to keep meteors, which is left out. {problem}");
             }
 
             cfg.ffmpeg_exe = ffmpeg;
@@ -1881,6 +1897,12 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                     );
                 } else {
                     println!("Meteor scan: {}; no TIFF written.", mr.nothing_written());
+                }
+            }
+            if let Some(kept) = &report.kept_meteors {
+                println!("{kept}");
+                if !kept.frames.is_empty() {
+                    println!("         {}", kept.frames.join(", "));
                 }
             }
             if let Some(note) = &report.scan_mask_note {
@@ -2136,6 +2158,22 @@ mod tests {
         assert!(resolved("meteor", &preset, &[]).unwrap().enable_video);
         let got = resolved("meteor", &preset, &["--meteor-only"]).unwrap();
         assert!(!got.enable_video && !got.write_sequence && got.enable_meteor_tiff);
+    }
+
+    #[test]
+    fn keep_meteors_is_refused_where_it_cannot_work() {
+        let preset = StackPreset { window_size: 5, meteor_sensitivity: MeteorSensitivity::Low, ..Default::default() };
+        let got = resolved("keep", &preset, &["--keep-meteors"]).unwrap();
+        assert_eq!((got.keep_meteors, got.meteor_sensitivity), (true, MeteorSensitivity::Low));
+        for (options, why) in [(&["--mode", "mean"][..], "Mean"), (&["--window", "2"][..], "at least 3 frames")] {
+            let error = resolved("keep", &preset, &[&["--keep-meteors"], options].concat()).unwrap_err();
+            assert!(error.contains("--keep-meteors") && error.contains(why), "{error}");
+        }
+        let single = StackPreset { output_mode: OutputMode::SingleImage, ..preset.clone() };
+        assert!(resolved("keep", &single, &["--keep-meteors"]).unwrap_err().contains("--keep-meteors"));
+        // A preset that asks for it does not stop the run.
+        let kept = StackPreset { keep_meteors: true, ..preset };
+        assert!(resolved("keep", &kept, &["--mode", "mean"]).unwrap().keep_meteors);
     }
 
     #[test]
