@@ -46,7 +46,7 @@ impl TlStackApp {
     /// Show or hide the meteors as soon as they are switched on or off.
     pub(crate) fn redraw_when_meteors_switch(&mut self) {
         let shown = self.shown_meteors().is_some();
-        if std::mem::replace(&mut self.meteors_shown, shown) != shown {
+        if std::mem::replace(&mut self.meteors_shown, shown) != shown && self.stacked_preview.is_some() {
             self.schedule_preview_refresh();
         }
     }

@@ -3454,6 +3454,15 @@ fn without_auto_res_switched_off_meteors_are_marked_as_old() {
     app.cfg.keep_meteors = None;
     app.refresh_when_due(&ctx);
     assert!(app.pending_preview_since.is_some());
+
+    // Without a preview there is nothing to mark.
+    app.cfg.keep_meteors = Some(MeteorSensitivity::Medium);
+    app.refresh_when_due(&ctx);
+    app.pending_preview_since = None;
+    app.stacked_preview = None;
+    app.preview_meteors = None;
+    app.refresh_when_due(&ctx);
+    assert!(app.pending_preview_since.is_none());
 }
 
 #[test]
