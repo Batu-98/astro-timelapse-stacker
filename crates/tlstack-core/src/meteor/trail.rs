@@ -23,7 +23,7 @@ impl Line {
     }
 
     /// The point `along` px from `p0` towards `p1` and `beside` px next to the line.
-    fn at(&self, along: f32, beside: f32) -> Point {
+    pub(crate) fn at(&self, along: f32, beside: f32) -> Point {
         let d = self.dir();
         (self.p0.0 + along * d.0 - beside * d.1, self.p0.1 + along * d.1 + beside * d.0)
     }

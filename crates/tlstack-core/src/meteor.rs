@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 
 pub(crate) mod around;
+pub(crate) mod keep;
 mod trail;
 use around::{continues, Alignments, Around, SCAN_REACH};
 use trail::{extend, follows_the_ground, joined, peak, ridge_share, Line};
