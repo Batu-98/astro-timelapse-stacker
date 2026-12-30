@@ -237,9 +237,10 @@ impl TlStackApp {
         };
         let frames = self.enabled_frames();
         let count = self.preview_count();
+        let (mut cfg, keeps) = self.preview_config(count);
         if let Some(img) = &self.current_image {
             // The meteor scan reads up to two more frames on each side.
-            let around = if self.keep_meteors_in_use().is_some() { 4 } else { 0 };
+            let around = if keeps.is_some() { 4 } else { 0 };
             let required = single_image_required_bytes(count + around, img.width, img.height);
             if !fits_in_memory(required, available_memory_bytes()) {
                 self.notify(ToastKind::Warning, format!(
@@ -256,15 +257,16 @@ impl TlStackApp {
             count,
             self.current_frame_idx + 1
         ));
+        if keeps.is_none() && cfg.keep_meteors.is_some() {
+            self.notify(ToastKind::Info, "Meteors show from 3 preview frames on. Choose more next to Preview.");
+        }
         let session_id = self.session_id;
         let index = self.current_frame_idx;
         let input_color = self.cfg.input_color;
         let mask = self.sky_mask.clone();
-        let mut cfg = self.build_effective_config();
-        cfg.window_size = count;
         cfg.found_scan_mask = self.scan_mask_for(&frames);
         self.preview_rc_astro_pending = self.rc_astro_in_use();
-        self.preview_keeps_pending = self.keep_meteors_in_use();
+        self.preview_keeps_pending = keeps;
         self.scan_frames_pending = Some(self.scan_frames(&frames));
         let (dark_cached, flat_cached, darks, flats) = self.resolve_cached_masters(cfg.input_color);
         let tx = self.tx.clone();
@@ -886,6 +888,9 @@ impl TlStackApp {
 
                     if let Some(stars) = report.star_correction.filter(|s| s.skipped.is_some() && job.cfg.star_correction_on()) {
                         remarks.push(format!("{}: {stars}", job.label));
+                    }
+                    if let Some(note) = &report.scan_mask_note {
+                        remarks.push(format!("{}: {note}", job.label));
                     }
 
                     total_outputs += report.output_frames;

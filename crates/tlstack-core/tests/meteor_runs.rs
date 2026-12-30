@@ -1,13 +1,14 @@
 //! The meteor scan inside whole runs, on synthetic sequences.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tlstack_core::image_buf::{DecodedFrame, LinearImage, SkyMask};
 use tlstack_core::io::{decode_frame, save_image, InputColorSpace, OutputFormat, OutputGamma};
 use tlstack_core::meteor::{scan_frames, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
 use tlstack_core::compute::ComputeMode;
 use tlstack_core::pipeline::{
-    preview_single_window, process_sequence, EdgeHandling, KeptMeteors, PreviewResult, RunReport, StackConfig,
+    preview_single_window, process_sequence, EdgeHandling, KeptMeteors, PreviewResult, RunReport, ScanMask, StackConfig,
 };
 use tlstack_core::transform::Orientation;
 use tlstack_core::stack::{GroundMode, StackMode};
@@ -153,6 +154,9 @@ fn without_a_mask_the_scan_looks_for_one() {
     let cfg = settings(&folder);
     let with_scan = run(&paths, &folder.0.join("scan"), None, &cfg);
     assert_eq!(trails(&with_scan), 0);
+    // The app starts with a mask that is all sky: nobody has set one yet.
+    let untouched = run(&paths, &folder.0.join("untouched"), Some(&SkyMask::full_sky(64, 64)), &cfg);
+    assert_eq!(trails(&untouched), 0);
     // The found mask is for the scan alone.
     let plain = run(&paths, &folder.0.join("plain"), None, &StackConfig { meteor_export: None, ..cfg });
     assert_eq!(with_scan.output_paths.len(), 5);
@@ -171,6 +175,22 @@ fn an_unsure_mask_search_does_not_stop_the_run() {
     let report = run(&paths, &folder.0.join("out"), None, &cfg);
     assert_eq!(report.output_frames, 1);
     assert!(report.scan_mask_note.expect("a note").contains("Set a sky mask"));
+}
+
+#[test]
+fn an_untouched_mask_does_not_align_the_scan_by_lamps() {
+    let folder = Folder::new("scan_untouched_lamps");
+    let (mut seq, _) = meteor_night();
+    rocks(&mut seq);
+    lamps(&mut seq);
+    let paths = folder.save(&seq.frames);
+    let layers = |name: &str, mask: Option<&SkyMask>| {
+        let cfg = StackConfig { write_sequence: false, ..settings(&folder) };
+        let report = run(&paths, &folder.0.join(name), mask, &cfg).meteor_report.expect("scanned");
+        (report.meteor_count, std::fs::read(folder.0.join("layers.tif")).unwrap())
+    };
+    let none = layers("none", None);
+    assert!(none == layers("untouched", Some(&SkyMask::full_sky(64, 64))));
 }
 
 #[test]
@@ -513,5 +533,57 @@ fn the_preview_gives_back_the_mask_it_searched() {
     assert!(second.scan_mask.is_none(), "not searched again");
     assert!(shown(&first).1 > 0.0 && shown(&first).0.data == shown(&second).0.data);
     let given = preview_single_window(&paths, 4, Some(&seq.ground_truth_mask), &[], &[], &cfg).unwrap();
-    assert!(given.scan_mask.is_none() && given.scan_mask_note.is_none());
+    assert!(given.scan_mask.is_none());
+}
+
+#[test]
+fn a_found_mask_keeps_its_note_and_a_failed_search_is_not_repeated() {
+    let folder = Folder::new("scan_found_earlier");
+    let mut seq = night(5);
+    rocks(&mut seq);
+    streak_on_the_ground(&mut seq, 2);
+    let paths = folder.save(&seq.frames);
+    let sky = Arc::new(seq.ground_truth_mask.clone());
+    for (mask, searched_everywhere) in [(Some(sky), false), (None, true)] {
+        let found = ScanMask { mask, note: Some("not sure".into()) };
+        let cfg = StackConfig { found_scan_mask: Some(Arc::new(found)), ..settings(&folder) };
+        let report = run(&paths, &folder.0.join("out"), Some(&SkyMask::full_sky(64, 64)), &cfg);
+        assert_eq!(trails(&report) > 0, searched_everywhere);
+        assert_eq!(report.scan_mask_note.as_deref(), Some("not sure"));
+        // A mask of the user comes first, and nobody has to be warned about it.
+        let report = run(&paths, &folder.0.join("out"), Some(&seq.ground_truth_mask), &cfg);
+        assert_eq!((trails(&report), report.scan_mask_note), (0, None));
+    }
+}
+
+#[test]
+fn satellites_are_not_added() {
+    let folder = Folder::new("keep_no_satellite");
+    let seq = busy_night();
+    let paths = folder.save(&seq.frames);
+    let cfg = StackConfig { edge_handling: EdgeHandling::KeepFrameCount, ..keeping(&folder) };
+    let (report, lights) = kept(&folder, &seq, &paths, &cfg);
+    assert_eq!(report.count, 2);
+    let with: Vec<usize> = (0..9).filter(|&k| lights[k] != 0.0).collect();
+    assert_eq!(with, [1, 7], "{lights:?}");
+}
+
+#[test]
+fn meteors_come_after_the_astro_stage_and_before_develop() {
+    let folder = Folder::new("keep_order");
+    let (seq, _) = meteor_night();
+    let paths = folder.save(&seq.frames);
+    let plain = keeping(&folder);
+    let light = |cfg: &StackConfig| kept(&folder, &seq, &paths, cfg).1[3];
+    let want = light(&plain);
+    let mut astro = plain.clone();
+    astro.astro.star_reduction_enabled = true;
+    astro.astro.star_reduction_strength = 1.0;
+    let got = light(&astro);
+    assert!((got / want - 1.0).abs() < 0.05, "the astro stage leaves the meteor alone: {got} of {want}");
+    let mut brighter = plain;
+    brighter.develop.enabled = true;
+    brighter.develop.exposure = -1.0;
+    let got = light(&brighter);
+    assert!((got / want - 0.5).abs() < 0.15, "develop works on the meteor: {got} of {want}");
 }

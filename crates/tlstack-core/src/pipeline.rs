@@ -414,9 +414,9 @@ pub struct StackConfig {
     /// [`StackConfig::keep_meteors_problem`] has something to say.
     #[serde(default)]
     pub keep_meteors: Option<MeteorSensitivity>,
-    /// A sky mask found earlier for the meteor scan alone, so that it is not searched again.
+    /// What an earlier search for the sky brought, so that it is not searched again.
     #[serde(skip)]
-    pub found_scan_mask: Option<Arc<SkyMask>>,
+    pub found_scan_mask: Option<Arc<ScanMask>>,
     /// Stack every input frame into one image instead of a timelapse. While set, the window
     /// settings, sequence, video and meteor outputs and anti-flicker are ignored.
     #[serde(default)]
@@ -787,9 +787,7 @@ pub struct PreviewResult {
     pub meteors: Option<Arc<MeteorLight>>,
     /// The mask that was searched for the meteor scan, to be used as
     /// [`StackConfig::found_scan_mask`] from now on.
-    pub scan_mask: Option<Arc<SkyMask>>,
-    /// What the user should know about that mask.
-    pub scan_mask_note: Option<String>,
+    pub scan_mask: Option<Arc<ScanMask>>,
 }
 
 /// Compute the list of `(window_start, window_end_exclusive, ref_idx_in_window)` specs for a sequence.
@@ -1120,7 +1118,7 @@ pub fn process_sequence_with_masters(
         };
     let scan_mask = if scan_on {
         let t_md = Instant::now();
-        if sky_mask.is_none() && cfg.found_scan_mask.is_none() {
+        if searches_the_sky(sky_mask, cfg) {
             let stage = "Finding the sky for the meteor scan".into();
             on_progress(preparation_progress(stage, &input_frames[0], windows.len(), t0));
         }
@@ -1985,7 +1983,7 @@ fn sky_stars(
     scan_mask: Option<&SkyMask>,
     cfg: &StackConfig,
 ) -> Option<Vec<Star>> {
-    let scan_only = scan_mask.filter(|m| mask.is_none() && !m.is_all_sky());
+    let scan_only = scan_mask.filter(|m| mask.is_none_or(SkyMask::is_all_sky) && !m.is_all_sky());
     scan_only.map(|scan_mask| detect_stars(image, Some(scan_mask), &cfg.star_detect))
 }
 
@@ -2413,7 +2411,6 @@ fn preview_single_window_in_current_pool(
         };
         keep = Some(KeepMeteors { scan, mask: found.mask.clone(), frames });
     }
-    let searched = sky_mask.is_none() && cfg.found_scan_mask.is_none();
     let stacker = RangeStacker {
         keep,
         frames: input_frames,
@@ -2469,8 +2466,8 @@ fn preview_single_window_in_current_pool(
         corrected_image,
         star_correction,
         meteors: (!stack.meteors.is_empty()).then(|| Arc::new(stack.meteors)),
-        scan_mask: found.mask.filter(|_| searched),
-        scan_mask_note: found.note,
+        scan_mask: (cfg.meteor_scan(true).is_some_and(|scan| scan.1) && searches_the_sky(sky_mask, cfg))
+            .then(|| Arc::new(found)),
     })
 }
 
@@ -2502,22 +2499,37 @@ fn fit_mask(mask: &SkyMask, width: u32, height: u32, cfg: &StackConfig) -> SkyMa
 }
 
 /// Where the meteor scan looks. The stacking does not use it.
-#[derive(Default)]
-struct ScanMask {
-    mask: Option<Arc<SkyMask>>,
-    note: Option<String>,
+/// The sky the meteor scan looks at.
+#[derive(Clone, Debug, Default)]
+pub struct ScanMask {
+    /// `None`: the search failed, and the whole picture is scanned.
+    pub mask: Option<Arc<SkyMask>>,
+    /// What the user should know about it.
+    pub note: Option<String>,
 }
 
-/// The mask of the sequence, also when stacking ignores it, else one found earlier, else a search
-/// for one. Only a cancelled search is an error.
+/// The mask of the sequence. One that is all sky is what the app starts with: nobody has set it.
+fn mask_that_was_set(sky_mask: Option<&SkyMask>) -> Option<&SkyMask> {
+    sky_mask.filter(|m| !m.is_all_sky())
+}
+
+fn searches_the_sky(sky_mask: Option<&SkyMask>, cfg: &StackConfig) -> bool {
+    mask_that_was_set(sky_mask).is_none() && cfg.found_scan_mask.is_none()
+}
+
+/// The mask of the sequence, also when stacking ignores it, else what was found earlier, else a
+/// search. Only a cancelled search is an error.
 fn find_scan_mask(
     input_frames: &[PathBuf],
     sky_mask: Option<&SkyMask>,
     cfg: &StackConfig,
     cancel: Option<&AtomicBool>,
 ) -> Result<ScanMask> {
-    if let Some(mask) = sky_mask.map(|m| Arc::new(m.clone())).or_else(|| cfg.found_scan_mask.clone()) {
-        return Ok(ScanMask { mask: Some(mask), note: None });
+    if let Some(mask) = mask_that_was_set(sky_mask) {
+        return Ok(ScanMask { mask: Some(Arc::new(mask.clone())), note: None });
+    }
+    if let Some(found) = &cfg.found_scan_mask {
+        return Ok((**found).clone());
     }
     let never = AtomicBool::new(false);
     let open = input_frames.len() / 2;

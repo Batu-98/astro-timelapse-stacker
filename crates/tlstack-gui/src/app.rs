@@ -251,7 +251,7 @@ pub(crate) struct TlStackApp {
     /// Whether the picture on screen has meteors added.
     pub(crate) meteors_shown: bool,
     /// The sky mask found for the meteor scan, and the frames of the preview being made.
-    pub(crate) found_scan_mask: Option<(crate::actions::ScanFrames, Arc<SkyMask>)>,
+    pub(crate) found_scan_mask: Option<(crate::actions::ScanFrames, Arc<ScanMask>)>,
     pub(crate) scan_frames_pending: Option<crate::actions::ScanFrames>,
 }
 
@@ -628,10 +628,26 @@ impl eframe::App for TlStackApp {
             }
         }
 
-        // Debounced (~180 ms) automatic proxy preview refresh when Auto mode is enabled
+        self.refresh_when_due(ctx);
+        self.follow_zoom_with_resolution(ctx);
+        self.rebuild_textures_if_needed(ctx);
+        self.handle_keyboard_shortcuts(ctx);
+
+        self.show_top_bar(ctx);
+        let canvas_rect = self.show_main_area(ctx);
+        self.show_toast_layer(ctx, canvas_rect);
+        #[cfg(debug_assertions)]
+        crate::ui::gallery::show(ctx);
+    }
+}
+
+impl TlStackApp {
+    /// Debounced (~180 ms) automatic proxy preview refresh when Auto mode is enabled.
+    pub(crate) fn refresh_when_due(&mut self, ctx: &egui::Context) {
+        // Without Auto mode this marks the picture as old.
+        self.redraw_when_meteors_switch();
         if self.auto_preview {
             self.redraw_when_star_shape_switches();
-            self.redraw_when_meteors_switch();
             // Not in the middle of a brush stroke: that would stop the brush for a moment.
             let painting = self.mask_stroke_active && ctx.input(|i| i.pointer.primary_down());
             if let Some(since) = self.pending_preview_since.filter(|_| !painting) {
@@ -646,15 +662,5 @@ impl eframe::App for TlStackApp {
                 }
             }
         }
-
-        self.follow_zoom_with_resolution(ctx);
-        self.rebuild_textures_if_needed(ctx);
-        self.handle_keyboard_shortcuts(ctx);
-
-        self.show_top_bar(ctx);
-        let canvas_rect = self.show_main_area(ctx);
-        self.show_toast_layer(ctx, canvas_rect);
-        #[cfg(debug_assertions)]
-        crate::ui::gallery::show(ctx);
     }
 }

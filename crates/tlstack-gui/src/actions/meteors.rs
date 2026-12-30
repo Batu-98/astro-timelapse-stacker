@@ -22,6 +22,16 @@ impl TlStackApp {
         on.then_some(self.meteor_sensitivity)
     }
 
+    /// The settings of a preview of `count` frames, and the sensitivity when it keeps meteors.
+    pub(crate) fn preview_config(&self, count: usize) -> (StackConfig, Option<MeteorSensitivity>) {
+        let mut cfg = self.build_effective_config();
+        cfg.window_size = count;
+        // What the settings leave out is not searched for, however many frames the preview has.
+        cfg.keep_meteors = self.keep_meteors_in_use();
+        let keeps = cfg.keep_meteors.filter(|_| cfg.keep_meteors_problem().is_none());
+        (cfg, keeps)
+    }
+
     /// The light of the meteors that belongs into the stacked preview.
     pub(crate) fn shown_meteors(&self) -> Option<Arc<MeteorLight>> {
         self.preview_meteors.clone().filter(|_| self.keep_meteors_in_use().is_some())
@@ -29,7 +39,7 @@ impl TlStackApp {
 
     /// The preview was made without the meteors that are wanted now, or with another sensitivity.
     pub(crate) fn meteor_preview_outdated(&self) -> bool {
-        let wanted = self.keep_meteors_in_use();
+        let wanted = self.preview_config(self.preview_count()).1;
         self.stacked_preview.is_some() && wanted.is_some() && wanted != self.preview_keeps
     }
 
@@ -46,7 +56,7 @@ impl TlStackApp {
     }
 
     /// The scan mask that a preview of the same frames has found.
-    pub(crate) fn scan_mask_for(&self, frames: &[PathBuf]) -> Option<Arc<SkyMask>> {
+    pub(crate) fn scan_mask_for(&self, frames: &[PathBuf]) -> Option<Arc<ScanMask>> {
         let (of, mask) = self.found_scan_mask.as_ref()?;
         (*of == self.scan_frames(frames)).then(|| Arc::clone(mask))
     }

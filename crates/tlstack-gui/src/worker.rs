@@ -198,7 +198,9 @@ impl TlStackApp {
                     self.preview_meteors = res.meteors;
                     self.preview_keeps = self.preview_keeps_pending;
                     self.meteors_shown = self.shown_meteors().is_some();
+                    let mut scan_note = None;
                     if let (Some(frames), Some(mask)) = (self.scan_frames_pending.take(), res.scan_mask) {
+                        scan_note = mask.note.clone();
                         self.found_scan_mask = Some((frames, mask));
                     }
                     self.star_color_refs = res.star_color_refs;
@@ -228,7 +230,7 @@ impl TlStackApp {
                         )
                     };
                     self.notify(kind, self.preview_stats.clone());
-                    if let Some(note) = res.scan_mask_note {
+                    if let Some(note) = scan_note {
                         self.notify(ToastKind::Warning, note);
                     }
                     if let Some(warn) = res.gpu_fallback_warning {
