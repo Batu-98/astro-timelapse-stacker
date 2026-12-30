@@ -3203,16 +3203,16 @@ fn a_layer_brush_does_not_paint_what_the_crop_hides() {
     assert!(planes.layer_alpha(0, 452.0 / 900.0, 0.5) > 0.5);
 }
 
-/// A stack of 1200 x 800 px with stars, and the light of a meteor that is not in it.
+/// A stack of 600 x 400 px with stars, and the light of a meteor that is not in it.
 fn stack_and_meteor() -> (LinearImage, MeteorLight) {
-    let mut stack = LinearImage::new_zeroed(1200, 800);
+    let mut stack = LinearImage::new_zeroed(600, 400);
     for (i, px) in stack.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-        let (dx, dy) = ((i % 1200 % 60) as f32 - 30.0, (i / 1200 % 60) as f32 - 30.0);
+        let (dx, dy) = ((i % 600 % 60) as f32 - 30.0, (i / 600 % 60) as f32 - 30.0);
         px.fill(3000 + (i % 7) as u16 * 40 + (30000.0 * (-(dx * dx + dy * dy) / 6.0).exp()) as u16);
     }
     let mut with = stack.clone();
-    for x in 300..700u32 {
-        for y in 197..204u32 {
+    for x in 150..350u32 {
+        for y in 97..104u32 {
             with.set_rgb_f32(x, y, with.get_rgb_f32(x, y).map(|v| v + 0.3));
         }
     }
@@ -3264,11 +3264,11 @@ fn meteors_show_in_the_stacked_preview_at_any_size() {
     for case in 0..32u32 {
         let on = |bit: u32| case >> bit & 1 == 1;
         app.preview_full_res = on(0);
-        app.preview_res_limit = if on(1) { 700 } else { u32::MAX };
+        app.preview_res_limit = if on(1) { 350 } else { u32::MAX };
         app.cfg.orientation = if on(2) { quarter_turn() } else { Orientation::IDENTITY };
         app.cfg.astro.star_reduction_enabled = on(3);
         app.cfg.develop.enabled = on(4);
-        let cap = if on(1) { 600 } else { 4096 };
+        let cap = if on(1) { 300 } else { 4096 };
         let mut draw = |keep: bool| {
             app.cfg.keep_meteors = keep.then_some(MeteorSensitivity::Medium);
             app.build_stacked_preview_rgb(&stack, cap, None)
@@ -3276,14 +3276,14 @@ fn meteors_show_in_the_stacked_preview_at_any_size() {
         let (w, h, plain) = draw(false);
         let (_, _, with) = draw(true);
         let at = |x: f32, y: f32| {
-            let (nx, ny) = app_point(on(2), x / 1200.0, y / 800.0);
+            let (nx, ny) = app_point(on(2), x / 600.0, y / 400.0);
             (((ny * h as f32) as u32 * w + (nx * w as f32) as u32) * 3) as usize
         };
-        for x in [320.0, 500.0, 680.0] {
-            let i = at(x, 200.5);
+        for x in [160.0, 250.0, 340.0] {
+            let i = at(x, 100.5);
             assert!(with[i] > plain[i].saturating_add(40), "case {case}: {} instead of {}", with[i], plain[i]);
         }
-        let i = at(500.0, 700.0);
+        let i = at(250.0, 350.0);
         assert_eq!(with[i], plain[i], "case {case}: far from the meteor");
         assert!(draw(false).2 == plain, "case {case}: switched off again");
     }
