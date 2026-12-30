@@ -66,7 +66,8 @@ flowchart LR
     subgraph Streaming["Batch Export (Full Resolution · Zero Intermediate Copies)"]
         E0["RAW/TIFF Decode + Calibration"] --> E1["Ring Buffer: Star Detect / Align / Stack (or Starless Passthrough)"]
         E1 --> E2["Astro Stage (Anti-Flicker, Star Tools, Color)"]
-        E2 --> E3["Develop Stage (Tone, Curves, Masks, Keyframes)"]
+        E2 --> EM["Keep Meteors (adds the light cut from the frames)"]
+        EM --> E3["Develop Stage (Tone, Curves, Masks, Keyframes)"]
         E3 --> E4["Orientation (Rotate/Flip) + Output Gamma + Watermark"]
         E4 --> E5["TIFF / PNG / JPEG / FFmpeg / Meteor Layered TIFF"]
     end

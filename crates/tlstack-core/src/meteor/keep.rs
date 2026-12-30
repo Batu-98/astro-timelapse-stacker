@@ -162,8 +162,9 @@ impl Cut<'_> {
             if !(x.is_finite() && y.is_finite()) {
                 continue;
             }
-            for y in (y - reach).clamp(0.0, h) as usize..(y + reach).clamp(0.0, h) as usize {
-                rows[y] = (rows[y].0.min(x - reach), rows[y].1.max(x + reach));
+            let (top, bottom) = ((y - reach).clamp(0.0, h) as usize, (y + reach).clamp(0.0, h) as usize);
+            for row in &mut rows[top..bottom] {
+                *row = (row.0.min(x - reach), row.1.max(x + reach));
             }
         }
         let clip = |x: f32| x.clamp(0.0, w) as u32;

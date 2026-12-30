@@ -23,6 +23,7 @@ Reusable verification checklist for the end of each development phase and before
 - [x] Verify Dark, Light, and System themes (`View ▸ Theme` and top-right switch) keep the preview canvas dark and readable
 - [x] On a 24 MP frame, hold the sky brush and drag fast: one line without gaps or lag, also when the picture is turned; one `Ctrl+Z` removes the whole stroke
 - [x] In *Split* view, zoomed in, press on the line between *Original* and *Stacked* and drag at once, slowly and fast: the line moves, never the picture
+- [ ] **Keep meteors** on a night with a known meteor: *Run Preview Window* on its frame shows it whole and without a border, in *Fit* and at 1:1; switching it off hides it at once. In the exported video it is in one frame only. With *Mean* or 2 frames per stack the switch is greyed out and says why
 
 ## 3. Layered Masks (`Photo Adjustments & Masks`)
 

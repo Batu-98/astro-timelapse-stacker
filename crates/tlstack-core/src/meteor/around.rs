@@ -23,12 +23,15 @@ pub(crate) struct Around<'a> {
     pub between: &'a (dyn Fn(usize, usize) -> Option<Arc<StarTransform>> + Sync),
 }
 
+/// `None`: the two frames cannot be aligned.
+type Alignment = Option<Arc<StarTransform>>;
+
 /// The alignments the scan uses. They are always measured directly, so that they do not depend on
 /// what was stacked before.
 pub(crate) struct Alignments {
     cfg: AlignConfig,
     size: (u32, u32),
-    pairs: Mutex<HashMap<(usize, usize), Option<Arc<StarTransform>>>>,
+    pairs: Mutex<HashMap<(usize, usize), Alignment>>,
 }
 
 impl Alignments {
