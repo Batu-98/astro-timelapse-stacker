@@ -17,6 +17,7 @@ pub(crate) mod around;
 pub(crate) mod keep;
 mod trail;
 use around::{continues, Alignments, Around, SCAN_REACH};
+pub use keep::MeteorLight;
 use trail::{extend, follows_the_ground, joined, peak, ridge_share, Line};
 
 /// Detection sensitivity preset controlling SNR hysteresis and minimum streak length.

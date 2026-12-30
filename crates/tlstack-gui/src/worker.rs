@@ -195,6 +195,12 @@ impl TlStackApp {
                     self.corrected_preview = res.corrected_image.map(Arc::new);
                     self.preview_star_correction = res.star_correction;
                     self.preview_rc_astro = self.preview_rc_astro_pending;
+                    self.preview_meteors = res.meteors;
+                    self.preview_keeps = self.preview_keeps_pending;
+                    self.meteors_shown = self.shown_meteors().is_some();
+                    if let (Some(frames), Some(mask)) = (self.scan_frames_pending.take(), res.scan_mask) {
+                        self.found_scan_mask = Some((frames, mask));
+                    }
                     self.star_color_refs = res.star_color_refs;
                     self.stacked_preview_gen = self.stacked_preview_gen.wrapping_add(1);
                     if self.sky_level_stale {
@@ -222,6 +228,9 @@ impl TlStackApp {
                         )
                     };
                     self.notify(kind, self.preview_stats.clone());
+                    if let Some(note) = res.scan_mask_note {
+                        self.notify(ToastKind::Warning, note);
+                    }
                     if let Some(warn) = res.gpu_fallback_warning {
                         self.notify(ToastKind::Warning, warn);
                     }

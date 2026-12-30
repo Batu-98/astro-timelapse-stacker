@@ -110,6 +110,7 @@ impl TlStackApp {
                     .unwrap_or(self.input_frames.len() / 2);
                 self.stacked_preview = None;
                 self.corrected_preview = None;
+                self.preview_meteors = None;
                 self.stacked_tex = None;
                 self.preview_full_res = false;
                 self.view_mode = PreviewViewMode::Original;
@@ -237,7 +238,9 @@ impl TlStackApp {
         let frames = self.enabled_frames();
         let count = self.preview_count();
         if let Some(img) = &self.current_image {
-            let required = single_image_required_bytes(count, img.width, img.height);
+            // The meteor scan reads up to two more frames on each side.
+            let around = if self.keep_meteors_in_use().is_some() { 4 } else { 0 };
+            let required = single_image_required_bytes(count + around, img.width, img.height);
             if !fits_in_memory(required, available_memory_bytes()) {
                 self.notify(ToastKind::Warning, format!(
                     "Not enough free memory to preview {count} frames (needs about {:.1} GB). Choose fewer next to Preview.",
@@ -259,7 +262,10 @@ impl TlStackApp {
         let mask = self.sky_mask.clone();
         let mut cfg = self.build_effective_config();
         cfg.window_size = count;
+        cfg.found_scan_mask = self.scan_mask_for(&frames);
         self.preview_rc_astro_pending = self.rc_astro_in_use();
+        self.preview_keeps_pending = self.keep_meteors_in_use();
+        self.scan_frames_pending = Some(self.scan_frames(&frames));
         let (dark_cached, flat_cached, darks, flats) = self.resolve_cached_masters(cfg.input_color);
         let tx = self.tx.clone();
 
@@ -475,6 +481,7 @@ impl TlStackApp {
         if let Some(single) = &mut cfg.single_image {
             single.allow_parts = in_parts_ok;
         }
+        cfg.found_scan_mask = self.scan_mask_for(&frames);
         let Some(video_left_out) = self.settle_video(&mut cfg) else {
             self.refuse_without_ffmpeg();
             return;
@@ -576,6 +583,7 @@ impl TlStackApp {
             .clone()
             .unwrap_or_else(|| input_dir.join("stacked_out"));
         let mut cfg = self.build_effective_config_for_output(Some(&output_dir));
+        cfg.found_scan_mask = self.scan_mask_for(&active_frames);
         allow_parts_in_queue(&mut cfg);
         self.warn_about_missing_catalog(&cfg);
         if !cfg.has_output() {

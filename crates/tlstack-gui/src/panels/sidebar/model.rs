@@ -89,11 +89,14 @@ impl TlStackApp {
                 };
                 format!("N={n} · {mode}")
             }
-            Section::Align => match self.mode_choice {
-                StackModeChoice::KappaSigma => format!("Kappa-Sigma {:.1}", self.kappa),
-                StackModeChoice::Mean => "Mean".into(),
-                StackModeChoice::Median => "Median".into(),
-            },
+            Section::Align => {
+                let mode = match self.mode_choice {
+                    StackModeChoice::KappaSigma => format!("Kappa-Sigma {:.1}", self.kappa),
+                    StackModeChoice::Mean => "Mean".into(),
+                    StackModeChoice::Median => "Median".into(),
+                };
+                if self.keep_meteors_in_use().is_some() { mode + " · meteors" } else { mode }
+            }
             Section::Astro => {
                 let a = &self.cfg.astro;
                 let rc = self.rc_astro_in_use();

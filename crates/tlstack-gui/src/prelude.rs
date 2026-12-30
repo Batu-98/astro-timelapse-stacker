@@ -24,7 +24,7 @@ pub(crate) use tlstack_core::{
     ComputeMode, ComputeSettings, DecodedFrame, EdgeHandling, FrameMeta, GroundMode, OpticsOverride,
     OpticsSource, PassthroughMode,
     InputColorSpace, LinearImage, LoadedPresetFile, LoadedWatermark, MasterDark, MasterFlat,
-    MeteorCoordMode, MeteorSensitivity, Orientation, OutputFormat, OutputGamma, OutputMode, PerformanceProfile,
+    MeteorCoordMode, MeteorLight, MeteorSensitivity, Orientation, OutputFormat, OutputGamma, OutputMode, PerformanceProfile,
     PresetStackMode, PreviewResult, ProcessMemoryMb, ProgressUpdate, RunReport, SkyMask,
     available_memory_bytes, fits_in_memory, fits_on_disk, free_disk_bytes, single_image_disk_bytes,
     single_image_required_bytes, TlError,

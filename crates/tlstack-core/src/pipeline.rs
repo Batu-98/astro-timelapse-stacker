@@ -782,6 +782,14 @@ pub struct PreviewResult {
     pub corrected_image: Option<LinearImage>,
     /// What the star shape correction did. `None` when it is off.
     pub star_correction: Option<StarCorrectionReport>,
+    /// The light of the meteors that this picture gets in an export, if there are any. Not in
+    /// `stacked_image`: it belongs after the astro stage, which the viewer applies.
+    pub meteors: Option<Arc<MeteorLight>>,
+    /// The mask that was searched for the meteor scan, to be used as
+    /// [`StackConfig::found_scan_mask`] from now on.
+    pub scan_mask: Option<Arc<SkyMask>>,
+    /// What the user should know about that mask.
+    pub scan_mask_note: Option<String>,
 }
 
 /// Compute the list of `(window_start, window_end_exclusive, ref_idx_in_window)` specs for a sequence.
@@ -1130,6 +1138,7 @@ pub fn process_sequence_with_masters(
     if let Some(run) = correction.as_mut().filter(|_| single.is_none()) {
         let t_prep = Instant::now();
         let stacker = RangeStacker {
+            keep: None,
             frames: input_frames,
             dark: master_dark,
             flat: master_flat,
@@ -1272,9 +1281,8 @@ pub fn process_sequence_with_masters(
             } else {
                 Vec::new()
             };
-            let scan_only = prepared_scan_mask.as_ref().filter(|m| prepared_mask.is_none() && !m.is_all_sky());
-            let sky_stars = scan_only.map(|mask| {
-                install_or_run(worker_pool.as_ref(), || detect_stars(&image, Some(mask), &cfg.star_detect))
+            let sky_stars = install_or_run(worker_pool.as_ref(), || {
+                sky_stars(&image, prepared_mask.as_ref(), prepared_scan_mask.as_ref(), cfg)
             });
             timings.star_detect_secs += t_sd.elapsed().as_secs_f64();
 
@@ -1289,8 +1297,10 @@ pub fn process_sequence_with_masters(
                 let t_md = Instant::now();
                 let ready = if loaded == input_frames.len() { loaded } else { loaded.saturating_sub(SCAN_REACH) };
                 while next_scan < ready {
+                    let near: Vec<_> = ring.iter().map(|c| (c.index, &c.image, c.scan_stars())).collect();
+                    let name = file_name(&input_frames[next_scan]);
                     install_or_run(worker_pool.as_ref(), || {
-                        scan_in_ring(next_scan, &ring, input_frames, prepared_scan_mask.as_ref(), alignments, tracker);
+                        scan_among((next_scan, name), &near, prepared_scan_mask.as_ref(), alignments, tracker);
                     });
                     next_scan += 1;
                 }
@@ -1968,25 +1978,33 @@ fn measure_flicker_gains(
     Ok(deflicker_gains(&lumas, &cfg.flicker))
 }
 
-/// Scans frame `index` against the frames around it, which are in `ring` as far as they exist.
-fn scan_in_ring(
-    index: usize,
-    ring: &VecDeque<CachedFrame>,
-    input_frames: &[PathBuf],
+/// The stars the meteor scan aligns by, when those of the stack may be lights on the ground.
+fn sky_stars(
+    image: &LinearImage,
+    mask: Option<&SkyMask>,
+    scan_mask: Option<&SkyMask>,
+    cfg: &StackConfig,
+) -> Option<Vec<Star>> {
+    let scan_only = scan_mask.filter(|m| mask.is_none() && !m.is_all_sky());
+    scan_only.map(|scan_mask| detect_stars(image, Some(scan_mask), &cfg.star_detect))
+}
+
+/// Scans the frame with this number and name against the frames around it, which are among
+/// `frames` as far as they exist, in order: number, picture and stars.
+fn scan_among(
+    (index, name): (usize, &str),
+    frames: &[(usize, &LinearImage, &[Star])],
     mask: Option<&SkyMask>,
     alignments: &Alignments,
     tracker: &mut MeteorTracker,
 ) {
-    let near: Vec<&CachedFrame> = ring.iter().filter(|c| c.index.abs_diff(index) <= SCAN_REACH).collect();
-    let Some(centre) = near.iter().position(|c| c.index == index) else {
+    let near: Vec<_> = frames.iter().filter(|f| f.0.abs_diff(index) <= SCAN_REACH).collect();
+    let Some(centre) = near.iter().position(|f| f.0 == index) else {
         return;
     };
-    let between = |a: usize, b: usize| {
-        let (a, b) = (near[a], near[b]);
-        alignments.get((a.index, a.scan_stars()), (b.index, b.scan_stars()))
-    };
-    let around = Around { frames: near.iter().map(|c| &c.image).collect(), centre, between: &between };
-    tracker.scan_frame(index, file_name(&input_frames[index]), &around, mask);
+    let between = |a: usize, b: usize| alignments.get((near[a].0, near[a].2), (near[b].0, near[b].2));
+    let around = Around { frames: near.iter().map(|f| f.1).collect(), centre, between: &between };
+    tracker.scan_frame(index, name, &around, mask);
 }
 
 fn file_name(path: &Path) -> &str {
@@ -2048,12 +2066,22 @@ struct RangeStacker<'a> {
     /// Brightness gain of each input frame.
     gain: &'a (dyn Fn(usize) -> f32 + Sync),
     cancel: Option<&'a AtomicBool>,
+    keep: Option<KeepMeteors>,
     /// The size of the first frame, and `sky_mask` made for it. All frames must have that size.
     size_and_mask: OnceLock<((u32, u32), Option<SkyMask>)>,
 }
 
+/// The meteors to cut out for a single stack.
+struct KeepMeteors {
+    scan: MeteorExportConfig,
+    mask: Option<Arc<SkyMask>>,
+    /// Frames of the stack whose meteors it gets.
+    frames: Vec<usize>,
+}
+
 struct RangeStack {
     image: LinearImage,
+    meteors: MeteorLight,
     compute: ComputeRunInfo,
     reference: LinearImage,
     ref_stars: Vec<Star>,
@@ -2116,6 +2144,7 @@ impl RangeStacker<'_> {
         self.stop_if_cancelled()?;
 
         let passthrough = cfg.passthrough.applies(cfg.window_size, ref_stars.len());
+        let mut numbers = Vec::with_capacity(end - start);
         let (mut aligned, mut matches_sum, mut rms_sum, mut failures) = (0, 0, 0.0f32, 0);
         let (images, transforms, ref_rel) = if passthrough {
             let mut images: Vec<&LinearImage> = others.iter().map(|(_, image, _)| image).collect();
@@ -2128,6 +2157,7 @@ impl RangeStacker<'_> {
             for (idx, image, stars) in &others {
                 if *idx > reference && ref_rel.is_none() {
                     ref_rel = Some(images.len());
+                    numbers.push(reference);
                     images.push(&ref_image);
                     transforms.push(StarTransform::identity());
                 }
@@ -2136,6 +2166,7 @@ impl RangeStacker<'_> {
                         matches_sum += tf.inlier_count;
                         rms_sum += tf.rms_error_px;
                         aligned += 1;
+                        numbers.push(*idx);
                         images.push(image);
                         transforms.push(tf);
                     }
@@ -2146,6 +2177,7 @@ impl RangeStacker<'_> {
                 }
             }
             let ref_rel = ref_rel.unwrap_or_else(|| {
+                numbers.push(reference);
                 images.push(&ref_image);
                 transforms.push(StarTransform::identity());
                 images.len() - 1
@@ -2160,10 +2192,28 @@ impl RangeStacker<'_> {
             &cfg.stack_params(),
             cfg.compute.compute_mode,
         );
-        drop(images);
         self.stop_if_cancelled()?;
+        let meteors = match self.keep.as_ref().filter(|_| !passthrough) {
+            Some(keep) => {
+                let stack = StackedFrames {
+                    numbers: &numbers,
+                    images: &images,
+                    transforms: &transforms,
+                    reference: ref_rel,
+                    plain: &image,
+                    mask: self.mask(),
+                    params: cfg.stack_params(),
+                };
+                let mut loaded: Vec<_> = others.iter().map(|(idx, image, stars)| (*idx, image, &stars[..])).collect();
+                loaded.push((reference, &ref_image, &ref_stars));
+                self.meteors(keep, &stack, loaded, load)?
+            }
+            None => MeteorLight::default(),
+        };
+        drop(images);
         Ok(Some(RangeStack {
             image,
+            meteors,
             compute,
             reference: ref_image,
             ref_stars,
@@ -2173,6 +2223,38 @@ impl RangeStacker<'_> {
             rms_sum,
             failures,
         }))
+    }
+
+    /// Scans as a run does, and cuts the meteors out against the plain stack. `loaded` holds the
+    /// frames of the stack; those around them are read with `load`.
+    fn meteors(
+        &self,
+        keep: &KeepMeteors,
+        stack: &StackedFrames,
+        loaded: Vec<(usize, &LinearImage, &[Star])>,
+        load: impl Fn(usize) -> Result<(LinearImage, Vec<Star>)>,
+    ) -> Result<MeteorLight> {
+        let (w, h) = (stack.plain.width, stack.plain.height);
+        let near = |idx: &usize| keep.frames.iter().any(|f| f.abs_diff(*idx) <= SCAN_REACH);
+        let missing = (0..self.frames.len()).filter(near).filter(|idx| loaded.iter().all(|f| f.0 != *idx));
+        let around = missing.map(|idx| load(idx).map(|(image, stars)| (idx, image, stars))).collect::<Result<Vec<_>>>()?;
+        let around = around.iter().map(|(idx, image, stars)| (*idx, image, &stars[..]));
+        let mut frames: Vec<_> = loaded.into_iter().chain(around).filter(|f| near(&f.0)).collect();
+        frames.sort_by_key(|f| f.0);
+
+        let mask = keep.mask.as_ref().map(|m| fit_mask(m, w, h, self.cfg));
+        let sky: Vec<_> = frames.iter().map(|f| sky_stars(f.1, self.mask(), mask.as_ref(), self.cfg)).collect();
+        for (frame, sky) in frames.iter_mut().zip(&sky) {
+            frame.2 = sky.as_deref().unwrap_or(frame.2);
+        }
+        let alignments = Alignments::new(self.cfg.align, (w, h));
+        let mut tracker =
+            MeteorTracker::new(keep.scan.clone(), self.cfg.align, w, h, OutputGamma::Linear, 0.0).without_layers();
+        for &frame in &keep.frames {
+            self.stop_if_cancelled()?;
+            scan_among((frame, ""), &frames, mask.as_ref(), &alignments, &mut tracker);
+        }
+        Ok(stack.meteors(&tracker, |frame| keep.frames.contains(&frame), mask.as_ref()).0)
     }
 }
 
@@ -2318,7 +2400,22 @@ fn preview_single_window_in_current_pool(
         .keyframes
         .exif_compensation
         .then(|| sequence_exif_gains(input_frames));
+    let mut found = ScanMask::default();
+    let mut keep = None;
+    if let Some((scan, true)) = cfg.meteor_scan(true) {
+        found = find_scan_mask(input_frames, sky_mask, cfg, None)?;
+        // A frame that is the reference of an output shows what that output gets.
+        let windows = cfg.windows(input_frames.len()).unwrap_or_default();
+        let output = windows.iter().position(|(start, _, reference)| start + reference == center);
+        let frames = match output {
+            Some(_) => (start..end).filter(|&frame| owner(&windows, frame) == output).collect(),
+            None => vec![center],
+        };
+        keep = Some(KeepMeteors { scan, mask: found.mask.clone(), frames });
+    }
+    let searched = sky_mask.is_none() && cfg.found_scan_mask.is_none();
     let stacker = RangeStacker {
+        keep,
         frames: input_frames,
         dark: master_dark,
         flat: master_flat,
@@ -2371,6 +2468,9 @@ fn preview_single_window_in_current_pool(
         star_color_refs,
         corrected_image,
         star_correction,
+        meteors: (!stack.meteors.is_empty()).then(|| Arc::new(stack.meteors)),
+        scan_mask: found.mask.filter(|_| searched),
+        scan_mask_note: found.note,
     })
 }
 
@@ -2463,6 +2563,7 @@ mod tests {
         };
         let cfg = StackConfig { window_size: 2, ..Default::default() };
         let stacker = RangeStacker {
+            keep: None,
             frames: &frames,
             dark: None,
             flat: None,

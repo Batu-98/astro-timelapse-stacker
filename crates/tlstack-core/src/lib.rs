@@ -97,7 +97,7 @@ pub use layered_tiff::{
     SparseRgbaSpan,
 };
 pub use meteor::{
-    MeteorCoordMode, MeteorExportConfig, MeteorReport, MeteorSensitivity, TrailClass,
+    MeteorCoordMode, MeteorExportConfig, MeteorLight, MeteorReport, MeteorSensitivity, TrailClass,
 };
 pub use pipeline::{
     build_calibration_masters, plan_windows, prepare_mask, preview_single_window,

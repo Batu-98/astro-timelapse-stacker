@@ -64,6 +64,17 @@ impl MeteorLight {
         placed
     }
 
+    /// What `with` has more than `without`. For tests.
+    #[doc(hidden)]
+    pub fn between(with: &LinearImage, without: &LinearImage) -> Self {
+        let light = |x, y| {
+            let (a, b) = (with.get_rgb_f32(x, y), without.get_rgb_f32(x, y));
+            std::array::from_fn(|c| a[c] - b[c])
+        };
+        let row = |y| Row { x: 0, y, light: (0..with.width).map(|x| light(x, y)).collect() };
+        MeteorLight { size: (with.width, with.height), rows: (0..with.height).map(row).collect() }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }

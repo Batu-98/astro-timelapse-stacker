@@ -4,6 +4,7 @@
 mod auto_mask;
 mod catalog;
 mod ffmpeg;
+mod meteors;
 mod preview;
 mod rc_astro;
 mod runs;
@@ -14,6 +15,7 @@ mod tests;
 pub(crate) use auto_mask::MaskSearch;
 pub(crate) use catalog::CatalogStatus;
 pub(crate) use ffmpeg::{FfmpegStatus, FFMPEG_HINT};
+pub(crate) use meteors::ScanFrames;
 pub(crate) use rc_astro::RcAstroStatus;
 
 use crate::prelude::*;
@@ -93,6 +95,7 @@ impl TlStackApp {
         preset.video_quality = self.video_quality;
         preset.enable_meteor_tiff = self.enable_meteor_tiff;
         preset.meteor_sensitivity = self.meteor_sensitivity;
+        preset.keep_meteors = self.cfg.keep_meteors.is_some();
         preset.meteor_align_to_ref = self.meteor_align_to_ref;
         preset.meteor_filename = self.meteor_filename.clone();
         preset
@@ -388,6 +391,7 @@ impl TlStackApp {
         self.current_image = None;
         self.stacked_preview = None;
         self.corrected_preview = None;
+        self.preview_meteors = None;
         self.preview_stars.clear();
         self.preview_stats.clear();
         self.view_mode = PreviewViewMode::Original;
@@ -551,6 +555,7 @@ impl TlStackApp {
         self.preview_full_res = false;
         self.stacked_preview = None;
         self.corrected_preview = None;
+        self.preview_meteors = None;
         self.stacked_tex = None;
         self.preview_stars.clear();
         self.view_mode = PreviewViewMode::Original;

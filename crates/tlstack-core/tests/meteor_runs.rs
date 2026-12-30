@@ -6,7 +6,10 @@ use tlstack_core::image_buf::{DecodedFrame, LinearImage, SkyMask};
 use tlstack_core::io::{decode_frame, save_image, InputColorSpace, OutputFormat, OutputGamma};
 use tlstack_core::meteor::{scan_frames, MeteorCoordMode, MeteorExportConfig, MeteorSensitivity};
 use tlstack_core::compute::ComputeMode;
-use tlstack_core::pipeline::{process_sequence, EdgeHandling, KeptMeteors, RunReport, StackConfig};
+use tlstack_core::pipeline::{
+    preview_single_window, process_sequence, EdgeHandling, KeptMeteors, PreviewResult, RunReport, StackConfig,
+};
+use tlstack_core::transform::Orientation;
 use tlstack_core::stack::{GroundMode, StackMode};
 use tlstack_core::synthetic::{generate_synthetic_sequence, SyntheticSceneConfig, SyntheticSequence};
 
@@ -446,4 +449,69 @@ fn cpu_and_gpu_keep_the_same_meteor() {
         let near = a.data.iter().zip(&b.data).filter(|(x, y)| x.abs_diff(**y) <= 4).count();
         assert!(near as f64 >= 0.995 * a.data.len() as f64, "only {near} of {} values agree", a.data.len());
     }
+}
+
+/// The stacked preview as the app shows it, and the light of the meteors in it.
+fn shown(preview: &PreviewResult) -> (LinearImage, f64) {
+    let mut img = preview.stacked_image.clone();
+    if let Some(light) = &preview.meteors {
+        light.add_to(&mut img, Orientation::IDENTITY);
+    }
+    let light = added(&img, &preview.stacked_image);
+    (img, light)
+}
+
+#[test]
+fn the_preview_shows_the_meteors_of_the_export() {
+    let folder = Folder::new("keep_preview");
+    let (seq, meteors) = meteor_night();
+    let paths = folder.save(&seq.frames);
+    let mask = Some(&seq.ground_truth_mask);
+    let light_of = |frame: usize| meteors.iter().find(|(f, _)| *f == frame).map_or(0.0, |(_, light)| *light);
+    let near = |got: f64, want: f64| (got - want).abs() <= 0.15 * want;
+
+    // Blocks: the reference shows the meteors of its whole block, any other frame its own.
+    let blocks = StackConfig { stride: 3, ..keeping(&folder) };
+    let export = run(&paths, &folder.0.join("blocks"), mask, &blocks).output_paths;
+    for (output, reference) in [1, 4, 7].into_iter().enumerate() {
+        let preview = preview_single_window(&paths, reference, mask, &[], &[], &blocks).unwrap();
+        assert!(shown(&preview).0.data == picture(&export[output]).data, "block {output} differs");
+    }
+    for (frame, want) in [(0, light_of(0)), (3, 0.0), (8, light_of(8))] {
+        let preview = preview_single_window(&paths, frame, mask, &[], &[], &blocks).unwrap();
+        assert!(near(shown(&preview).1, want), "frame {frame}: {} instead of {want}", shown(&preview).1);
+        assert_eq!(preview.meteors.is_some(), want > 0.0);
+    }
+
+    // Sliding windows reuse alignments in a run, so the last digits may differ.
+    let sliding = StackConfig { edge_handling: EdgeHandling::KeepFrameCount, ..keeping(&folder) };
+    let export = run(&paths, &folder.0.join("sliding"), mask, &sliding).output_paths;
+    for frame in [4, 5, 7] {
+        let preview = preview_single_window(&paths, frame, mask, &[], &[], &sliding).unwrap();
+        let (img, light) = shown(&preview);
+        assert!(near(light, light_of(frame)), "frame {frame}: {light}");
+        let written = picture(&export[frame]);
+        let apart: f64 = img.data.iter().zip(&written.data).map(|(a, b)| a.abs_diff(*b) as f64).sum();
+        assert!(apart / (img.data.len() as f64) < 65.0, "frame {frame}: {apart}");
+    }
+
+    let off = StackConfig { keep_meteors: None, ..sliding };
+    assert!(preview_single_window(&paths, 4, mask, &[], &[], &off).unwrap().meteors.is_none());
+}
+
+#[test]
+fn the_preview_gives_back_the_mask_it_searched() {
+    let folder = Folder::new("keep_preview_mask");
+    let (mut seq, _) = meteor_night();
+    rocks(&mut seq);
+    let paths = folder.save(&seq.frames);
+    let mut cfg = keeping(&folder);
+    let first = preview_single_window(&paths, 4, None, &[], &[], &cfg).unwrap();
+    let found = first.scan_mask.clone().expect("searched");
+    cfg.found_scan_mask = Some(found);
+    let second = preview_single_window(&paths, 4, None, &[], &[], &cfg).unwrap();
+    assert!(second.scan_mask.is_none(), "not searched again");
+    assert!(shown(&first).1 > 0.0 && shown(&first).0.data == shown(&second).0.data);
+    let given = preview_single_window(&paths, 4, Some(&seq.ground_truth_mask), &[], &[], &cfg).unwrap();
+    assert!(given.scan_mask.is_none() && given.scan_mask_note.is_none());
 }
