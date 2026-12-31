@@ -24,7 +24,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - **Why the stars stay sharp:** Between frames `1`, `2`, and `3`, the Earth rotates slightly, so the stars shift. For every window, Astro Timelapse Stacker aligns the stars from neighboring frames onto the middle frame before blending — while keeping the landscape/horizon frozen in place.
 - **Why noise & airplanes disappear:** Random sensor grain and fast-moving airplane or satellite streaks only show up in a single frame of the window, so blending the window cancels them out automatically.
 - **What `Window Size (N)` and `Stride` mean:**
-  - **`Window Size (N)`** = how many neighboring photos are stacked for each output frame (e.g., `N = 3` or `5`; higher = cleaner sky).
+  - **`Window Size (N)`** = how many neighboring photos are stacked for each output frame (e.g., `N = 3` or `5`; higher = cleaner sky). `N = 1` turns stacking off: every photo becomes one output frame, with all other settings still applied but no noise reduction.
   - **`Stride (S)`** = how many frames the window jumps forward each step:
     - `stride = 1` *(Sliding)*: `[1,2,3]`, `[2,3,4]`, `[3,4,5]` — keeps your timelapse smooth and nearly full length.
     - `stride = N` *(Blocks)*: `[1,2,3]`, `[4,5,6]`, `[7,8,9]` — groups frames into non-overlapping blocks for a shorter, faster timelapse.
@@ -35,7 +35,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 ### Core Stacking, Calibration & Alignment
 - **Sliding-Window & Block Stacking**: Configurable window size (`N >= 1`) and stride (`S >= 1`), with `FullWindowsOnly` or `KeepFrameCount` edge handling.
 - **Ring-Buffer Streaming Engine**: Each frame is decoded, calibrated, demosaiced, and star-detected **exactly once**, keeping peak RAM tightly bounded even on 500+ frame 24–60 MP RAW sequences.
-- **RAW + Standard Image Support**: Reads CR2, CR3, ARW, NEF, DNG, RAF, ORF, RW2, FITS (mono, Bayer, RGB), and 16-bit TIFF/PNG/JPEG (auto-deduplicating RAW+JPEG pairs); outputs 16-bit TIFF, 16-bit PNG, or 8-bit JPEG with selectable `sRGB`, `Rec.709`, or `Linear` transfer curve, or linear 32-bit float FITS with a WCS header when plate solving is on.
+- **RAW + Standard Image Support**: Reads camera RAW (CR2, CR3, NEF, NRW, ARW, SRF, SR2, DNG, RAF, ORF, RW2, PEF, SRW, 3FR, IIQ, RWL), FITS (`.fits`, `.fit`, `.fts`; mono, Bayer, RGB), TIFF, PNG and JPEG (auto-deduplicating RAW+JPEG pairs); outputs 16-bit TIFF, 16-bit PNG, or 8-bit JPEG with selectable `sRGB`, `Rec.709`, or `Linear` transfer curve, or linear 32-bit float FITS with a WCS header when plate solving is on.
 - **Pre-Demosaic Calibration**: Streaming Master Dark, channel-normalized Master Flat, and star-preserving Hot/Cold Pixel removal directly on Bayer CFA sensor data before Malvar-He-Cutler demosaicing.
 - **EXIF & Sensor Optics Resolver**: Reads camera/lens exposure metadata from RAW and TIFF/JPEG (`tlstack info` reports plate scale, FOV, and per-frame relative EV from the bundled camera sensor table, with manual overrides).
 - **Starless / Daytime Passthrough**: Automatically detects twilight, daytime, or cloudy frames below the star threshold and routes them through configurable `reference` or unaligned `blend` passthrough instead of failing.
@@ -44,13 +44,13 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - **Plate Solving (optional star catalog)**: Blind and hinted plate solving of every stacked window against a Gaia/Hipparcos star catalog (`tlstack solve`, `tlstack stack --plate-solve`): centre RA/Dec, roll, field of view, refined focal length, radial distortion `k1` and principal point, with a focal-length sweep for lenses that report none. Made for wide fields; pictures narrower than about 8° are not expected to solve. The catalog (about 13 MB) is downloaded separately under its own CC BY-NC 3.0 IGO data licence; nothing is downloaded unless you ask.
 - **Find Sky (GUI)**: One click finds the sky mask of a tripod sequence from up to 12 frames: stars and clouds move, the ground stays still. No AI model and no download. Correct the result with the brush; sky seen through branches counts as ground.
 - **Single Image Stack (GUI)**: Switch the `Output` card to *Single image* to combine every included frame into one low-noise still, with the same calibration, sky mask, astro, develop and watermark settings. The frame open in the preview is the reference. Free RAM is checked first (about 6 bytes per pixel and frame: 150 frames of 24 MP need 22 GB). When it is short, the app asks whether to process in parts through a temporary file in the output folder: the same result with about 2-3 GB of RAM for 24 MP frames. An existing file is never overwritten.
-- **Airplane / Satellite Trail Removal**: Robust MAD-based **Kappa-Sigma Clipping** (plus optional $N=2$ bright-streak guard & per-window sky brightness normalization for twilight/moonrise transitions).
+- **Airplane / Satellite Trail Removal**: Robust MAD-based **Kappa-Sigma Clipping** (plus optional $N=2$ bright-streak guard & per-window sky brightness normalization for twilight/moonrise transitions). With normalization on, each timelapse frame gets the mean sky brightness of its window, so the flicker of single photos is not carried over.
 
 ### Astro Processing, Develop, Holy Grail & Masks
 - **Astro Settings**: Independent ON/OFF toggles for ramp-preserving **Anti-Flicker**, **Star Masking & Saturation**, **Star Shape Correction** (learns from the sequence itself how the lens smears stars towards the corners and puts that light back into them; no AI, no catalog), halo-preserving **Star Reduction**, **Star Color Calibration** (catalog-free, or photometric against Gaia star colours), and star-protected **Chroma Denoise**.
 - **RC Astro (optional)**: Runs your own licensed **BlurXTerminator** and **NoiseXTerminator** on every stacked frame. Off by default; see [RC Astro](#rc-astro-optional).
 - **Standalone Develop & Tone Curves**: Global adjustments (`Temp`, `Tint`, `Stretch` with one-click Auto for night skies, `Exposure`, `Contrast`, `Highlights`, `Shadows`, `Whites`, `Blacks`, `Texture`, `Clarity`, `Dehaze`, `Deblur`, `Vibrance`, `Saturation`) plus RGB/channel Tone Curves (monotone cubic Hermite spline + 16-bit LUT).
-- **Crop**: One crop per sequence, set on the preview with free or locked aspect ratio (`C`, or `--crop 16:9`), applied last to frames, video, FITS (including the sky coordinates) and meteor layers.
+- **Crop**: One crop per sequence, set on the preview with free or locked aspect ratio (`C`, or `--crop 16:9`), applied last to frames, single images, video, FITS (including the sky coordinates) and meteor layers, and saved in the sidecar. Stacking and adjustments still use the whole frame.
 - **Holy Grail Keyframes & Sidecars**: Automatic EXIF exposure-step compensation (`ISO` / shutter / aperture jumps) + cubic keyframe interpolation, persisted in non-destructive `sequence.tlstack.xml` sidecars alongside **read-only** Lightroom/ACR `.xmp` import (`--import-xmp`, never modifies source files).
 - **Streamlined Layered Masks**: Non-destructive local adjustments (`Exposure`, `Contrast`, `WB / Tint`, `Saturation`, `Opacity`, proportional `Feather`, `Invert`) across 4 mask types — `Radial Gradient` (interactive canvas handles), `Brush Mask` (with eraser and undo/redo), `Auto Sky`, and `Foreground` — saved in `.tlstack.xml`.
 
@@ -63,7 +63,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 
 ### Lightweight Native Desktop GUI (`egui`)
 - **Dark / Light / System themes** (top-right switch, remembered between runs) with Phosphor icons throughout; the preview canvas stays dark in both themes.
-- **Menu bar** (`File` / `View` / `Settings` / `Help`) with a preset picker that flags unsaved changes as *modified*, plus a **Program Settings** modal (`Compute Backend`, `Eco`/`Balanced`/`Max` CPU profiles, thread cap, and Proxy `StageCache` budget).
+- **Menu bar** (`File` / `View` / `Settings` / `Help`) with a preset picker that flags unsaved changes as *modified*, plus a **Program Settings** modal (`Star catalog`, `Video export (FFmpeg)`, `Compute Backend`, `Eco`/`Balanced`/`Max` CPU profiles and thread cap, Proxy resolution and `StageCache` budget, mask overlay, and `RC Astro`).
 - **8-card icon accordion** sidebar (`Sequence & Calibration`, `Sliding Window`, `Star Alignment & Stacking`, `Astro Settings`, `Freeze Ground & Sky Mask`, `Photo Adjustments & Masks`, `Output`, `Batch Queue`) with one-line summaries and status dots.
 - **Viewport toolbar** (`Original / Split / Stacked`, `Auto Res` toggle: automatic redraw at the resolution the zoom needs / full-res `Refresh`, View EV, and a *Tools* pop-up with `90° CCW / 90° CW / Flip H / Flip V`) and a **contextual mask toolbar** floating over the preview when editing the Sky Mask (`B` / `E` / `H` open it from anywhere).
 - **Bottom frame scrubber** showing the active stacking window, keyframe markers, and excluded frames, with progress and Cancel while a batch runs.
@@ -84,7 +84,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 ## Prerequisites
 
 - **Rust** toolchain (Edition 2021; CI pins `1.100.1`)
-- **FFmpeg** (optional — only required for direct `--video` / GUI video export). On Windows the GUI installs it under **Settings ▸ Video export (FFmpeg)**. Otherwise it is found on `PATH` or next to the program, or you choose it in Settings or with `--ffmpeg <PATH>`
+- **FFmpeg** (optional — only required for direct `--video` / GUI video export). On Windows the GUI installs it under **Settings ▸ Video export (FFmpeg)**, and the CLI uses that copy too. Otherwise it is found next to the program or on `PATH`, or you choose it in Settings or with `--ffmpeg <PATH>`
 - **Vulkan / DX12 / Metal GPU** (optional — falls back to CPU automatically when no compatible hardware adapter is found)
 
 ## Quick Start
@@ -165,6 +165,24 @@ tlstack stack \
   --watermark-opacity 0.75
 ```
 
+Open up a faint night sky, thin out the veil of haze and light pollution, and crop every output to 16:9:
+
+```bash
+tlstack stack \
+  --input ./demo_in \
+  --output ./demo_out \
+  --window 5 \
+  --mask ./demo_in/sky_mask.png \
+  --anti-flicker \
+  --dev-stretch 40 \
+  --dev-dehaze 30 \
+  --crop 16:9
+```
+
+- `--dev-stretch` is made for night sequences, not for sunset or sunrise. It makes small brightness jumps easier to see, so use it together with `--anti-flicker`.
+- `--dev-sky-black` also needs `--dev-sky-level`, or a sidecar saved in the GUI after **Stretch ▸ Auto**, which measures the sky for you.
+- `--crop` also takes `X,Y,W,H` in pixels of the rotated / flipped frame, or `none` to ignore the crop of the sidecar.
+
 Save and reuse a TOML preset (any CLI flag overrides the preset):
 
 ```bash
@@ -243,13 +261,18 @@ Press `?` in the app for the full list. Single-letter keys are ignored while a t
 | `V` | Cycle Original → Split → Stacked |
 | `F` / `1` | Fit to viewport / 1:1 pixels at full resolution — or double-click in Pan mode |
 | `L` / `S` / `M` | Frames panel / alignment stars / sky mask overlay |
+| `C` | Open the crop tool / keep the crop |
+| `Enter` / `Esc` | Keep / undo the crop while the crop tool is open |
 | `P` / `B` / `E` / `H` | Pan / Paint Sky / Erase Ground / Horizon Line (`B`, `E`, `H` open the mask tools) |
 | `[` / `]` | Decrease / Increase brush size (sky mask or active mask layer) |
 | `Ctrl+Z` | Undo mask edit (the mask layers while the Photo Adjustments & Masks card is open, else the sky mask) |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo mask layer edit |
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | New session / Open input folder / Save preset as… |
-| `?` / `Esc` | Show / close the shortcuts window |
+| `?` | Show / close the shortcuts window |
+| `Esc` | Close the open window or dialog with the safe answer, one at a time |
 | Middle / Right-drag | Pan viewport with any tool active |
+| `Shift`+click / Right-click (Frames panel) | Include or exclude a range (on the checkboxes) / exclude before or after, include only this frame |
+| Double-click a slider | Reset an adjustment or mask slider |
 
 ## Known Issues
 
@@ -261,6 +284,7 @@ Press `?` in the app for the full list. Single-letter keys are ignored while a t
 - [ROADMAP_PLAN.md](ROADMAP_PLAN.md) — Architecture, shipped phases (`v0.3.0`–`v0.7.0`), open questions, and engineering rules
 - [docs/hardening-plan.md](docs/hardening-plan.md) — Pre-Phase 6 verification, CI, and licence hygiene tracker
 - [docs/manual-test-checklist.md](docs/manual-test-checklist.md) — End-of-phase manual GUI & export QA checklist
+- [docs/star-correction-findings.md](docs/star-correction-findings.md) — How star shape correction was tested on real nights, with measurements
 - [CHANGELOG.md](CHANGELOG.md) — Release history (`v0.1.0` – `v0.7.1`)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Language policy, CI checks, and PR guidelines
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Third-party crate licences and data notices
