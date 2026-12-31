@@ -10,7 +10,7 @@ step finishes.
 | 2 | Licence hygiene (`THIRD_PARTY_NOTICES`, Gaia check) | — | Done |
 | 3 | Manual GUI session | Maintainer + a real sequence | Waiting |
 | 4 | Real data (`tests/TL01`, Lightroom `.xmp`) | Maintainer's files | Done (2026-12-17) |
-| 5 | Parallelise the astro stage on CPU (optional) | Step 4 | Done (2026-12-17); not committed yet |
+| 5 | Parallelise the astro stage on CPU (optional) | Step 4 | Done (2026-12-17) |
 | 6 | Split `actions.rs` | — | Done |
 
 ## 1. CI

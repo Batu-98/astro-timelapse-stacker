@@ -800,14 +800,16 @@ impl TlStackApp {
                         if let Some(d) = dark_cache.get(&key) {
                             Some(Arc::clone(d))
                         } else {
-                            let built = Arc::new(
-                                job.cfg
-                                    .compute
-                                    .run_in_pool(|| {
-                                        build_master_dark_from_paths(&job.dark_frames, job.cfg.input_color)
-                                    })
-                                    .map_err(|e| format!("{}: {e}", job.label))?,
-                            );
+                            let built = match job.cfg.compute.run_in_pool(|| {
+                                build_master_dark_from_paths(&job.dark_frames, job.cfg.input_color)
+                            }) {
+                                Ok(d) => Arc::new(d),
+                                Err(TlError::Cancelled) => return Err("Cancelled".to_string()),
+                                Err(e) => {
+                                    skipped.push(format!("{}: {e}", job.label));
+                                    continue;
+                                }
+                            };
                             let _ = tx.send(WorkerMsg::MastersBuilt {
                                 dark_key: Some(key.clone()),
                                 dark: Some(Arc::clone(&built)),
@@ -825,14 +827,16 @@ impl TlStackApp {
                         if let Some(f) = flat_cache.get(&key) {
                             Some(Arc::clone(f))
                         } else {
-                            let built = Arc::new(
-                                job.cfg
-                                    .compute
-                                    .run_in_pool(|| {
-                                        build_master_flat_from_paths(&job.flat_frames, job.cfg.input_color)
-                                    })
-                                    .map_err(|e| format!("{}: {e}", job.label))?,
-                            );
+                            let built = match job.cfg.compute.run_in_pool(|| {
+                                build_master_flat_from_paths(&job.flat_frames, job.cfg.input_color)
+                            }) {
+                                Ok(f) => Arc::new(f),
+                                Err(TlError::Cancelled) => return Err("Cancelled".to_string()),
+                                Err(e) => {
+                                    skipped.push(format!("{}: {e}", job.label));
+                                    continue;
+                                }
+                            };
                             let _ = tx.send(WorkerMsg::MastersBuilt {
                                 dark_key: None,
                                 dark: None,
@@ -865,16 +869,15 @@ impl TlStackApp {
                     );
                     let report = match report {
                         Ok(report) => report,
-                        // The other jobs may well fit: go on with them.
-                        Err(
-                            e @ (TlError::NotEnoughMemory { .. }
-                            | TlError::NotEnoughDisk { .. }
-                            | TlError::TempFile(_)),
-                        ) => {
-                            skipped.push(format!("{}: {e}", job.label));
+                        Err(TlError::Cancelled) => return Err("Cancelled".to_string()),
+                        Err(_) if cancel.load(Ordering::Relaxed) => {
+                            return Err("Cancelled".to_string());
+                        }
+                        // A failing job must not drop the jobs after it.
+                        Err(e) => {
+                            skipped.push(format!("{} ({}): {e}", job.label, job.input_dir.display()));
                             continue;
                         }
-                        Err(e) => return Err(format!("Job '{}' ({}): {e}", job.label, job.input_dir.display())),
                     };
                     if report.frames_combined > 0 && report.passthrough_frames > 0 {
                         remarks.push(format!(

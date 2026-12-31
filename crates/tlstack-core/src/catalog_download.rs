@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::catalog::{is_plain_file_name, sha256_file, CatalogError, StarCatalog};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 const MANIFEST_FILE: &str = "manifest.json";
 const LICENCE_FILE: &str = "LICENSE-DATA.txt";
@@ -167,9 +168,17 @@ fn download_and_install(
 }
 
 pub(crate) fn new_agent() -> ureq::Agent {
+    new_agent_with_timeouts(CONNECT_TIMEOUT, READ_TIMEOUT)
+}
+
+fn new_agent_with_timeouts(connect: Duration, read: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_resolve(Some(connect))
+        .timeout_connect(Some(connect))
+        .timeout_send_request(Some(connect))
+        .timeout_recv_response(Some(read))
+        .timeout_per_read(Some(read))
         .build()
         .into()
 }
@@ -190,10 +199,13 @@ pub(crate) fn fetch_file(
     }
 
     let url = format!("{base_url}{name}");
-    let response = agent
-        .get(&url)
-        .call()
-        .map_err(|e| DownloadError::Network(e.to_string()))?;
+    let response = agent.get(&url).call().map_err(|e| {
+        if cancel.load(Ordering::Relaxed) {
+            DownloadError::Cancelled
+        } else {
+            DownloadError::Network(e.to_string())
+        }
+    })?;
 
     let status = response.status().as_u16();
     if status == 404 {
@@ -234,7 +246,13 @@ pub(crate) fn fetch_file(
                 });
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(DownloadError::Network(e.to_string())),
+            Err(e) => {
+                return Err(if cancel.load(Ordering::Relaxed) {
+                    DownloadError::Cancelled
+                } else {
+                    DownloadError::Network(e.to_string())
+                });
+            }
         }
     }
 
@@ -349,6 +367,7 @@ mod tests {
         Normal,
         Corrupt(String),
         DropAfter(String, usize),
+        StallAfter(String, usize, Arc<AtomicBool>),
         NotFoundAll,
     }
 
@@ -409,6 +428,9 @@ mod tests {
                                     ServerBehaviour::DropAfter(name, n) if name == path => {
                                         (*n).min(full_len)
                                     }
+                                    ServerBehaviour::StallAfter(name, n, _) if name == path => {
+                                        (*n).min(full_len)
+                                    }
                                     _ => full_len,
                                 };
                                 let headers = format!(
@@ -417,6 +439,18 @@ mod tests {
                                 let _ = stream.write_all(headers.as_bytes());
                                 let _ = stream.write_all(&body[..send_len]);
                                 let _ = stream.flush();
+                                if let ServerBehaviour::StallAfter(name, _, release) = &behaviour {
+                                    if name == path {
+                                        let deadline =
+                                            std::time::Instant::now() + Duration::from_secs(5);
+                                        while !release.load(Ordering::Relaxed)
+                                            && !stop_flag.load(Ordering::Relaxed)
+                                            && std::time::Instant::now() < deadline
+                                        {
+                                            std::thread::sleep(Duration::from_millis(10));
+                                        }
+                                    }
+                                }
                             } else {
                                 let _ = stream.write_all(
                                     b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -744,5 +778,54 @@ mod tests {
         assert!(matches!(err, DownloadError::Cancelled));
         assert!(!target.exists());
         assert!(!partial.exists());
+    }
+
+    #[test]
+    fn stalled_download_times_out_and_cancels() {
+        let mut files = HashMap::new();
+        files.insert("big.bin".to_string(), vec![42u8; 4096]);
+        let release = Arc::new(AtomicBool::new(false));
+        let server = TestServer::start(
+            files,
+            ServerBehaviour::StallAfter("big.bin".to_string(), 16, Arc::clone(&release)),
+        );
+        let work = TempDir::new("stall");
+        let agent = new_agent_with_timeouts(Duration::from_secs(2), Duration::from_millis(200));
+
+        let err = fetch_file(
+            &agent,
+            &server.base_url(),
+            "big.bin",
+            &work.path().join("a.bin"),
+            &AtomicBool::new(false),
+            &mut 0,
+            &mut 0,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, DownloadError::Network(_)), "{err:?}");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let err = fetch_file(
+            &agent,
+            &server.base_url(),
+            "big.bin",
+            &work.path().join("b.bin"),
+            &cancel,
+            &mut 0,
+            &mut 0,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        canceller.join().unwrap();
+        release.store(true, Ordering::Relaxed);
+        assert!(matches!(err, DownloadError::Cancelled), "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

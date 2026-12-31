@@ -47,3 +47,22 @@ jobs:
         run: cargo build --release --workspace --locked
       - name: Third-party notices are up to date
         run: python tools/third_party_notices.py --check
+  check-unix:
+    name: build, test core (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev pkg-config
+      - name: Test core
+        run: cargo test --release -p tlstack-core --locked
+      - name: Build
+        run: cargo build --release --workspace --locked

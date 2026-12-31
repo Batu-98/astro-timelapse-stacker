@@ -1702,6 +1702,37 @@ fn queue_reports_skipped_jobs() {
 }
 
 #[test]
+fn queue_continues_after_unreadable_frame() {
+    let mut app = small_timelapse_app("queue_bad_frame");
+    app.add_current_to_queue();
+    app.add_current_to_queue();
+    let bad_dir = temp_frames_dir("queue_bad_in", &[]);
+    let bad_file = bad_dir.join("broken.tif");
+    std::fs::write(&bad_file, b"not a tiff").unwrap();
+    let out1 = bad_dir.join("out1");
+    let out2 = bad_dir.join("out2");
+    let mut bad_frames = app.batch_queue[1].input_frames.clone();
+    bad_frames[0] = bad_file;
+    app.batch_queue[0].label = "BadJob".into();
+    app.batch_queue[0].input_dir = bad_dir.clone();
+    app.batch_queue[0].input_frames = bad_frames;
+    app.batch_queue[0].output_dir = out1;
+    app.batch_queue[1].label = "GoodJob".into();
+    app.batch_queue[1].output_dir = out2;
+    app.start_batch_queue();
+    assert!(app.is_batch_running);
+    wait_for_batch(&mut app);
+    let (kind, text) = last_toast(&app);
+    assert!(
+        kind == ToastKind::Warning
+            && text.contains("Queue done! 1 job(s)")
+            && text.contains("BadJob")
+            && text.contains("broken.tif"),
+        "{text}"
+    );
+}
+
+#[test]
 fn queued_single_image_with_starless_reference_warns() {
     let dir = temp_frames_dir("single_starless", &[]);
     for i in 0..3 {

@@ -17,6 +17,9 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
 ### Fixed
 - **The command line no longer writes over the source photos.** With the same folder for input and output and a matching `--prefix`, TIFF, PNG, JPEG and FITS photos were replaced without a word. Such a run now stops before it writes anything, as in the app; dark and flat frames are protected too. Both programs also warn when the stacked frames go into the folder of the photos, because the next run would take them for photos.
+- **One failing job no longer stops the rest of the queue.** In the batch queue, a job that fails (for example because of an unreadable frame or calibration file) is reported and skipped so the jobs after it still run. Cancelling still stops the queue.
+- **Stalled star catalog and FFmpeg downloads now time out and can be cancelled.** Time limits now cover DNS lookup, sending the request, waiting for response headers and each read, instead of only connecting.
+- **Cancelled or failed video exports no longer leave a short video under its final name.** Video is written to a temporary file next to the target and renamed only after FFmpeg exits cleanly.
 - **The meteor scan finds the real meteors and far fewer false ones.** It took clouds, tree tops and lamps for meteors, cut trails short and missed faint ones. It now follows each trail to its ends and compares it with the two frames before and after. On 95 real photos the number of trails marked *Meteor* fell from 31 to 7, and all 5 known meteors are among them.
 - **Image sequences and videos flicker less.** Each stack took over the sky brightness of its middle frame, so it repeated the flicker of that one frame. It now has the mean brightness of all its frames. On a real night sequence with 5 frames per stack, the sky flicker fell from 0.40% to 0.05%. Single images are unchanged.
 
