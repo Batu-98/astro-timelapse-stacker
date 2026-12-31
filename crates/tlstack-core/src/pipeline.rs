@@ -10,7 +10,7 @@ use crate::cache::ScaledRadius;
 use crate::catalog::StarCatalog;
 use crate::develop::{apply_develop, DevelopConfig};
 use crate::exif::{read_frame_meta, resolve_optics, FrameMeta, OpticsOverride};
-use crate::keyframes::{sequence_exif_gains, KeyframeConfig};
+use crate::keyframes::{sequence_exif_gains, KeyframeConfig, ResolvedKeyframes};
 use crate::crop::Crop;
 use crate::masks::{MaskPlanes, MaskStack};
 use crate::calibration::{
@@ -1276,46 +1276,20 @@ pub fn process_sequence_with_masters(
             match expected_dims {
                 None => {
                     expected_dims = Some((image.width, image.height));
-                    if sky_mask.is_some() {
-                        prepared_mask = prepare_mask(sky_mask, image.width, image.height, cfg);
-                    }
-                    prepared_scan_mask =
-                        scan_mask.mask.as_ref().map(|m| fit_mask(m, image.width, image.height, cfg));
-                    if let (Some(vcfg), Some(ffmpeg)) = (&cfg.video_export, &ffmpeg) {
-                        let t_vw = Instant::now();
-                        let (vid_w, vid_h) =
-                            cfg.crop.output_dimensions((image.width, image.height), cfg.orientation);
-                        video_writer = Some(FfmpegVideoWriter::spawn_with_options(
-                            ffmpeg,
-                            &vcfg.output_path,
-                            vid_w,
-                            vid_h,
-                            vcfg.fps,
-                            vcfg.codec,
-                            vcfg.resolution,
-                            vcfg.aspect,
-                            vcfg.fit_mode,
-                            vcfg.quality,
-                            cfg.output_gamma,
-                            cfg.exposure_stops,
-                        )?);
-                        timings.write_secs += t_vw.elapsed().as_secs_f64();
-                    }
-                    if let Some((mcfg, _)) = &scan {
-                        scan_alignments = Some(Alignments::new(cfg.align, (image.width, image.height)));
-                        let tracker = MeteorTracker::new(
-                            mcfg.clone(),
-                            cfg.align,
-                            image.width,
-                            image.height,
-                            cfg.output_gamma,
-                            cfg.exposure_stops,
-                        )
-                        .with_orientation(cfg.orientation)
-                        .with_crop(cfg.crop.pixels((image.width, image.height), cfg.orientation));
-                        let layers = cfg.meteor_export.is_some();
-                        meteor_tracker = Some(if layers { tracker } else { tracker.without_layers() });
-                    }
+                    prepare_first_frame_outputs(
+                        (image.width, image.height),
+                        sky_mask,
+                        &scan_mask,
+                        scan.as_ref(),
+                        ffmpeg.as_deref(),
+                        cfg,
+                        &mut prepared_mask,
+                        &mut prepared_scan_mask,
+                        &mut video_writer,
+                        &mut scan_alignments,
+                        &mut meteor_tracker,
+                        &mut timings,
+                    )?;
                 }
                 Some((ew, eh)) => {
                     if image.width != ew || image.height != eh {
@@ -1458,58 +1432,25 @@ pub fn process_sequence_with_masters(
         }
 
         let t_align = Instant::now();
-        for (k, cf) in win_frames.iter().enumerate() {
-            if passthrough || single.is_some() {
-                break;
-            }
-            if k == ref_rel {
-                aligned_ref_rel = aligned_imgs.len();
-                aligned_frames.push(cf.index);
-                aligned_imgs.push(&cf.image);
-                aligned_transforms.push(StarTransform::identity());
-            } else if let Some(cached_tf) = tf_cache.get(&(ref_frame.index, cf.index)).cloned() {
-                win_inliers_sum += cached_tf.inlier_count;
-                win_rms_sum += cached_tf.rms_error_px;
-                win_neighbors += 1;
-                aligned_frames.push(cf.index);
-                aligned_imgs.push(&cf.image);
-                aligned_transforms.push(cached_tf);
-            } else {
-                match align_stars(&ref_frame.stars, &cf.stars, w, h, &cfg.align) {
-                    Ok(tf) => {
-                        win_inliers_sum += tf.inlier_count;
-                        win_rms_sum += tf.rms_error_px;
-                        win_neighbors += 1;
-                        if tf.local_mesh.is_none() {
-                            if let Some(inv_h) = tf.homography.try_inverse() {
-                                tf_cache.entry((cf.index, ref_frame.index)).or_insert(
-                                    StarTransform {
-                                        homography: inv_h,
-                                        local_mesh: None,
-                                        inlier_count: tf.inlier_count,
-                                        rms_error_px: tf.rms_error_px,
-                                        lens: None,
-                                    },
-                                );
-                            }
-                        }
-                        aligned_frames.push(cf.index);
-                        aligned_imgs.push(&cf.image);
-                        aligned_transforms.push(tf);
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "Window {}: skipping unaligned frame {} (ref {}): {}",
-                            out_idx + 1,
-                            cf.index,
-                            ref_frame.index,
-                            e
-                        );
-                        win_alignment_failures += 1;
-                        total_alignment_failures += 1;
-                    }
-                }
-            }
+        if !passthrough && single.is_none() {
+            let aligned = align_window_frames(
+                out_idx,
+                &win_frames,
+                ref_rel,
+                ref_frame,
+                (w, h),
+                cfg,
+                &mut tf_cache,
+            );
+            aligned_imgs = aligned.images;
+            aligned_transforms = aligned.transforms;
+            aligned_frames = aligned.frames;
+            aligned_ref_rel = aligned.ref_rel;
+            win_inliers_sum = aligned.inliers_sum;
+            win_rms_sum = aligned.rms_sum;
+            win_neighbors = aligned.neighbors;
+            win_alignment_failures = aligned.failures;
+            total_alignment_failures += aligned.failures;
         }
         timings.align_secs += t_align.elapsed().as_secs_f64();
 
@@ -1668,148 +1609,32 @@ pub fn process_sequence_with_masters(
             // The tools above never see the meteors; the colours below apply to them as well.
             meteor_light.add_to(&mut stacked, Orientation::IDENTITY);
 
-            // Develop & local adjustment layers (sensor orientation, before final rotate/flip).
-            // When GPU is active, both stages fuse into a single GPU upload/readback pass.
-            let dev_needed =
-                cfg.develop.is_active() || (cfg.develop.enabled && !resolved_keyframes.is_empty());
-            let mask_needed = cfg.masks.is_active();
-            if mask_needed {
-                let (mw, mh) = (stacked.width, stacked.height);
-                if !mask_planes.as_ref().is_some_and(|p| p.matches(&cfg.masks, mw, mh)) {
-                    let t_mb = Instant::now();
-                    install_or_run(worker_pool.as_ref(), || {
-                        // In All-Sky mode the painted mask is ignored everywhere: all sky.
-                        let sky = sky_mask.filter(|_| cfg.stack.ground_mode != GroundMode::AllSky);
-                        mask_planes = Some(MaskPlanes::build(&cfg.masks, mw, mh, sky));
-                    });
-                    timings.masks_secs += t_mb.elapsed().as_secs_f64();
-                }
-            }
-            if dev_needed && mask_needed && should_attempt_gpu(cfg.compute.compute_mode, stacked.pixel_count()) {
-                let t_dev = Instant::now();
-                let develop = resolved_keyframes.develop_for(&cfg.develop, ref_frame.index);
-                let info = install_or_run(worker_pool.as_ref(), || {
-                    apply_develop_and_masks_with_compute(
-                        &mut stacked,
-                        &develop,
-                        None,
-                        mask_planes
-                            .as_ref()
-                            .map(|p| (&cfg.masks, p, Orientation::IDENTITY)),
-                        cfg.compute.compute_mode,
-                    )
-                });
-                record_compute(info);
-                timings.develop_secs += t_dev.elapsed().as_secs_f64();
-            } else {
-                if dev_needed {
-                    let t_dev = Instant::now();
-                    let develop = resolved_keyframes.develop_for(&cfg.develop, ref_frame.index);
-                    if should_attempt_gpu(cfg.compute.compute_mode, stacked.pixel_count()) {
-                        let info = install_or_run(worker_pool.as_ref(), || {
-                            apply_develop_and_masks_with_compute(
-                                &mut stacked,
-                                &develop,
-                                None,
-                                None,
-                                cfg.compute.compute_mode,
-                            )
-                        });
-                        record_compute(info);
-                    } else {
-                        install_or_run(worker_pool.as_ref(), || {
-                            apply_develop(&mut stacked, &develop, None)
-                        });
-                    }
-                    timings.develop_secs += t_dev.elapsed().as_secs_f64();
-                }
-                if mask_needed {
-                    let t_masks = Instant::now();
-                    if let Some(planes) = &mask_planes {
-                        if should_attempt_gpu(cfg.compute.compute_mode, stacked.pixel_count()) {
-                            let off_dev = DevelopConfig::default();
-                            let info = install_or_run(worker_pool.as_ref(), || {
-                                apply_develop_and_masks_with_compute(
-                                    &mut stacked,
-                                    &off_dev,
-                                    None,
-                                    Some((&cfg.masks, planes, Orientation::IDENTITY)),
-                                    cfg.compute.compute_mode,
-                                )
-                            });
-                            record_compute(info);
-                        } else {
-                            install_or_run(worker_pool.as_ref(), || {
-                                planes.apply(&mut stacked, &cfg.masks, Orientation::IDENTITY);
-                            });
-                        }
-                    }
-                    timings.masks_secs += t_masks.elapsed().as_secs_f64();
-                }
-            }
+            apply_window_develop_and_masks(
+                &mut stacked,
+                ref_frame.index,
+                sky_mask,
+                cfg,
+                &resolved_keyframes,
+                &mut mask_planes,
+                worker_pool.as_ref(),
+                &mut timings,
+                &mut record_compute,
+            );
 
-            let t_write = Instant::now();
-            let oriented_owned = if cfg.orientation.is_identity() {
-                None
-            } else {
-                Some(install_or_run(worker_pool.as_ref(), || {
-                    cfg.orientation.apply_to_image(&stacked)
-                }))
-            };
-            let oriented = oriented_owned.as_ref().unwrap_or(&stacked);
-            let crop = cfg.crop.pixels((stacked.width, stacked.height), cfg.orientation);
-            let cropped = crop.map(|part| install_or_run(worker_pool.as_ref(), || part.cut(oriented)));
-            let export_img = cropped.as_ref().unwrap_or(oriented);
-            // FITS output carries the plate solution of this window.
-            let wcs = plate_solutions
-                .last()
-                .filter(|ws| cfg.output_format == OutputFormat::Fits32 && ws.output_index == out_idx)
-                .and_then(|ws| ws.result.as_ref().ok())
-                .map(|sol| wcs_cards(sol, stacked.width, stacked.height, cfg.orientation, crop));
-            let save = |path: &Path| match &wcs {
-                Some(cards) => {
-                    std::fs::create_dir_all(output_dir)?;
-                    write_fits(path, export_img, 2f32.powf(cfg.exposure_stops), cards)
-                }
-                None => save_image_with_watermark(
-                    export_img,
-                    path,
-                    cfg.output_format,
-                    cfg.output_gamma,
-                    cfg.exposure_stops,
-                    wm_pair,
-                ),
-            };
-            if let Some(single) = single {
-                if cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                    return Err(TlError::Cancelled);
-                }
-                std::fs::create_dir_all(output_dir)?;
-                // The free name is picked only now, so queued jobs never choose the same one.
-                let out_path = unique_output_path(
-                    output_dir,
-                    &sanitize_stem(&single.file_stem),
-                    cfg.output_format.extension(),
-                );
-                install_or_run(worker_pool.as_ref(), || {
-                    save(&out_path)
-                })?;
-                output_paths.push(out_path);
-            }
-            if cfg.write_sequence {
-                let out_path = output_dir.join(cfg.sequence_file_name(out_idx));
-                install_or_run(worker_pool.as_ref(), || {
-                    save(&out_path)
-                })?;
-                output_paths.push(out_path);
-            }
-
-            if let Some(vw) = video_writer.as_mut() {
-                install_or_run(worker_pool.as_ref(), || {
-                    vw.write_frame_with_watermark(export_img, wm_pair)
-                })?;
-            }
-            timings.write_secs += t_write.elapsed().as_secs_f64();
+            save_window_outputs(
+                &stacked,
+                out_idx,
+                single,
+                output_dir,
+                cfg,
+                wm_pair,
+                &plate_solutions,
+                &mut video_writer,
+                cancel.as_deref(),
+                worker_pool.as_ref(),
+                &mut output_paths,
+                &mut timings,
+            )?;
         }
 
         let completed = out_idx + 1;
@@ -1860,30 +1685,18 @@ pub fn process_sequence_with_masters(
     if let (Some(kept), Some(tracker)) = (&mut kept, &meteor_tracker) {
         kept.not_placed = tracker.meteor_count() - kept.count;
     }
-    let mut meteor_report = None;
-    if let Some(tracker) = meteor_tracker.take().filter(|_| cfg.meteor_export.is_some()) {
-        let t_md = Instant::now();
-        let mem = process_memory_mb();
-        on_progress(ProgressUpdate {
-            stage: "Finalizing & writing meteor layers TIFF...".into(),
-            completed_outputs: windows.len(),
-            total_outputs: windows.len(),
-            current_frame_name: String::new(),
-            matched_stars: 0,
-            rms_error_px: 0.0,
-            alignment_failures: 0,
-            elapsed_secs: t0.elapsed().as_secs_f64(),
-            frames_per_sec: 0.0,
-            eta_secs: Some(0.0),
-            rss_mb: mem.map(|m| m.rss_mb),
-            peak_rss_mb: mem.map(|m| m.peak_rss_mb),
-        });
-        let total_frames = input_frames.len();
-        meteor_report = Some(install_or_run(worker_pool.as_ref(), || {
-            tracker.finalize(total_frames)
-        })?);
-        timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
-    }
+    let meteor_report = match meteor_tracker.take().filter(|_| cfg.meteor_export.is_some()) {
+        Some(tracker) => Some(finalize_meteor_report(
+            tracker,
+            input_frames.len(),
+            windows.len(),
+            t0,
+            worker_pool.as_ref(),
+            &mut on_progress,
+            &mut timings,
+        )?),
+        None => None,
+    };
 
     let compute_backend_used = match (gpu_stages, fallback_stages) {
         (g, f) if g > 0 && f > 0 => format!(
@@ -1933,6 +1746,340 @@ fn no_output_error() -> TlError {
     TlError::InvalidConfig(
         "No output enabled: enable image sequence, video export, or meteor layer export.".into(),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_first_frame_outputs(
+    (width, height): (u32, u32),
+    sky_mask: Option<&SkyMask>,
+    scan_mask: &ScanMask,
+    scan: Option<&(MeteorExportConfig, bool)>,
+    ffmpeg: Option<&Path>,
+    cfg: &StackConfig,
+    prepared_mask: &mut Option<SkyMask>,
+    prepared_scan_mask: &mut Option<SkyMask>,
+    video_writer: &mut Option<FfmpegVideoWriter>,
+    scan_alignments: &mut Option<Alignments>,
+    meteor_tracker: &mut Option<MeteorTracker>,
+    timings: &mut StageTimings,
+) -> Result<()> {
+    if sky_mask.is_some() {
+        *prepared_mask = prepare_mask(sky_mask, width, height, cfg);
+    }
+    *prepared_scan_mask = scan_mask.mask.as_ref().map(|m| fit_mask(m, width, height, cfg));
+    if let (Some(vcfg), Some(ffmpeg)) = (&cfg.video_export, ffmpeg) {
+        let t_vw = Instant::now();
+        let (vid_w, vid_h) = cfg.crop.output_dimensions((width, height), cfg.orientation);
+        *video_writer = Some(FfmpegVideoWriter::spawn_with_options(
+            ffmpeg,
+            &vcfg.output_path,
+            vid_w,
+            vid_h,
+            vcfg.fps,
+            vcfg.codec,
+            vcfg.resolution,
+            vcfg.aspect,
+            vcfg.fit_mode,
+            vcfg.quality,
+            cfg.output_gamma,
+            cfg.exposure_stops,
+        )?);
+        timings.write_secs += t_vw.elapsed().as_secs_f64();
+    }
+    if let Some((mcfg, _)) = scan {
+        *scan_alignments = Some(Alignments::new(cfg.align, (width, height)));
+        let tracker = MeteorTracker::new(
+            mcfg.clone(),
+            cfg.align,
+            width,
+            height,
+            cfg.output_gamma,
+            cfg.exposure_stops,
+        )
+        .with_orientation(cfg.orientation)
+        .with_crop(cfg.crop.pixels((width, height), cfg.orientation));
+        let layers = cfg.meteor_export.is_some();
+        *meteor_tracker = Some(if layers { tracker } else { tracker.without_layers() });
+    }
+    Ok(())
+}
+
+struct WindowAlignment<'a> {
+    images: Vec<&'a LinearImage>,
+    transforms: Vec<StarTransform>,
+    frames: Vec<usize>,
+    ref_rel: usize,
+    inliers_sum: usize,
+    rms_sum: f32,
+    neighbors: usize,
+    failures: usize,
+}
+
+fn align_window_frames<'a>(
+    out_idx: usize,
+    win_frames: &[&'a CachedFrame],
+    ref_rel: usize,
+    ref_frame: &CachedFrame,
+    (w, h): (u32, u32),
+    cfg: &StackConfig,
+    tf_cache: &mut HashMap<(usize, usize), StarTransform>,
+) -> WindowAlignment<'a> {
+    let mut out = WindowAlignment {
+        images: Vec::with_capacity(win_frames.len()),
+        transforms: Vec::with_capacity(win_frames.len()),
+        frames: Vec::with_capacity(win_frames.len()),
+        ref_rel: 0,
+        inliers_sum: 0,
+        rms_sum: 0.0,
+        neighbors: 0,
+        failures: 0,
+    };
+    for (k, cf) in win_frames.iter().enumerate() {
+        if k == ref_rel {
+            out.ref_rel = out.images.len();
+            out.frames.push(cf.index);
+            out.images.push(&cf.image);
+            out.transforms.push(StarTransform::identity());
+        } else if let Some(cached_tf) = tf_cache.get(&(ref_frame.index, cf.index)).cloned() {
+            out.inliers_sum += cached_tf.inlier_count;
+            out.rms_sum += cached_tf.rms_error_px;
+            out.neighbors += 1;
+            out.frames.push(cf.index);
+            out.images.push(&cf.image);
+            out.transforms.push(cached_tf);
+        } else {
+            match align_stars(&ref_frame.stars, &cf.stars, w, h, &cfg.align) {
+                Ok(tf) => {
+                    out.inliers_sum += tf.inlier_count;
+                    out.rms_sum += tf.rms_error_px;
+                    out.neighbors += 1;
+                    if tf.local_mesh.is_none() {
+                        if let Some(inv_h) = tf.homography.try_inverse() {
+                            tf_cache.entry((cf.index, ref_frame.index)).or_insert(
+                                StarTransform {
+                                    homography: inv_h,
+                                    local_mesh: None,
+                                    inlier_count: tf.inlier_count,
+                                    rms_error_px: tf.rms_error_px,
+                                    lens: None,
+                                },
+                            );
+                        }
+                    }
+                    out.frames.push(cf.index);
+                    out.images.push(&cf.image);
+                    out.transforms.push(tf);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Window {}: skipping unaligned frame {} (ref {}): {}",
+                        out_idx + 1,
+                        cf.index,
+                        ref_frame.index,
+                        e
+                    );
+                    out.failures += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_window_develop_and_masks(
+    stacked: &mut LinearImage,
+    ref_index: usize,
+    sky_mask: Option<&SkyMask>,
+    cfg: &StackConfig,
+    resolved_keyframes: &ResolvedKeyframes,
+    mask_planes: &mut Option<MaskPlanes>,
+    worker_pool: Option<&rayon::ThreadPool>,
+    timings: &mut StageTimings,
+    record_compute: &mut dyn FnMut(ComputeRunInfo),
+) {
+    // Develop & local adjustment layers (sensor orientation, before final rotate/flip).
+    // When GPU is active, both stages fuse into a single GPU upload/readback pass.
+    let dev_needed =
+        cfg.develop.is_active() || (cfg.develop.enabled && !resolved_keyframes.is_empty());
+    let mask_needed = cfg.masks.is_active();
+    if mask_needed {
+        let (mw, mh) = (stacked.width, stacked.height);
+        if !mask_planes.as_ref().is_some_and(|p| p.matches(&cfg.masks, mw, mh)) {
+            let t_mb = Instant::now();
+            install_or_run(worker_pool, || {
+                // In All-Sky mode the painted mask is ignored everywhere: all sky.
+                let sky = sky_mask.filter(|_| cfg.stack.ground_mode != GroundMode::AllSky);
+                *mask_planes = Some(MaskPlanes::build(&cfg.masks, mw, mh, sky));
+            });
+            timings.masks_secs += t_mb.elapsed().as_secs_f64();
+        }
+    }
+    if dev_needed && mask_needed && should_attempt_gpu(cfg.compute.compute_mode, stacked.pixel_count()) {
+        let t_dev = Instant::now();
+        let develop = resolved_keyframes.develop_for(&cfg.develop, ref_index);
+        let info = install_or_run(worker_pool, || {
+            apply_develop_and_masks_with_compute(
+                stacked,
+                &develop,
+                None,
+                mask_planes
+                    .as_ref()
+                    .map(|p| (&cfg.masks, p, Orientation::IDENTITY)),
+                cfg.compute.compute_mode,
+            )
+        });
+        record_compute(info);
+        timings.develop_secs += t_dev.elapsed().as_secs_f64();
+        return;
+    }
+    if dev_needed {
+        let t_dev = Instant::now();
+        let develop = resolved_keyframes.develop_for(&cfg.develop, ref_index);
+        if should_attempt_gpu(cfg.compute.compute_mode, stacked.pixel_count()) {
+            let info = install_or_run(worker_pool, || {
+                apply_develop_and_masks_with_compute(
+                    stacked,
+                    &develop,
+                    None,
+                    None,
+                    cfg.compute.compute_mode,
+                )
+            });
+            record_compute(info);
+        } else {
+            install_or_run(worker_pool, || apply_develop(stacked, &develop, None));
+        }
+        timings.develop_secs += t_dev.elapsed().as_secs_f64();
+    }
+    if mask_needed {
+        let t_masks = Instant::now();
+        if let Some(planes) = mask_planes.as_ref() {
+            if should_attempt_gpu(cfg.compute.compute_mode, stacked.pixel_count()) {
+                let off_dev = DevelopConfig::default();
+                let info = install_or_run(worker_pool, || {
+                    apply_develop_and_masks_with_compute(
+                        stacked,
+                        &off_dev,
+                        None,
+                        Some((&cfg.masks, planes, Orientation::IDENTITY)),
+                        cfg.compute.compute_mode,
+                    )
+                });
+                record_compute(info);
+            } else {
+                install_or_run(worker_pool, || {
+                    planes.apply(stacked, &cfg.masks, Orientation::IDENTITY);
+                });
+            }
+        }
+        timings.masks_secs += t_masks.elapsed().as_secs_f64();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_window_outputs(
+    stacked: &LinearImage,
+    out_idx: usize,
+    single: Option<&SingleImageConfig>,
+    output_dir: &Path,
+    cfg: &StackConfig,
+    wm_pair: Option<(&LoadedWatermark, &WatermarkConfig)>,
+    plate_solutions: &[WindowSolve],
+    video_writer: &mut Option<FfmpegVideoWriter>,
+    cancel: Option<&AtomicBool>,
+    worker_pool: Option<&rayon::ThreadPool>,
+    output_paths: &mut Vec<PathBuf>,
+    timings: &mut StageTimings,
+) -> Result<()> {
+    let t_write = Instant::now();
+    let oriented_owned = if cfg.orientation.is_identity() {
+        None
+    } else {
+        Some(install_or_run(worker_pool, || {
+            cfg.orientation.apply_to_image(stacked)
+        }))
+    };
+    let oriented = oriented_owned.as_ref().unwrap_or(stacked);
+    let crop = cfg.crop.pixels((stacked.width, stacked.height), cfg.orientation);
+    let cropped = crop.map(|part| install_or_run(worker_pool, || part.cut(oriented)));
+    let export_img = cropped.as_ref().unwrap_or(oriented);
+    // FITS output carries the plate solution of this window.
+    let wcs = plate_solutions
+        .last()
+        .filter(|ws| cfg.output_format == OutputFormat::Fits32 && ws.output_index == out_idx)
+        .and_then(|ws| ws.result.as_ref().ok())
+        .map(|sol| wcs_cards(sol, stacked.width, stacked.height, cfg.orientation, crop));
+    let save = |path: &Path| match &wcs {
+        Some(cards) => {
+            std::fs::create_dir_all(output_dir)?;
+            write_fits(path, export_img, 2f32.powf(cfg.exposure_stops), cards)
+        }
+        None => save_image_with_watermark(
+            export_img,
+            path,
+            cfg.output_format,
+            cfg.output_gamma,
+            cfg.exposure_stops,
+            wm_pair,
+        ),
+    };
+    if let Some(single) = single {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(TlError::Cancelled);
+        }
+        std::fs::create_dir_all(output_dir)?;
+        // The free name is picked only now, so queued jobs never choose the same one.
+        let out_path = unique_output_path(
+            output_dir,
+            &sanitize_stem(&single.file_stem),
+            cfg.output_format.extension(),
+        );
+        install_or_run(worker_pool, || save(&out_path))?;
+        output_paths.push(out_path);
+    }
+    if cfg.write_sequence {
+        let out_path = output_dir.join(cfg.sequence_file_name(out_idx));
+        install_or_run(worker_pool, || save(&out_path))?;
+        output_paths.push(out_path);
+    }
+    if let Some(vw) = video_writer.as_mut() {
+        install_or_run(worker_pool, || {
+            vw.write_frame_with_watermark(export_img, wm_pair)
+        })?;
+    }
+    timings.write_secs += t_write.elapsed().as_secs_f64();
+    Ok(())
+}
+
+fn finalize_meteor_report(
+    tracker: MeteorTracker,
+    total_frames: usize,
+    total_outputs: usize,
+    t0: Instant,
+    worker_pool: Option<&rayon::ThreadPool>,
+    on_progress: &mut impl FnMut(ProgressUpdate),
+    timings: &mut StageTimings,
+) -> Result<MeteorReport> {
+    let t_md = Instant::now();
+    let mem = process_memory_mb();
+    on_progress(ProgressUpdate {
+        stage: "Finalizing & writing meteor layers TIFF...".into(),
+        completed_outputs: total_outputs,
+        total_outputs,
+        current_frame_name: String::new(),
+        matched_stars: 0,
+        rms_error_px: 0.0,
+        alignment_failures: 0,
+        elapsed_secs: t0.elapsed().as_secs_f64(),
+        frames_per_sec: 0.0,
+        eta_secs: Some(0.0),
+        rss_mb: mem.map(|m| m.rss_mb),
+        peak_rss_mb: mem.map(|m| m.peak_rss_mb),
+    });
+    let report = install_or_run(worker_pool, || tracker.finalize(total_frames))?;
+    timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
+    Ok(report)
 }
 
 /// Progress before the first output frame.
