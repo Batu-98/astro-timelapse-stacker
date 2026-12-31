@@ -95,8 +95,41 @@ The code uses recent standard library functions such as `as_chunks`. With an old
 - **Not read in detail:** GPU, alignment, plate solving, meteor and star correction code, and most GUI panels.
 - **Not judged:** image quality, because most of the ignored tests need real photos or the star catalog; known vulnerabilities in dependencies, because `cargo audit` was not available; and the running GUI, which was not opened.
 
+## Improvement Suggestions
+
+These are ideas, not defects. Nothing here has been built or tried.
+
+### Reliability of long runs
+
+- **Leave out unreadable frames (option):** skip the frame and name it in the summary, instead of stopping a run of 500 frames (finding 2).
+- **Resume an interrupted run:** a stopped run starts from the first frame again. The hard part is the state that passes from frame to frame, such as star correction and the smoothing of star colours.
+- **Check the disk before a timelapse run:** free disk space is checked only for single images. 500 frames of 24 MP as uncompressed 16-bit TIFF need about 72 GB.
+
+### Reaching users
+
+- **Link the ready-made Windows package in the README:** every release has a Windows zip, but the README only explains how to build from source.
+- **Build the packages in CI:** the only workflow is `ci.yml`, which makes no packages. A release workflow could build the zip and its checksums from a tag, with the LGPL-2.1 text that `THIRD_PARTY_NOTICES.md` asks for.
+- **Linux and macOS packages:** only after both systems are tested in CI (finding 5).
+- **Show results in the README:** it has pictures of the program but none of its output. A short clip or a before / after picture would explain the project faster.
+
+### Easier development
+
+- **Split the two longest functions** (finding 7), best before work on resuming runs starts.
+- **A small set of real test photos:** most ignored tests need local photos or the star catalog. A few small RAW frames with a free licence would let some of them run in CI.
+- **`cargo audit` in CI:** the lock file has 506 packages, so known vulnerabilities should be watched automatically.
+
+### New features
+
+- **Stretch for sunset and sunrise:** the most valuable candidate, because Holy Grail users need it. It is already an open question in [ROADMAP_PLAN.md §12](../../ROADMAP_PLAN.md#12-open-questions-to-be-decided-later), item 8.
+- **Moving crop:** a slow pan or zoom between a first and a last crop, on top of the present crop and keyframes.
+- **Colour correction per camera:** would make the Gaia star colours more exact, but needs measurements for each camera.
+- **Better left for later:** the H-alpha boost, which can conflict with the "never fabricate data" principle, and writing `.xmp` files, until users ask for it.
+
 ## Suggested Order
 
 1. Findings 1 and 3 together, with one folder and file check in `tlstack-core`.
 2. The queue part of finding 2, then finding 4.
-3. Finding 6 before the next release, and finding 5 after it.
+3. The README link to the Windows package.
+4. Finding 6, then the next release.
+5. Finding 5 and a release workflow.
+6. Splitting the long functions, then Stretch for sunset and sunrise.
