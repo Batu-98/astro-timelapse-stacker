@@ -36,13 +36,13 @@ Run on Windows 11 with Rust 1.100.1.
 
 - **Reproduced:** nine frames named `IMG_00001.tif` to `IMG_00009.tif`, run with the same folder as `--input` and `--output`, `--window 3` and `--prefix IMG_`. Seven of the nine source files were replaced. The program gave no warning and ended with exit code 0.
 - **When:** an input file has the same folder, name and extension as an output file. This needs TIFF, PNG, JPEG or FITS input; camera RAW files are not affected.
-- **Why:** the guard exists only in the GUI, in `may_write` ([runs.rs](../../crates/tlstack-gui/src/actions/runs.rs#L381)). That the command line replaces older *output* files is documented; replacing *source* files breaks the rule "Zero Source File Mutation" ([ROADMAP_PLAN.md §14](../../ROADMAP_PLAN.md#14-engineering-rules-and-quality-gates)).
+- **Why:** the guard exists only in the GUI, in `may_write` ([runs.rs](https://github.com/Batu-98/astro-timelapse-stacker/blob/01aaa9e/crates/tlstack-gui/src/actions/runs.rs#L381)). That the command line replaces older *output* files is documented; replacing *source* files breaks the rule "Zero Source File Mutation" ([ROADMAP_PLAN.md §14](../../ROADMAP_PLAN.md#14-engineering-rules-and-quality-gates)).
 - **Suggestion:** move the source file check into `tlstack-core`, so that the GUI and the command line both use it.
 
 ### 2. One unreadable frame stops the run, and the whole queue (medium)
 
 - **Reproduced:** with frame 7 of 9 cut off, 4 of 7 output frames were written and the run ended with an error that names the file.
-- **Read:** in the GUI queue the same error also drops all jobs after it ([runs.rs](../../crates/tlstack-gui/src/actions/runs.rs#L870)). Only jobs that lack memory or disk space are skipped.
+- **Read:** in the GUI queue the same error also drops all jobs after it ([runs.rs](https://github.com/Batu-98/astro-timelapse-stacker/blob/01aaa9e/crates/tlstack-gui/src/actions/runs.rs#L870)). Only jobs that lack memory or disk space are skipped.
 - **Suggestion:** let the queue report the failed job and go on with the next one. Stopping a single run at once is a fair choice; leaving out unreadable frames could be an option.
 
 ### 3. Output in the input folder becomes input of the next run (medium)
@@ -52,12 +52,12 @@ Run on Windows 11 with Rust 1.100.1.
 
 ### 4. A stalled download cannot be cancelled (medium)
 
-- **Read:** only the connection has a time limit ([catalog_download.rs](../../crates/tlstack-core/src/catalog_download.rs#L172)). *Cancel* is checked between two reads, so when the server stops sending, the read waits and *Cancel* has no effect. The star catalog and FFmpeg downloads share this code.
+- **Read:** only the connection has a time limit ([catalog_download.rs](https://github.com/Batu-98/astro-timelapse-stacker/blob/01aaa9e/crates/tlstack-core/src/catalog_download.rs#L172)). *Cancel* is checked between two reads, so when the server stops sending, the read waits and *Cancel* has no effect. The star catalog and FFmpeg downloads share this code.
 - **Suggestion:** give the download a time limit that also ends a waiting read.
 
 ### 5. CI covers Windows only (medium)
 
-- **Read:** the code has branches for Linux and macOS, but [ci.yml](../../.github/workflows/ci.yml#L21) builds and tests on `windows-latest` only.
+- **Read:** the code has branches for Linux and macOS, but [ci.yml](https://github.com/Batu-98/astro-timelapse-stacker/blob/01aaa9e/.github/workflows/ci.yml#L21) builds and tests on `windows-latest` only.
 - **Suggestion:** add at least a build and the core tests on Linux and macOS.
 
 ### 6. Manual checks for Crop, Stretch and Dehaze are open (medium)
@@ -67,11 +67,11 @@ Run on Windows 11 with Rust 1.100.1.
 
 ### 7. Very long functions (low)
 
-`process_sequence_with_masters` has 965 lines ([pipeline.rs](../../crates/tlstack-core/src/pipeline.rs#L920)) and `run` has 958 ([main.rs](../../crates/tlstack-cli/src/main.rs#L970)). Splitting them by stage and by command would make changes safer.
+`process_sequence_with_masters` has 965 lines ([pipeline.rs](https://github.com/Batu-98/astro-timelapse-stacker/blob/01aaa9e/crates/tlstack-core/src/pipeline.rs#L920)) and `run` has 958 ([main.rs](https://github.com/Batu-98/astro-timelapse-stacker/blob/01aaa9e/crates/tlstack-cli/src/main.rs#L970)). Splitting them by stage and by command would make changes safer.
 
 ### 8. A cancelled run can leave a short video under its normal name (low)
 
-**Read:** when a run is cancelled, the video writer closes its input and waits for FFmpeg ([io.rs](../../crates/tlstack-core/src/io.rs#L1485)), which can then finish a playable but incomplete file. Write to a temporary name and rename it at the end.
+**Read:** when a run is cancelled, the video writer closes its input and waits for FFmpeg ([io.rs](https://github.com/Batu-98/astro-timelapse-stacker/blob/01aaa9e/crates/tlstack-core/src/io.rs#L1485)), which can then finish a playable but incomplete file. Write to a temporary name and rename it at the end.
 
 ### 9. No `rust-version` in `Cargo.toml` (low)
 
