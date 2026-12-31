@@ -278,16 +278,7 @@ impl TlStackApp {
             "Detect bright linear trails across all frames and save ONLY frames with trails as transparent 16-bit RGBA Photoshop layers (Tag 37724 / Lr16). Planes/satellites are tagged in layer names without deletion. Works alone even if 'Image sequence' is off.",
         );
         if self.enable_meteor_tiff {
-            ui.label(egui::RichText::new("Sensitivity").weak());
-            segmented(
-                ui,
-                &mut self.meteor_sensitivity,
-                &[
-                    (MeteorSensitivity::Low, "Low"),
-                    (MeteorSensitivity::Medium, "Medium"),
-                    (MeteorSensitivity::High, "High"),
-                ],
-            );
+            self.meteor_sensitivity_row(ui);
             ui.label(egui::RichText::new("Coordinates").weak());
             segmented(ui, &mut self.meteor_align_to_ref, &[(false, "Original"), (true, "Align to ref")])
                 .on_hover_text("Original keeps each meteor where it was captured; Align to ref star-aligns all layers onto one reference frame (radiant composite).");

@@ -86,7 +86,8 @@ impl TlStackApp {
             return None;
         }
         let colours_missing = self.star_color_refs.is_none() && self.star_color_solve_config().is_some();
-        if self.rc_astro_preview_outdated() || self.star_shape_preview_outdated() || colours_missing {
+        let missing = colours_missing || self.meteor_preview_outdated();
+        if self.rc_astro_preview_outdated() || self.star_shape_preview_outdated() || missing {
             return Some(("Settings changed: you see the old preview.", true));
         }
         (!self.auto_preview && self.pending_preview_since.is_some())
@@ -159,8 +160,19 @@ impl TlStackApp {
         if self.star_shape_in_use() { self.cfg.astro.star_shape_strength.clamp(0.0, 1.0) } else { 0.0 }
     }
 
-    /// Oriented proxy of the stacked frame `stk`, with the astro stage applied when it is on.
+    /// Oriented proxy of the stacked frame `stk`, with the astro stage applied when it is on, and
+    /// then the meteors. The cache keeps the picture without them.
     pub(super) fn stacked_proxy_with_astro(&mut self, stk: &LinearImage, max_dim: u32) -> Arc<LinearImage> {
+        let proxy = self.stacked_proxy_without_meteors(stk, max_dim);
+        let Some(light) = self.shown_meteors() else {
+            return proxy;
+        };
+        let mut img = (*proxy).clone();
+        light.add_to(&mut img, self.cfg.orientation);
+        Arc::new(img)
+    }
+
+    fn stacked_proxy_without_meteors(&mut self, stk: &LinearImage, max_dim: u32) -> Arc<LinearImage> {
         let mix = self.star_mix();
         // Hashing a full-resolution mask is too slow to repeat on every slider step.
         let mask_key = if self.cfg.astro.is_active() { self.sky_mask_key() } else { None };
@@ -410,6 +422,9 @@ impl TlStackApp {
             let refs = self.color_refs();
             self.compute
                 .run_in_pool(|| apply_astro_with_refs(&mut img, mask, &astro, &mut AstroState::default(), refs));
+            if let Some(light) = self.shown_meteors() {
+                light.add_to(&mut img, Orientation::IDENTITY);
+            }
             if let Some(dev) = self.developed(&img, None, Orientation::IDENTITY) {
                 img = dev;
             }
@@ -428,6 +443,7 @@ impl TlStackApp {
                 self.cfg.orientation,
                 self.cfg.astro.cache_key(),
                 mask_key,
+                self.shown_meteors().is_some(),
             ));
             match self.developed(&proxy, Some((1, key)), self.cfg.orientation) {
                 Some(img) => img.to_srgb_u8_preview(max_dim, self.preview_exposure),

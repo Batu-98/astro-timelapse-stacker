@@ -1,4 +1,5 @@
 use crate::align::{align_stars, AlignConfig, StarTransform};
+use crate::auto_mask::{find_sky_mask, AutoMaskNote};
 use crate::astro::{apply_astro_with_refs, AstroConfig, AstroState, StarColorResult};
 use crate::star_color::StarColorRefs;
 use crate::star_correct::{
@@ -32,7 +33,10 @@ use crate::io::{
     OutputGamma, VideoAspect, VideoCodec, VideoFitMode, VideoQuality, VideoResolution,
 };
 use crate::meteor::{
-    build_clean_neighbor_bg, MeteorExportConfig, MeteorReport, MeteorTracker,
+    around::{Alignments, Around, SCAN_REACH},
+    keep::{owner, Cut, MeteorLight},
+    MeteorCoordMode,
+    MeteorExportConfig, MeteorReport, MeteorSensitivity, MeteorTracker,
 };
 use crate::platesolve::{
     detect_for_solve, focal_px, solve, wcs_cards, FocalSweep, PlateSolution, SolveFailure, SolveInput,
@@ -41,7 +45,7 @@ use crate::platesolve::{
 use crate::rc_astro::{RcAstro, RcAstroSettings};
 use crate::single_image::{sanitize_stem, unique_output_path, SingleImageConfig};
 use crate::single_stack::{SingleStack, SingleStep};
-use crate::stack::{GroundMode, StackMode, StackParams};
+use crate::stack::{sky_offsets, GroundMode, StackMode, StackParams};
 use crate::stars::{detect_stars, Star, StarDetectConfig};
 use crate::sysinfo::process_memory_mb;
 use crate::transform::Orientation;
@@ -405,6 +409,14 @@ pub struct StackConfig {
     /// Optional bonus Photoshop-compatible Layered TIFF containing only frames with detected meteor/sky trails.
     #[serde(default)]
     pub meteor_export: Option<MeteorExportConfig>,
+    /// Add each meteor back to one output frame of a timelapse, found with this sensitivity. When
+    /// the layers are written as well, their sensitivity counts for both. Ignored while
+    /// [`StackConfig::keep_meteors_problem`] has something to say.
+    #[serde(default)]
+    pub keep_meteors: Option<MeteorSensitivity>,
+    /// What an earlier search for the sky brought, so that it is not searched again.
+    #[serde(skip)]
+    pub found_scan_mask: Option<Arc<ScanMask>>,
     /// Stack every input frame into one image instead of a timelapse. While set, the window
     /// settings, sequence, video and meteor outputs and anti-flicker are ignored.
     #[serde(default)]
@@ -474,6 +486,8 @@ impl Default for StackConfig {
             output_prefix: "stacked_".to_string(),
             video_export: None,
             meteor_export: None,
+            keep_meteors: None,
+            found_scan_mask: None,
             single_image: None,
             orientation: Orientation::IDENTITY,
             watermark: WatermarkConfig::default(),
@@ -500,6 +514,30 @@ impl StackConfig {
             || self.write_sequence
             || self.video_export.is_some()
             || self.meteor_export.is_some()
+    }
+
+    /// Why meteors cannot be kept with these settings; `None` when they can.
+    pub fn keep_meteors_problem(&self) -> Option<&'static str> {
+        if self.single_image.is_some() {
+            Some("Meteors are kept in timelapses only.")
+        } else if self.stack.mode == StackMode::Mean {
+            Some("Mean shows each meteor in several frames. Choose Kappa-Sigma or Median to keep meteors.")
+        } else if self.window_size < 3 {
+            Some("Keeping meteors needs at least 3 frames per stack.")
+        } else {
+            None
+        }
+    }
+
+    /// The meteor scan of a run: the sensitivity, where the layers go, and whether meteors are
+    /// kept. `None` when nothing needs it.
+    fn meteor_scan(&self, stacks: bool) -> Option<(MeteorExportConfig, bool)> {
+        let keep = self.keep_meteors.filter(|_| stacks && self.keep_meteors_problem().is_none());
+        let scan = self.meteor_export.clone().or_else(|| {
+            let coord_mode = MeteorCoordMode::Original;
+            keep.map(|sensitivity| MeteorExportConfig { output_path: PathBuf::new(), sensitivity, coord_mode })
+        });
+        scan.map(|scan| (scan, keep.is_some()))
     }
 
     /// Whether the star shape correction runs. BlurXTerminator corrects star shapes itself.
@@ -579,6 +617,7 @@ impl StackConfig {
             write_sequence: false,
             video_export: None,
             meteor_export: None,
+            keep_meteors: None,
             flicker: FlickerConfig::default(),
             ..self.clone()
         }))
@@ -674,6 +713,10 @@ pub struct RunReport {
     /// Single image runs: RAM was short, so the image was stacked through a temporary file.
     pub in_parts: bool,
     pub meteor_report: Option<MeteorReport>,
+    /// The meteors added back to the stacks. `None` when they are not kept.
+    pub kept_meteors: Option<KeptMeteors>,
+    /// What the user should know about the sky mask of the meteor scan.
+    pub scan_mask_note: Option<String>,
     /// Output frames emitted through the starless passthrough path.
     pub passthrough_frames: usize,
     /// Input frames whose brightness was adjusted by metadata exposure-step compensation.
@@ -690,6 +733,30 @@ pub struct RunReport {
     pub star_colors: Vec<WindowStarColor>,
     /// What the star shape correction did. `None` when it is off.
     pub star_correction: Option<StarCorrectionReport>,
+}
+
+/// Meteors that a run added back to its stacks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeptMeteors {
+    pub count: usize,
+    /// Names of the input frames they come from.
+    pub frames: Vec<String>,
+    /// Meteors of frames that are in no stack: left out, passed through or not aligned.
+    pub not_placed: usize,
+}
+
+impl std::fmt::Display for KeptMeteors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let frames = self.frames.len();
+        write!(f, "Meteors kept: {}", self.count)?;
+        if frames > 0 {
+            write!(f, " in {frames} frame{}", if frames == 1 { "" } else { "s" })?;
+        }
+        if self.not_placed > 0 {
+            write!(f, ", {} could not be placed", self.not_placed)?;
+        }
+        Ok(())
+    }
 }
 
 /// Result of a fast single-window preview (for instant Before/After GUI inspection).
@@ -715,6 +782,12 @@ pub struct PreviewResult {
     pub corrected_image: Option<LinearImage>,
     /// What the star shape correction did. `None` when it is off.
     pub star_correction: Option<StarCorrectionReport>,
+    /// The light of the meteors that this picture gets in an export, if there are any. Not in
+    /// `stacked_image`: it belongs after the astro stage, which the viewer applies.
+    pub meteors: Option<Arc<MeteorLight>>,
+    /// The mask that was searched for the meteor scan, to be used as
+    /// [`StackConfig::found_scan_mask`] from now on.
+    pub scan_mask: Option<Arc<ScanMask>>,
 }
 
 /// Compute the list of `(window_start, window_end_exclusive, ref_idx_in_window)` specs for a sequence.
@@ -770,6 +843,14 @@ struct CachedFrame {
     index: usize,
     image: LinearImage,
     stars: Vec<Star>,
+    /// Stars of the sky alone, for the meteor scan, when `stars` also holds lights on the ground.
+    sky_stars: Option<Vec<Star>>,
+}
+
+impl CachedFrame {
+    fn scan_stars(&self) -> &[Star] {
+        self.sky_stars.as_ref().unwrap_or(&self.stars)
+    }
 }
 
 fn decode_and_calibrate_frame_timed(
@@ -946,13 +1027,8 @@ pub fn process_sequence_with_masters(
                 "Need at least 2 frames for meteor trail detection".into(),
             ));
         }
-        let scan_win = cfg.window_size.max(2).min(input_frames.len());
-        plan_windows(
-            input_frames.len(),
-            scan_win,
-            1,
-            EdgeHandling::KeepFrameCount,
-        )?
+        // The scan looks at the frames around each frame itself.
+        plan_windows(input_frames.len(), 2, 1, EdgeHandling::KeepFrameCount)?
     } else {
         cfg.windows(input_frames.len())?
     };
@@ -974,18 +1050,20 @@ pub fn process_sequence_with_masters(
     let wm_pair = loaded_watermark.as_ref().map(|wm| (wm, &cfg.watermark));
     let worker_pool = cfg.compute.build_pool();
 
-    // Ring buffer keeps only the active window's frames in memory!
-    let ring_cap = if is_meteor_only {
-        cfg.window_size.max(2).min(input_frames.len()) + 1
-    } else {
-        cfg.window_size + 1
-    };
-    let mut ring: VecDeque<CachedFrame> = VecDeque::with_capacity(ring_cap);
+    // Holds the frames of the active window only, and those the meteor scan still needs.
+    let mut ring: VecDeque<CachedFrame> = VecDeque::new();
     let mut tf_cache: HashMap<(usize, usize), StarTransform> = HashMap::new();
     let mut prepared_mask: Option<SkyMask> = None;
+    // The mask of the meteor scan, at the size of the frames.
+    let mut prepared_scan_mask: Option<SkyMask> = None;
     let mut video_writer: Option<FfmpegVideoWriter> = None;
     let mut meteor_tracker: Option<MeteorTracker> = None;
-    let mut scanned = vec![false; input_frames.len()];
+    let mut scan_alignments: Option<Alignments> = None;
+    // While meteors are searched, every frame is loaded and scanned once, in order.
+    let scan = cfg.meteor_scan(!is_meteor_only);
+    let scan_on = scan.is_some();
+    let mut kept = scan.as_ref().and_then(|(_, keep)| keep.then(KeptMeteors::default));
+    let (mut loaded, mut next_scan) = (0usize, 0usize);
     let mut output_paths = Vec::with_capacity(if is_meteor_only { 0 } else { windows.len() });
     let mut total_inliers = 0usize;
     let mut total_rms = 0.0f64;
@@ -1038,12 +1116,27 @@ pub fn process_sequence_with_masters(
         } else {
             None
         };
+    let scan_mask = if scan_on {
+        let t_md = Instant::now();
+        if searches_the_sky(sky_mask, cfg) {
+            let stage = "Finding the sky for the meteor scan".into();
+            on_progress(preparation_progress(stage, &input_frames[0], windows.len(), t0));
+        }
+        let found = install_or_run(worker_pool.as_ref(), || {
+            find_scan_mask(input_frames, sky_mask, cfg, cancel.as_deref())
+        })?;
+        timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
+        found
+    } else {
+        ScanMask::default()
+    };
     let gain_for = |idx: usize| {
         exif_gains.as_ref().map_or(1.0, |g| g[idx]) * flicker_gains.as_ref().map_or(1.0, |g| g[idx])
     };
     if let Some(run) = correction.as_mut().filter(|_| single.is_none()) {
         let t_prep = Instant::now();
         let stacker = RangeStacker {
+            keep: None,
             frames: input_frames,
             dark: master_dark,
             flat: master_flat,
@@ -1079,43 +1172,30 @@ pub fn process_sequence_with_masters(
     };
 
     let longest_window = windows.iter().map(|(start, end, _)| end - start).max().unwrap_or(1);
-    for (out_idx, &(win_start, win_end, ref_rel)) in windows.iter().enumerate() {
+    // Behind the last window only the scan goes on, to the last frame.
+    let rest = (input_frames.len(), input_frames.len(), 0);
+    for (out_idx, &(win_start, win_end, ref_rel)) in windows.iter().chain(scan_on.then_some(&rest)).enumerate() {
         if let Some(flag) = &cancel {
             if flag.load(Ordering::Relaxed) {
                 return Err(TlError::Cancelled);
             }
         }
 
-        // Evict frames that fell behind `win_start` (scanning them first if needed)
-        while let Some(front) = ring.front() {
-            if front.index < win_start {
-                if !scanned[front.index] {
-                    if let Some(tracker) = meteor_tracker.as_mut() {
-                        let t_md = Instant::now();
-                        scan_frame_using_ring(
-                            0,
-                            &ring,
-                            input_frames,
-                            prepared_mask.as_ref(),
-                            cfg,
-                            tracker,
-                            &mut scanned,
-                            worker_pool.as_ref(),
-                        );
-                        timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
-                    }
-                }
+        let forget = |ring: &mut VecDeque<CachedFrame>, next_scan: usize| {
+            let scan_start = if scan_on { next_scan.saturating_sub(SCAN_REACH) } else { win_start };
+            let first = win_start.min(scan_start);
+            while ring.front().is_some_and(|f| f.index < first) {
                 ring.pop_front();
-            } else {
-                break;
             }
-        }
+        };
+        forget(&mut ring, next_scan);
         tf_cache.retain(|&(a, b), _| a >= win_start && b >= win_start);
 
         // Load any missing frames in `[win_start, win_end)`. A single image keeps only its
         // reference here and loads the others one by one while stacking.
         let (load_start, load_end) = match single {
             Some(_) => (win_start + ref_rel, win_start + ref_rel + 1),
+            None if scan_on => (loaded, (win_end + SCAN_REACH).min(input_frames.len())),
             None => (win_start, win_end),
         };
         for (frame_idx, path) in input_frames.iter().enumerate().take(load_end).skip(load_start) {
@@ -1140,6 +1220,8 @@ pub fn process_sequence_with_masters(
                     if sky_mask.is_some() {
                         prepared_mask = prepare_mask(sky_mask, image.width, image.height, cfg);
                     }
+                    prepared_scan_mask =
+                        scan_mask.mask.as_ref().map(|m| fit_mask(m, image.width, image.height, cfg));
                     if let (Some(vcfg), Some(ffmpeg)) = (&cfg.video_export, &ffmpeg) {
                         let t_vw = Instant::now();
                         let (vid_w, vid_h) =
@@ -1160,8 +1242,9 @@ pub fn process_sequence_with_masters(
                         )?);
                         timings.write_secs += t_vw.elapsed().as_secs_f64();
                     }
-                    if let Some(mcfg) = &cfg.meteor_export {
-                        meteor_tracker = Some(MeteorTracker::new(
+                    if let Some((mcfg, _)) = &scan {
+                        scan_alignments = Some(Alignments::new(cfg.align, (image.width, image.height)));
+                        let tracker = MeteorTracker::new(
                             mcfg.clone(),
                             cfg.align,
                             image.width,
@@ -1170,7 +1253,9 @@ pub fn process_sequence_with_masters(
                             cfg.exposure_stops,
                         )
                         .with_orientation(cfg.orientation)
-                        .with_crop(cfg.crop.pixels((image.width, image.height), cfg.orientation)));
+                        .with_crop(cfg.crop.pixels((image.width, image.height), cfg.orientation));
+                        let layers = cfg.meteor_export.is_some();
+                        meteor_tracker = Some(if layers { tracker } else { tracker.without_layers() });
                     }
                 }
                 Some((ew, eh)) => {
@@ -1187,24 +1272,43 @@ pub fn process_sequence_with_masters(
 
             // Detect stars only AFTER image dimensions are verified against prepared_mask
             let t_sd = Instant::now();
-            let stars = if cfg.window_size > 1 || cfg.meteor_export.is_some() || correction.is_some() {
+            let stars = if cfg.window_size > 1 || scan_on || correction.is_some() {
                 install_or_run(worker_pool.as_ref(), || {
                     detect_stars(&image, prepared_mask.as_ref(), &cfg.star_detect)
                 })
             } else {
                 Vec::new()
             };
+            let sky_stars = install_or_run(worker_pool.as_ref(), || {
+                sky_stars(&image, prepared_mask.as_ref(), prepared_scan_mask.as_ref(), cfg)
+            });
             timings.star_detect_secs += t_sd.elapsed().as_secs_f64();
 
+            let frame = CachedFrame { index: frame_idx, image, stars, sky_stars };
             if let Some(tracker) = meteor_tracker.as_mut() {
-                tracker.record_frame_stars(frame_idx, &stars);
+                tracker.record_frame_stars(frame_idx, frame.scan_stars());
             }
+            ring.push_back(frame);
+            loaded = loaded.max(frame_idx + 1);
 
-            ring.push_back(CachedFrame {
-                index: frame_idx,
-                image,
-                stars,
-            });
+            if let (Some(tracker), Some(alignments)) = (meteor_tracker.as_mut(), &scan_alignments) {
+                let t_md = Instant::now();
+                let ready = if loaded == input_frames.len() { loaded } else { loaded.saturating_sub(SCAN_REACH) };
+                while next_scan < ready {
+                    let near: Vec<_> = ring.iter().map(|c| (c.index, &c.image, c.scan_stars())).collect();
+                    let name = file_name(&input_frames[next_scan]);
+                    install_or_run(worker_pool.as_ref(), || {
+                        scan_among((next_scan, name), &near, prepared_scan_mask.as_ref(), alignments, tracker);
+                    });
+                    next_scan += 1;
+                }
+                forget(&mut ring, next_scan);
+                alignments.forget_before(next_scan.saturating_sub(SCAN_REACH));
+                timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
+            }
+        }
+        if out_idx == windows.len() {
+            break;
         }
 
         // Gather references for the current window from the ring buffer
@@ -1219,6 +1323,8 @@ pub fn process_sequence_with_masters(
         // frames that fail alignment are excluded rather than stacked unaligned.
         let mut aligned_imgs: Vec<&LinearImage> = Vec::with_capacity(win_frames.len());
         let mut aligned_transforms: Vec<StarTransform> = Vec::with_capacity(win_frames.len());
+        // The number of each aligned frame in the sequence.
+        let mut aligned_frames: Vec<usize> = Vec::with_capacity(win_frames.len());
         let mut aligned_ref_rel = 0usize;
         let mut win_inliers_sum = 0usize;
         let mut win_rms_sum = 0.0f32;
@@ -1299,12 +1405,14 @@ pub fn process_sequence_with_masters(
             }
             if k == ref_rel {
                 aligned_ref_rel = aligned_imgs.len();
+                aligned_frames.push(cf.index);
                 aligned_imgs.push(&cf.image);
                 aligned_transforms.push(StarTransform::identity());
             } else if let Some(cached_tf) = tf_cache.get(&(ref_frame.index, cf.index)).cloned() {
                 win_inliers_sum += cached_tf.inlier_count;
                 win_rms_sum += cached_tf.rms_error_px;
                 win_neighbors += 1;
+                aligned_frames.push(cf.index);
                 aligned_imgs.push(&cf.image);
                 aligned_transforms.push(cached_tf);
             } else {
@@ -1326,6 +1434,7 @@ pub fn process_sequence_with_masters(
                                 );
                             }
                         }
+                        aligned_frames.push(cf.index);
                         aligned_imgs.push(&cf.image);
                         aligned_transforms.push(tf);
                     }
@@ -1365,38 +1474,7 @@ pub fn process_sequence_with_masters(
             .unwrap_or("")
             .to_string();
 
-        if is_meteor_only {
-            if let Some(tracker) = meteor_tracker.as_mut() {
-                if !scanned[ref_frame.index] && win_frames.len() >= 2 {
-                    if aligned_imgs.len() >= 2 {
-                        let t_md = Instant::now();
-                        let neighbor_pairs: Vec<(&LinearImage, &StarTransform)> = aligned_imgs
-                            .iter()
-                            .zip(aligned_transforms.iter())
-                            .enumerate()
-                            .filter(|&(k, _)| k != aligned_ref_rel)
-                            .map(|(_, (&img, tf))| (img, tf))
-                            .collect();
-                        install_or_run(worker_pool.as_ref(), || {
-                            let clean_bg = build_clean_neighbor_bg(
-                                &ref_frame.image,
-                                &neighbor_pairs,
-                                prepared_mask.as_ref(),
-                            );
-                            tracker.scan_frame(
-                                ref_frame.index,
-                                &cur_name,
-                                &ref_frame.image,
-                                &clean_bg,
-                                prepared_mask.as_ref(),
-                            );
-                        });
-                        timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
-                    }
-                    scanned[ref_frame.index] = true;
-                }
-            }
-        } else {
+        if !is_meteor_only {
             let t_stack = Instant::now();
             // A starless window has no sky motion to separate from the ground.
             let stack_mask = prepared_mask.as_ref().filter(|_| !passthrough);
@@ -1416,47 +1494,29 @@ pub fn process_sequence_with_masters(
             record_compute(stack_info);
             timings.stack_secs += t_stack.elapsed().as_secs_f64();
 
-            if let Some(tracker) = meteor_tracker.as_mut() {
-                if !scanned[ref_frame.index] && win_frames.len() >= 2 {
-                    if aligned_imgs.len() >= 2 && !passthrough {
-                        let t_md = Instant::now();
-                        if aligned_imgs.len() >= 3 && !matches!(cfg.stack.mode, StackMode::Mean) {
-                            install_or_run(worker_pool.as_ref(), || {
-                                tracker.scan_frame(
-                                    ref_frame.index,
-                                    &cur_name,
-                                    &ref_frame.image,
-                                    &stacked,
-                                    prepared_mask.as_ref(),
-                                )
-                            });
-                        } else {
-                            let neighbor_pairs: Vec<(&LinearImage, &StarTransform)> = aligned_imgs
-                                .iter()
-                                .zip(aligned_transforms.iter())
-                                .enumerate()
-                                .filter(|&(k, _)| k != aligned_ref_rel)
-                                .map(|(_, (&img, tf))| (img, tf))
-                                .collect();
-                            install_or_run(worker_pool.as_ref(), || {
-                                let clean_bg = build_clean_neighbor_bg(
-                                    &ref_frame.image,
-                                    &neighbor_pairs,
-                                    prepared_mask.as_ref(),
-                                );
-                                tracker.scan_frame(
-                                    ref_frame.index,
-                                    &cur_name,
-                                    &ref_frame.image,
-                                    &clean_bg,
-                                    prepared_mask.as_ref(),
-                                );
-                            });
-                        }
-                        timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
-                    }
-                    scanned[ref_frame.index] = true;
+            // The meteors of the frames that belong to this output, against the plain stack.
+            let mut meteor_light = MeteorLight::default();
+            if let (Some(kept), Some(tracker)) = (kept.as_mut().filter(|_| !passthrough), &meteor_tracker) {
+                let t_md = Instant::now();
+                let stack = StackedFrames {
+                    numbers: &aligned_frames,
+                    images: &aligned_imgs,
+                    transforms: &aligned_transforms,
+                    reference: aligned_ref_rel,
+                    plain: &stacked,
+                    mask: stack_mask,
+                    params: cfg.stack_params(),
+                };
+                let mine = |frame: usize| owner(&windows, frame) == Some(out_idx);
+                let (light, placed) = install_or_run(worker_pool.as_ref(), || {
+                    stack.meteors(tracker, mine, prepared_scan_mask.as_ref())
+                });
+                meteor_light = light;
+                for (frame, count) in placed {
+                    kept.count += count;
+                    kept.frames.push(file_name(&input_frames[frame]).to_string());
                 }
+                timings.meteor_detect_secs += t_md.elapsed().as_secs_f64();
             }
 
             // Plate solve before the astro stage when enabled.
@@ -1545,6 +1605,9 @@ pub fn process_sequence_with_masters(
                 }
                 timings.astro_secs += t_astro.elapsed().as_secs_f64();
             }
+
+            // The tools above never see the meteors; the colours below apply to them as well.
+            meteor_light.add_to(&mut stacked, Orientation::IDENTITY);
 
             // Develop & local adjustment layers (sensor orientation, before final rotate/flip).
             // When GPU is active, both stages fuse into a single GPU upload/readback pass.
@@ -1735,90 +1798,12 @@ pub fn process_sequence_with_masters(
         timings.write_secs += t_finish.elapsed().as_secs_f64();
     }
 
+    if let (Some(kept), Some(tracker)) = (&mut kept, &meteor_tracker) {
+        kept.not_placed = tracker.meteor_count() - kept.count;
+    }
     let mut meteor_report = None;
-    if let Some(mut tracker) = meteor_tracker.take() {
+    if let Some(tracker) = meteor_tracker.take().filter(|_| cfg.meteor_export.is_some()) {
         let t_md = Instant::now();
-        // 1. Scan any remaining boundary frames currently sitting inside `ring`
-        for pos in 0..ring.len() {
-            if !scanned[ring[pos].index] {
-                scan_frame_using_ring(
-                    pos,
-                    &ring,
-                    input_frames,
-                    prepared_mask.as_ref(),
-                    cfg,
-                    &mut tracker,
-                    &mut scanned,
-                    worker_pool.as_ref(),
-                );
-            }
-        }
-
-        // 2. Guarantee 100% coverage even when `stride > window_size` or `window_size == 1`.
-        // Clear any out-of-order trailing frames first and strictly bound `ring` to `[lo..=hi]`.
-        ring.clear();
-        if input_frames.len() >= 2 {
-            for fidx in 0..input_frames.len() {
-                if scanned[fidx] {
-                    continue;
-                }
-                if let Some(flag) = &cancel {
-                    if flag.load(Ordering::Relaxed) {
-                        return Err(TlError::Cancelled);
-                    }
-                }
-                let lo = fidx.saturating_sub(1);
-                let hi = (fidx + 1).min(input_frames.len() - 1);
-                ring.retain(|c| c.index >= lo && c.index <= hi);
-                for (need_idx, path) in input_frames.iter().enumerate().take(hi + 1).skip(lo) {
-                    if ring.iter().any(|c| c.index == need_idx) {
-                        continue;
-                    }
-                    let (image, dc_secs, dm_secs) = install_or_run(worker_pool.as_ref(), || {
-                        decode_and_calibrate_frame_timed(path, master_dark, master_flat, cfg).map(
-                            |(mut img, dc, dm)| {
-                                apply_gain_in_place(&mut img, gain_for(need_idx));
-                                (img, dc, dm)
-                            },
-                        )
-                    })?;
-                    timings.decode_calibrate_secs += dc_secs;
-                    timings.demosaic_secs += dm_secs;
-                    if let Some((ew, eh)) = expected_dims {
-                        if image.width != ew || image.height != eh {
-                            return Err(TlError::DimensionMismatch {
-                                expected_w: ew,
-                                expected_h: eh,
-                                got_w: image.width,
-                                got_h: image.height,
-                            });
-                        }
-                    }
-                    let stars = install_or_run(worker_pool.as_ref(), || {
-                        detect_stars(&image, prepared_mask.as_ref(), &cfg.star_detect)
-                    });
-                    tracker.record_frame_stars(need_idx, &stars);
-                    ring.push_back(CachedFrame {
-                        index: need_idx,
-                        image,
-                        stars,
-                    });
-                }
-                if let Some(pos) = ring.iter().position(|c| c.index == fidx) {
-                    scan_frame_using_ring(
-                        pos,
-                        &ring,
-                        input_frames,
-                        prepared_mask.as_ref(),
-                        cfg,
-                        &mut tracker,
-                        &mut scanned,
-                        worker_pool.as_ref(),
-                    );
-                }
-            }
-        }
-
         let mem = process_memory_mb();
         on_progress(ProgressUpdate {
             stage: "Finalizing & writing meteor layers TIFF...".into(),
@@ -1872,6 +1857,8 @@ pub fn process_sequence_with_masters(
         frames_combined,
         in_parts,
         meteor_report,
+        kept_meteors: kept,
+        scan_mask_note: scan_mask.note,
         passthrough_frames,
         exif_compensated_frames,
         unmatched_keyframes: resolved_keyframes.unmatched.clone(),
@@ -1989,52 +1976,82 @@ fn measure_flicker_gains(
     Ok(deflicker_gains(&lumas, &cfg.flicker))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_frame_using_ring(
-    target_pos: usize,
-    ring: &VecDeque<CachedFrame>,
-    input_frames: &[PathBuf],
-    prepared_mask: Option<&SkyMask>,
+/// The stars the meteor scan aligns by, when those of the stack may be lights on the ground.
+fn sky_stars(
+    image: &LinearImage,
+    mask: Option<&SkyMask>,
+    scan_mask: Option<&SkyMask>,
     cfg: &StackConfig,
+) -> Option<Vec<Star>> {
+    let scan_only = scan_mask.filter(|m| mask.is_none_or(SkyMask::is_all_sky) && !m.is_all_sky());
+    scan_only.map(|scan_mask| detect_stars(image, Some(scan_mask), &cfg.star_detect))
+}
+
+/// Scans the frame with this number and name against the frames around it, which are among
+/// `frames` as far as they exist, in order: number, picture and stars.
+fn scan_among(
+    (index, name): (usize, &str),
+    frames: &[(usize, &LinearImage, &[Star])],
+    mask: Option<&SkyMask>,
+    alignments: &Alignments,
     tracker: &mut MeteorTracker,
-    scanned: &mut [bool],
-    pool: Option<&rayon::ThreadPool>,
 ) {
-    let target = &ring[target_pos];
-    if scanned[target.index] || ring.len() < 2 {
+    let near: Vec<_> = frames.iter().filter(|f| f.0.abs_diff(index) <= SCAN_REACH).collect();
+    let Some(centre) = near.iter().position(|f| f.0 == index) else {
         return;
-    }
+    };
+    let between = |a: usize, b: usize| alignments.get((near[a].0, near[a].2), (near[b].0, near[b].2));
+    let around = Around { frames: near.iter().map(|f| f.1).collect(), centre, between: &between };
+    tracker.scan_frame(index, name, &around, mask);
+}
 
-    let mut others: Vec<&CachedFrame> = ring
-        .iter()
-        .filter(|c| c.index != target.index)
-        .collect();
-    others.sort_by_key(|c| c.index.abs_diff(target.index));
+fn file_name(path: &Path) -> &str {
+    path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+}
 
-    let (w, h) = (target.image.width, target.image.height);
-    let mut transforms: Vec<(&LinearImage, StarTransform)> = Vec::new();
-    for cf in others.into_iter().take(2) {
-        if let Ok(tf) = align_stars(&target.stars, &cf.stars, w, h, &cfg.align) {
-            transforms.push((&cf.image, tf));
+/// The frames of one stack and what came out of it.
+struct StackedFrames<'a> {
+    /// The number of each frame in the sequence.
+    numbers: &'a [usize],
+    images: &'a [&'a LinearImage],
+    transforms: &'a [StarTransform],
+    /// Position of the reference frame.
+    reference: usize,
+    plain: &'a LinearImage,
+    mask: Option<&'a SkyMask>,
+    params: StackParams,
+}
+
+impl StackedFrames<'_> {
+    /// The light of the meteors in the frames that are `mine`, and how many each of them gave.
+    fn meteors(
+        &self,
+        tracker: &MeteorTracker,
+        mine: impl Fn(usize) -> bool,
+        scan_mask: Option<&SkyMask>,
+    ) -> (MeteorLight, Vec<(usize, usize)>) {
+        let (mut light, mut placed) = (MeteorLight::default(), Vec::new());
+        let frames = self.numbers.iter().enumerate().filter(|(_, number)| mine(**number));
+        let found: Vec<_> = frames.map(|(k, number)| (k, *number, tracker.meteors_of(*number))).collect();
+        if found.iter().all(|(.., lines)| lines.is_empty()) {
+            return (light, placed);
         }
+        let offsets = sky_offsets(self.images, self.reference, self.params.mask_in_use(self.mask), &self.params);
+        for (k, number, lines) in found {
+            let from = Cut {
+                frame: self.images[k],
+                from_reference: (k != self.reference).then_some(&self.transforms[k]),
+                offset: offsets[k],
+                plain_stack: self.plain,
+                mask: scan_mask,
+            };
+            let count = light.cut(&from, &lines);
+            if count > 0 {
+                placed.push((number, count));
+            }
+        }
+        (light, placed)
     }
-    if transforms.is_empty() {
-        scanned[target.index] = true;
-        return;
-    }
-
-    let pairs: Vec<(&LinearImage, &StarTransform)> =
-        transforms.iter().map(|(img, tf)| (*img, tf)).collect();
-    let frame_name = input_frames[target.index]
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    install_or_run(pool, || {
-        let clean_bg = build_clean_neighbor_bg(&target.image, &pairs, prepared_mask);
-        tracker.scan_frame(target.index, &frame_name, &target.image, &clean_bg, prepared_mask);
-    });
-    scanned[target.index] = true;
 }
 
 /// Stacks single ranges of frames, for the preview and for the preparation of an export.
@@ -2047,12 +2064,22 @@ struct RangeStacker<'a> {
     /// Brightness gain of each input frame.
     gain: &'a (dyn Fn(usize) -> f32 + Sync),
     cancel: Option<&'a AtomicBool>,
+    keep: Option<KeepMeteors>,
     /// The size of the first frame, and `sky_mask` made for it. All frames must have that size.
     size_and_mask: OnceLock<((u32, u32), Option<SkyMask>)>,
 }
 
+/// The meteors to cut out for a single stack.
+struct KeepMeteors {
+    scan: MeteorExportConfig,
+    mask: Option<Arc<SkyMask>>,
+    /// Frames of the stack whose meteors it gets.
+    frames: Vec<usize>,
+}
+
 struct RangeStack {
     image: LinearImage,
+    meteors: MeteorLight,
     compute: ComputeRunInfo,
     reference: LinearImage,
     ref_stars: Vec<Star>,
@@ -2115,6 +2142,7 @@ impl RangeStacker<'_> {
         self.stop_if_cancelled()?;
 
         let passthrough = cfg.passthrough.applies(cfg.window_size, ref_stars.len());
+        let mut numbers = Vec::with_capacity(end - start);
         let (mut aligned, mut matches_sum, mut rms_sum, mut failures) = (0, 0, 0.0f32, 0);
         let (images, transforms, ref_rel) = if passthrough {
             let mut images: Vec<&LinearImage> = others.iter().map(|(_, image, _)| image).collect();
@@ -2127,6 +2155,7 @@ impl RangeStacker<'_> {
             for (idx, image, stars) in &others {
                 if *idx > reference && ref_rel.is_none() {
                     ref_rel = Some(images.len());
+                    numbers.push(reference);
                     images.push(&ref_image);
                     transforms.push(StarTransform::identity());
                 }
@@ -2135,6 +2164,7 @@ impl RangeStacker<'_> {
                         matches_sum += tf.inlier_count;
                         rms_sum += tf.rms_error_px;
                         aligned += 1;
+                        numbers.push(*idx);
                         images.push(image);
                         transforms.push(tf);
                     }
@@ -2145,6 +2175,7 @@ impl RangeStacker<'_> {
                 }
             }
             let ref_rel = ref_rel.unwrap_or_else(|| {
+                numbers.push(reference);
                 images.push(&ref_image);
                 transforms.push(StarTransform::identity());
                 images.len() - 1
@@ -2159,10 +2190,28 @@ impl RangeStacker<'_> {
             &cfg.stack_params(),
             cfg.compute.compute_mode,
         );
-        drop(images);
         self.stop_if_cancelled()?;
+        let meteors = match self.keep.as_ref().filter(|_| !passthrough) {
+            Some(keep) => {
+                let stack = StackedFrames {
+                    numbers: &numbers,
+                    images: &images,
+                    transforms: &transforms,
+                    reference: ref_rel,
+                    plain: &image,
+                    mask: self.mask(),
+                    params: cfg.stack_params(),
+                };
+                let mut loaded: Vec<_> = others.iter().map(|(idx, image, stars)| (*idx, image, &stars[..])).collect();
+                loaded.push((reference, &ref_image, &ref_stars));
+                self.meteors(keep, &stack, loaded, load)?
+            }
+            None => MeteorLight::default(),
+        };
+        drop(images);
         Ok(Some(RangeStack {
             image,
+            meteors,
             compute,
             reference: ref_image,
             ref_stars,
@@ -2172,6 +2221,38 @@ impl RangeStacker<'_> {
             rms_sum,
             failures,
         }))
+    }
+
+    /// Scans as a run does, and cuts the meteors out against the plain stack. `loaded` holds the
+    /// frames of the stack; those around them are read with `load`.
+    fn meteors(
+        &self,
+        keep: &KeepMeteors,
+        stack: &StackedFrames,
+        loaded: Vec<(usize, &LinearImage, &[Star])>,
+        load: impl Fn(usize) -> Result<(LinearImage, Vec<Star>)>,
+    ) -> Result<MeteorLight> {
+        let (w, h) = (stack.plain.width, stack.plain.height);
+        let near = |idx: &usize| keep.frames.iter().any(|f| f.abs_diff(*idx) <= SCAN_REACH);
+        let missing = (0..self.frames.len()).filter(near).filter(|idx| loaded.iter().all(|f| f.0 != *idx));
+        let around = missing.map(|idx| load(idx).map(|(image, stars)| (idx, image, stars))).collect::<Result<Vec<_>>>()?;
+        let around = around.iter().map(|(idx, image, stars)| (*idx, image, &stars[..]));
+        let mut frames: Vec<_> = loaded.into_iter().chain(around).filter(|f| near(&f.0)).collect();
+        frames.sort_by_key(|f| f.0);
+
+        let mask = keep.mask.as_ref().map(|m| fit_mask(m, w, h, self.cfg));
+        let sky: Vec<_> = frames.iter().map(|f| sky_stars(f.1, self.mask(), mask.as_ref(), self.cfg)).collect();
+        for (frame, sky) in frames.iter_mut().zip(&sky) {
+            frame.2 = sky.as_deref().unwrap_or(frame.2);
+        }
+        let alignments = Alignments::new(self.cfg.align, (w, h));
+        let mut tracker =
+            MeteorTracker::new(keep.scan.clone(), self.cfg.align, w, h, OutputGamma::Linear, 0.0).without_layers();
+        for &frame in &keep.frames {
+            self.stop_if_cancelled()?;
+            scan_among((frame, ""), &frames, mask.as_ref(), &alignments, &mut tracker);
+        }
+        Ok(stack.meteors(&tracker, |frame| keep.frames.contains(&frame), mask.as_ref()).0)
     }
 }
 
@@ -2317,7 +2398,21 @@ fn preview_single_window_in_current_pool(
         .keyframes
         .exif_compensation
         .then(|| sequence_exif_gains(input_frames));
+    let mut found = ScanMask::default();
+    let mut keep = None;
+    if let Some((scan, true)) = cfg.meteor_scan(true) {
+        found = find_scan_mask(input_frames, sky_mask, cfg, None)?;
+        // A frame that is the reference of an output shows what that output gets.
+        let windows = cfg.windows(input_frames.len()).unwrap_or_default();
+        let output = windows.iter().position(|(start, _, reference)| start + reference == center);
+        let frames = match output {
+            Some(_) => (start..end).filter(|&frame| owner(&windows, frame) == output).collect(),
+            None => vec![center],
+        };
+        keep = Some(KeepMeteors { scan, mask: found.mask.clone(), frames });
+    }
     let stacker = RangeStacker {
+        keep,
         frames: input_frames,
         dark: master_dark,
         flat: master_flat,
@@ -2370,6 +2465,9 @@ fn preview_single_window_in_current_pool(
         star_color_refs,
         corrected_image,
         star_correction,
+        meteors: (!stack.meteors.is_empty()).then(|| Arc::new(stack.meteors)),
+        scan_mask: (cfg.meteor_scan(true).is_some_and(|scan| scan.1) && searches_the_sky(sky_mask, cfg))
+            .then(|| Arc::new(found)),
     })
 }
 
@@ -2385,17 +2483,74 @@ pub fn prepare_mask(
     if cfg.stack.ground_mode == GroundMode::AllSky {
         return None;
     }
-    sky_mask.map(|m| {
-        let resized = m.resized(width, height);
-        let feather_px =
-            ScaledRadius::from_px_at_ref(cfg.mask_feather_px, ScaledRadius::DEFAULT_REF_DIM)
-                .px_for(width, height);
-        if feather_px > 0.5 {
-            resized.feathered(feather_px)
-        } else {
-            resized
+    sky_mask.map(|m| fit_mask(m, width, height, cfg))
+}
+
+/// `mask` at the size of the frames, with its soft edge.
+fn fit_mask(mask: &SkyMask, width: u32, height: u32, cfg: &StackConfig) -> SkyMask {
+    let resized = mask.resized(width, height);
+    let feather_px = ScaledRadius::from_px_at_ref(cfg.mask_feather_px, ScaledRadius::DEFAULT_REF_DIM)
+        .px_for(width, height);
+    if feather_px > 0.5 {
+        resized.feathered(feather_px)
+    } else {
+        resized
+    }
+}
+
+/// Where the meteor scan looks. The stacking does not use it.
+/// The sky the meteor scan looks at.
+#[derive(Clone, Debug, Default)]
+pub struct ScanMask {
+    /// `None`: the search failed, and the whole picture is scanned.
+    pub mask: Option<Arc<SkyMask>>,
+    /// What the user should know about it.
+    pub note: Option<String>,
+}
+
+/// The mask of the sequence. One that is all sky is what the app starts with: nobody has set it.
+fn mask_that_was_set(sky_mask: Option<&SkyMask>) -> Option<&SkyMask> {
+    sky_mask.filter(|m| !m.is_all_sky())
+}
+
+fn searches_the_sky(sky_mask: Option<&SkyMask>, cfg: &StackConfig) -> bool {
+    mask_that_was_set(sky_mask).is_none() && cfg.found_scan_mask.is_none()
+}
+
+/// The mask of the sequence, also when stacking ignores it, else what was found earlier, else a
+/// search. Only a cancelled search is an error.
+fn find_scan_mask(
+    input_frames: &[PathBuf],
+    sky_mask: Option<&SkyMask>,
+    cfg: &StackConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<ScanMask> {
+    if let Some(mask) = mask_that_was_set(sky_mask) {
+        return Ok(ScanMask { mask: Some(Arc::new(mask.clone())), note: None });
+    }
+    if let Some(found) = &cfg.found_scan_mask {
+        return Ok((**found).clone());
+    }
+    let never = AtomicBool::new(false);
+    let open = input_frames.len() / 2;
+    let cancel = cancel.unwrap_or(&never);
+    match find_sky_mask(input_frames, open, cfg.orientation, cfg.input_color, cancel, |_, _| {}) {
+        Ok(found) => Ok(ScanMask {
+            mask: Some(Arc::new(found.mask)),
+            note: match found.note {
+                None | Some(AutoMaskNote::AllSky) => None,
+                Some(_) => Some(
+                    "The meteor scan is not sure where the sky ends. Set a sky mask for better results.".into(),
+                ),
+            },
+        }),
+        Err(TlError::Cancelled) => Err(TlError::Cancelled),
+        Err(e) => {
+            log::warn!("Sky mask for the meteor scan: {e}");
+            let note = "No sky mask was found, so the meteor scan searched the whole picture.";
+            Ok(ScanMask { mask: None, note: Some(note.into()) })
         }
-    })
+    }
 }
 
 #[cfg(test)]
@@ -2420,6 +2575,7 @@ mod tests {
         };
         let cfg = StackConfig { window_size: 2, ..Default::default() };
         let stacker = RangeStacker {
+            keep: None,
             frames: &frames,
             dark: None,
             flat: None,

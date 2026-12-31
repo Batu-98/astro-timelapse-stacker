@@ -32,6 +32,8 @@ fn proxy_cache_follows_a_rerun_preview_and_hits_on_orientation_change() {
         index: 0,
         input_color: InputColorSpace::Srgb,
         result: Ok(tlstack_core::pipeline::PreviewResult {
+            meteors: None,
+            scan_mask: None,
             reference_image: flat_image(v),
             stacked_image: flat_image(v + 1),
             reference_stars: Vec::new(),
@@ -664,6 +666,8 @@ fn star_shape_setting_reaches_the_preset_and_the_saved_state() {
 /// A finished preview whose stack is `plain` everywhere and `corrected` after the correction.
 fn send_star_preview(app: &mut TlStackApp, plain: u16, corrected: Option<u16>, skipped: Option<&str>) {
     let result = PreviewResult {
+        meteors: None,
+        scan_mask: None,
         reference_image: flat_image(plain),
         stacked_image: flat_image(plain),
         reference_stars: Vec::new(),
@@ -988,6 +992,8 @@ fn preview_done_reports_unaligned_frames() {
             index: 0,
             input_color: InputColorSpace::Srgb,
             result: Ok(tlstack_core::pipeline::PreviewResult {
+                meteors: None,
+                scan_mask: None,
                 reference_image: img(),
                 stacked_image: img(),
                 reference_stars: Vec::new(),
@@ -1174,6 +1180,8 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
             index: 0,
             input_color: InputColorSpace::Srgb,
             result: Ok(PreviewResult {
+                meteors: None,
+                scan_mask: None,
                 reference_image: tiny(),
                 stacked_image: tiny(),
                 reference_stars: Vec::new(),
@@ -1218,6 +1226,8 @@ fn gpu_fallback_emits_warning_toast_in_preview_refresh_and_batch() {
                 frames_combined: 0,
                 in_parts: false,
                 meteor_report: None,
+                kept_meteors: None,
+                scan_mask_note: None,
                 passthrough_frames: 0,
                 exif_compensated_frames: 0,
                 unmatched_keyframes: Vec::new(),
@@ -1633,6 +1643,8 @@ fn run_report(
         frames_combined: combined,
         in_parts,
         meteor_report: None,
+        kept_meteors: None,
+        scan_mask_note: None,
         passthrough_frames,
         exif_compensated_frames: 0,
         unmatched_keyframes: Vec::new(),
@@ -3189,4 +3201,299 @@ fn a_layer_brush_does_not_paint_what_the_crop_hides() {
     let planes = MaskPlanes::build(&app.cfg.masks, 900, 600, None);
     assert_eq!(planes.layer_alpha(0, 325.0 / 900.0, 0.5), 0.0);
     assert!(planes.layer_alpha(0, 452.0 / 900.0, 0.5) > 0.5);
+}
+
+/// A stack of 600 x 400 px with stars, and the light of a meteor that is not in it.
+fn stack_and_meteor() -> (LinearImage, MeteorLight) {
+    let mut stack = LinearImage::new_zeroed(600, 400);
+    for (i, px) in stack.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let (dx, dy) = ((i % 600 % 60) as f32 - 30.0, (i / 600 % 60) as f32 - 30.0);
+        px.fill(3000 + (i % 7) as u16 * 40 + (30000.0 * (-(dx * dx + dy * dy) / 6.0).exp()) as u16);
+    }
+    let mut with = stack.clone();
+    for x in 150..350u32 {
+        for y in 97..104u32 {
+            with.set_rgb_f32(x, y, with.get_rgb_f32(x, y).map(|v| v + 0.3));
+        }
+    }
+    let light = MeteorLight::between(&with, &stack);
+    (stack, light)
+}
+
+fn send_meteor_preview(app: &mut TlStackApp, stack: LinearImage, light: Option<MeteorLight>, mask: Option<SkyMask>) {
+    let result = PreviewResult {
+        meteors: light.map(Arc::new),
+        scan_mask: mask.map(|mask| Arc::new(ScanMask { mask: Some(Arc::new(mask)), note: Some("not sure".into()) })),
+        reference_image: stack.clone(),
+        stacked_image: stack,
+        reference_stars: Vec::new(),
+        avg_inliers: 0,
+        avg_rms_px: 0.0,
+        alignment_failures: 0,
+        elapsed_secs: 0.0,
+        passthrough: false,
+        compute_backend_used: "CPU".to_string(),
+        gpu_fallback_warning: None,
+        star_color_refs: None,
+        corrected_image: None,
+        star_correction: None,
+    };
+    let (session_id, index, input_color) = (app.session_id, app.current_frame_idx, app.cfg.input_color);
+    app.tx.send(WorkerMsg::PreviewDone { session_id, index, input_color, result: Ok(result) }).unwrap();
+    app.poll_messages(&egui::Context::default());
+}
+
+/// An app with three frames that keeps meteors.
+fn keeping_app() -> TlStackApp {
+    let mut app = TlStackApp::new_for_test();
+    app.input_frames = ["a.tif", "b.tif", "c.tif"].map(PathBuf::from).to_vec();
+    app.frame_enabled = vec![true; 3];
+    app.cfg.window_size = 3;
+    app.cfg.keep_meteors = Some(MeteorSensitivity::Medium);
+    app
+}
+
+#[test]
+fn meteors_show_in_the_stacked_preview_at_any_size() {
+    let mut app = keeping_app();
+    let (stack, light) = stack_and_meteor();
+    send_meteor_preview(&mut app, stack.clone(), Some(light), None);
+    app.cfg.astro.star_reduction_strength = 1.0;
+    app.cfg.develop.contrast = 20.0;
+    app.cfg.develop.clarity = 40.0;
+    for case in 0..32u32 {
+        let on = |bit: u32| case >> bit & 1 == 1;
+        app.preview_full_res = on(0);
+        app.preview_res_limit = if on(1) { 350 } else { u32::MAX };
+        app.cfg.orientation = if on(2) { quarter_turn() } else { Orientation::IDENTITY };
+        app.cfg.astro.star_reduction_enabled = on(3);
+        app.cfg.develop.enabled = on(4);
+        let cap = if on(1) { 300 } else { 4096 };
+        let mut draw = |keep: bool| {
+            app.cfg.keep_meteors = keep.then_some(MeteorSensitivity::Medium);
+            app.build_stacked_preview_rgb(&stack, cap, None)
+        };
+        let (w, h, plain) = draw(false);
+        let (_, _, with) = draw(true);
+        let at = |x: f32, y: f32| {
+            let (nx, ny) = app_point(on(2), x / 600.0, y / 400.0);
+            (((ny * h as f32) as u32 * w + (nx * w as f32) as u32) * 3) as usize
+        };
+        for x in [160.0, 250.0, 340.0] {
+            let i = at(x, 100.5);
+            assert!(with[i] > plain[i].saturating_add(40), "case {case}: {} instead of {}", with[i], plain[i]);
+        }
+        let i = at(250.0, 350.0);
+        assert_eq!(with[i], plain[i], "case {case}: far from the meteor");
+        assert!(draw(false).2 == plain, "case {case}: switched off again");
+    }
+}
+
+fn app_point(turned: bool, x: f32, y: f32) -> (f32, f32) {
+    if turned { quarter_turn().map_norm_point(x, y) } else { (x, y) }
+}
+
+#[test]
+fn switching_keep_meteors_redraws_or_asks_for_a_new_preview() {
+    let mut app = keeping_app();
+    app.redraw_when_meteors_switch();
+    assert!(!app.meteor_preview_outdated(), "there is no preview yet");
+    let (stack, light) = stack_and_meteor();
+    app.preview_keeps_pending = app.keep_meteors_in_use();
+    send_meteor_preview(&mut app, stack.clone(), Some(light), None);
+    app.redraw_when_meteors_switch();
+    assert!(!app.meteor_preview_outdated());
+    let switched = |app: &mut TlStackApp| {
+        app.pending_preview_since = None;
+        app.redraw_when_meteors_switch();
+        app.pending_preview_since.is_some()
+    };
+    assert!(!switched(&mut app), "nothing changed");
+    app.mode_choice = StackModeChoice::Mean;
+    assert!(switched(&mut app) && app.shown_meteors().is_none());
+    assert!(!app.meteor_preview_outdated(), "nothing is missing");
+    app.mode_choice = StackModeChoice::KappaSigma;
+    assert!(switched(&mut app) && app.shown_meteors().is_some());
+    app.meteor_sensitivity = MeteorSensitivity::High;
+    assert!(app.meteor_preview_outdated());
+
+    // Made without the switch.
+    app.preview_keeps_pending = None;
+    send_meteor_preview(&mut app, stack, None, None);
+    assert!(app.meteor_preview_outdated() && app.astro_preview_outdated().is_some_and(|(_, stack)| stack));
+}
+
+#[test]
+fn a_found_scan_mask_belongs_to_its_frames() {
+    let mut app = keeping_app();
+    let frames = app.enabled_frames();
+    app.scan_frames_pending = Some(app.scan_frames(&frames));
+    send_meteor_preview(&mut app, flat_image(9), None, Some(SkyMask::empty(8, 4)));
+    assert!(app.scan_mask_for(&app.enabled_frames()).is_some());
+    assert!(toast_text(&app).contains("not sure"));
+    app.frame_enabled[1] = false;
+    assert!(app.scan_mask_for(&app.enabled_frames()).is_none(), "other frames");
+    app.frame_enabled[1] = true;
+    assert!(app.scan_mask_for(&app.enabled_frames()).is_some());
+    // Later previews use it and find none themselves.
+    send_meteor_preview(&mut app, flat_image(9), None, None);
+    assert!(app.scan_mask_for(&app.enabled_frames()).is_some());
+    app.input_frames = ["x.tif", "y.tif", "z.tif"].map(PathBuf::from).to_vec();
+    assert!(app.scan_mask_for(&app.enabled_frames()).is_none(), "another folder");
+}
+
+#[test]
+fn keep_meteors_reaches_the_run_the_preset_and_the_saved_state() {
+    let mut app = keeping_app();
+    app.meteor_sensitivity = MeteorSensitivity::Low;
+    assert_eq!(app.build_effective_config().keep_meteors, Some(MeteorSensitivity::Low));
+    let preset = app.to_stack_preset();
+    assert!(preset.keep_meteors);
+    let json = serde_json::to_string(&app.to_persisted_state()).unwrap();
+    let mut restored = TlStackApp::new_for_test();
+    restored.restore_persisted(serde_json::from_str(&json).unwrap());
+    assert_eq!(restored.build_effective_config().keep_meteors, Some(MeteorSensitivity::Low));
+    let mut other = TlStackApp::new_for_test();
+    other.apply_stack_preset(&preset);
+    assert!(!other.preset_is_modified());
+    assert_eq!(other.keep_meteors_in_use(), Some(MeteorSensitivity::Low));
+    other.reset_settings_to_defaults();
+    assert_eq!(other.build_effective_config().keep_meteors, None);
+}
+
+#[test]
+fn the_panel_offers_keep_meteors_where_it_works() {
+    use crate::panels::sidebar::Section;
+    let mut app = keeping_app();
+    app.cfg.keep_meteors = None;
+    let drawn = |app: &mut TlStackApp, text: &str| drawn_texts(app, |app, ui| app.section_align(ui)).iter().any(|t| t.contains(text));
+    assert!(drawn(&mut app, "Keep meteors") && !drawn(&mut app, "Sensitivity"));
+    assert!(!app.section_summary(Section::Align).contains("meteors"));
+    app.cfg.keep_meteors = Some(MeteorSensitivity::Medium);
+    assert!(drawn(&mut app, "Sensitivity"));
+    assert!(app.section_summary(Section::Align).ends_with(" · meteors"));
+    click_text(&mut app, "High", |app, ui| app.section_align(ui));
+    assert_eq!(app.build_effective_config().keep_meteors, Some(MeteorSensitivity::High));
+
+    app.mode_choice = StackModeChoice::Mean;
+    assert!(drawn(&mut app, "Mean shows each meteor in several frames") && !drawn(&mut app, "Sensitivity"));
+    assert!(!app.section_summary(Section::Align).contains("meteors"));
+    app.mode_choice = StackModeChoice::Median;
+    app.cfg.window_size = 2;
+    assert!(drawn(&mut app, "at least 3 frames"));
+    app.output_mode = OutputMode::SingleImage;
+    assert!(!drawn(&mut app, "Keep meteors"));
+}
+
+/// All texts that `ui` draws.
+fn drawn_texts(app: &mut TlStackApp, mut ui: impl FnMut(&mut TlStackApp, &mut egui::Ui)) -> Vec<String> {
+    let ctx = egui::Context::default();
+    crate::ui::icons::install_fonts(&ctx);
+    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 1200.0)));
+    let input = egui::RawInput { screen_rect, ..Default::default() };
+    let out = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |u| ui(app, u));
+    });
+    let text = |s: &egui::epaint::ClippedShape| match &s.shape {
+        egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+        _ => None,
+    };
+    out.shapes.iter().filter_map(text).collect()
+}
+
+#[test]
+fn an_untouched_mask_lets_the_meteor_scan_find_the_sky() {
+    let dir = std::env::temp_dir().join(format!("tlstack_gui_scan_mask_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let night = generate_synthetic_sequence(&SyntheticSceneConfig { width: 640, height: 400, num_frames: 5, ..Default::default() });
+    let mut app = keeping_app();
+    app.input_frames = (0..5).map(|i| dir.join(format!("f{i}.tif"))).collect();
+    app.frame_enabled = vec![true; 5];
+    app.current_frame_idx = 2;
+    for (img, path) in night.frames.iter().zip(&app.input_frames) {
+        save_image(img, path, OutputFormat::Tiff16, OutputGamma::Srgb, 0.0).unwrap();
+    }
+    app.current_image = Some(night.frames[2].clone());
+    app.ensure_mask_initialized();
+    app.request_preview_stack();
+    let ctx = egui::Context::default();
+    let start = Instant::now();
+    while app.is_previewing {
+        app.poll_messages(&ctx);
+        assert!(start.elapsed() < Duration::from_secs(60), "the preview does not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(app.stacked_preview.is_some());
+    assert!(app.scan_mask_for(&app.enabled_frames()).is_some(), "the sky was searched");
+}
+
+#[test]
+fn the_queue_says_when_the_mask_of_the_scan_is_unsure() {
+    let mut app = small_timelapse_app("queue_scan_note");
+    app.cfg.window_size = 3;
+    app.cfg.keep_meteors = Some(MeteorSensitivity::Medium);
+    let found = ScanMask { mask: Some(Arc::new(SkyMask::full_sky(64, 64))), note: Some("not sure".into()) };
+    app.found_scan_mask = Some((app.scan_frames(&app.enabled_frames()), Arc::new(found)));
+    app.add_current_to_queue();
+    app.start_batch_queue();
+    wait_for_batch(&mut app);
+    assert!(toast_text(&app).contains("not sure"), "{}", toast_text(&app));
+}
+
+#[test]
+fn without_auto_res_switched_off_meteors_are_marked_as_old() {
+    let mut app = keeping_app();
+    let (stack, light) = stack_and_meteor();
+    app.preview_keeps_pending = app.keep_meteors_in_use();
+    send_meteor_preview(&mut app, stack, Some(light), None);
+    let ctx = egui::Context::default();
+    app.auto_preview = false;
+    app.refresh_when_due(&ctx);
+    app.pending_preview_since = None;
+    app.cfg.keep_meteors = None;
+    app.refresh_when_due(&ctx);
+    assert!(app.pending_preview_since.is_some());
+
+    // Without a preview there is nothing to mark.
+    app.cfg.keep_meteors = Some(MeteorSensitivity::Medium);
+    app.refresh_when_due(&ctx);
+    app.pending_preview_since = None;
+    app.stacked_preview = None;
+    app.preview_meteors = None;
+    app.refresh_when_due(&ctx);
+    assert!(app.pending_preview_since.is_none());
+}
+
+#[test]
+fn a_preview_of_two_frames_says_that_it_shows_no_meteors() {
+    let mut app = small_timelapse_app("two_frame_preview");
+    app.cfg.window_size = 3;
+    app.cfg.keep_meteors = Some(MeteorSensitivity::Medium);
+    app.set_preview_count(2);
+    let ctx = egui::Context::default();
+    let preview = |app: &mut TlStackApp| {
+        app.request_preview_stack();
+        let start = Instant::now();
+        while app.is_previewing {
+            app.poll_messages(&ctx);
+            assert!(start.elapsed() < Duration::from_secs(60), "the preview does not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.stacked_preview.is_some());
+    };
+    preview(&mut app);
+    assert!(toast_text(&app).contains("Meteors show from 3 preview frames on"), "{}", toast_text(&app));
+    assert!(!app.meteor_preview_outdated(), "this preview cannot show them");
+    app.set_preview_count(3);
+    assert!(app.meteor_preview_outdated());
+    preview(&mut app);
+    assert!(!app.meteor_preview_outdated());
+
+    // Meteors that the settings leave out are not searched for either.
+    app.cfg.window_size = 2;
+    app.set_preview_count(3);
+    app.found_scan_mask = None;
+    preview(&mut app);
+    assert!(app.found_scan_mask.is_none() && app.preview_meteors.is_none());
 }

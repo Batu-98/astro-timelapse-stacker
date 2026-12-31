@@ -203,6 +203,7 @@ impl TlStackApp {
             // This changes the stacked frame itself, not only how it is developed.
             self.stacked_preview = None;
             self.corrected_preview = None;
+            self.preview_meteors = None;
             self.stacked_tex = None;
             self.textures_dirty = true;
         }

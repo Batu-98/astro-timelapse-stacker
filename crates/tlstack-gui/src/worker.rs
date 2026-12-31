@@ -195,6 +195,14 @@ impl TlStackApp {
                     self.corrected_preview = res.corrected_image.map(Arc::new);
                     self.preview_star_correction = res.star_correction;
                     self.preview_rc_astro = self.preview_rc_astro_pending;
+                    self.preview_meteors = res.meteors;
+                    self.preview_keeps = self.preview_keeps_pending;
+                    self.meteors_shown = self.shown_meteors().is_some();
+                    let mut scan_note = None;
+                    if let (Some(frames), Some(mask)) = (self.scan_frames_pending.take(), res.scan_mask) {
+                        scan_note = mask.note.clone();
+                        self.found_scan_mask = Some((frames, mask));
+                    }
                     self.star_color_refs = res.star_color_refs;
                     self.stacked_preview_gen = self.stacked_preview_gen.wrapping_add(1);
                     if self.sky_level_stale {
@@ -222,6 +230,9 @@ impl TlStackApp {
                         )
                     };
                     self.notify(kind, self.preview_stats.clone());
+                    if let Some(note) = scan_note {
+                        self.notify(ToastKind::Warning, note);
+                    }
                     if let Some(warn) = res.gpu_fallback_warning {
                         self.notify(ToastKind::Warning, warn);
                     }
@@ -299,6 +310,7 @@ impl TlStackApp {
                             .peak_rss_mb
                             .map(|mb| format!(" | peak {:.0} MB", mb))
                             .unwrap_or_default();
+                        let kept_part = report.kept_meteors.as_ref().map(|k| format!(" | {k}")).unwrap_or_default();
                         let meteor_part = match &report.meteor_report {
                             Some(mr) if mr.layers_written > 0 => format!(
                                 " | Meteor TIFF: {} layers ({} Meteor, {} Plane?, {} Sat?)",
@@ -306,7 +318,7 @@ impl TlStackApp {
                             ),
                             Some(mr) => format!(" | Meteor scan: {}", mr.nothing_written()),
                             None => String::new(),
-                        };
+                        } + &kept_part;
                         let summary = if report.frames_combined > 0 {
                             single_image_summary(&report, &peak_part)
                         } else if report.output_frames == 0 && report.meteor_report.is_some() {
@@ -366,6 +378,9 @@ impl TlStackApp {
                         if let Some(stars) = report.star_correction.filter(|_| !self.rc_astro_in_use().bxt_enabled) {
                             let kind = if stars.skipped.is_some() { ToastKind::Warning } else { ToastKind::Info };
                             self.notify(kind, stars.to_string());
+                        }
+                        if let Some(note) = report.scan_mask_note {
+                            self.notify(ToastKind::Warning, note);
                         }
                         if let Some(warn) = report.gpu_fallback_warning {
                             self.notify(ToastKind::Warning, warn);

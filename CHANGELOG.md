@@ -10,7 +10,13 @@ All notable changes to **Astro Timelapse Stacker** are documented in this file.
 - **Stretch** in *Photo Adjustments & Masks* (`--dev-stretch`, `--dev-sky-black`, `--dev-sky-level`): opens the faint night sky and holds bright stars back, without changing colours. **Auto** measures the sky of the stack on screen once and sets both sliders; the values then stay the same for every frame, so they add no flicker. Set a sky mask first. Made for night sequences: sunset and sunrise are not supported yet.
 - **Frames per stack can be 1:** every frame becomes one output frame without stacking, with all other settings still applied. Noise is not reduced.
 
+- **Keep meteors** in *Star Alignment & Stacking* (`--keep-meteors`): *Mean* shows a meteor in several frames of the sequence, *Kappa-Sigma* and *Median* remove it. With this switch the clean stack gets each meteor back, once and in full brightness; satellites and aircraft stay removed. *Run Preview Window* shows it too. It needs *Kappa-Sigma* or *Median* and at least 3 frames per stack. A run takes about twice as long, because every frame is searched. A satellite or aircraft that is in one frame only can be taken for a meteor. Where only two frames are stacked, for example in the first and last frame with 3 frames per stack, a faint meteor can also show weakly in the frame next to it.
+
+### Changed
+- **The meteor scan looks at the sky only.** Without a sky mask it now finds one itself. This mask is used for the scan and does not change the stacking.
+
 ### Fixed
+- **The meteor scan finds the real meteors and far fewer false ones.** It took clouds, tree tops and lamps for meteors, cut trails short and missed faint ones. It now follows each trail to its ends and compares it with the two frames before and after. On 95 real photos the number of trails marked *Meteor* fell from 31 to 7, and all 5 known meteors are among them.
 - **Image sequences and videos flicker less.** Each stack took over the sky brightness of its middle frame, so it repeated the flicker of that one frame. It now has the mean brightness of all its frames. On a real night sequence with 5 frames per stack, the sky flicker fell from 0.40% to 0.05%. Single images are unchanged.
 
 ## [0.7.1] — 2026-12-27

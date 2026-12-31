@@ -6,12 +6,19 @@ use crate::io::{apply_output_transfer, OutputGamma};
 use crate::layered_tiff::{
     write_layered_tiff_sparse, SparseLayeredTiffLayer, SparseRgbaSpan,
 };
-use crate::stars::Star;
+use crate::stars::{detect_stars, Star, StarDetectConfig};
 use nalgebra::Matrix3;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
+
+pub(crate) mod around;
+pub(crate) mod keep;
+mod trail;
+use around::{continues, Alignments, Around, SCAN_REACH};
+pub use keep::MeteorLight;
+use trail::{extend, follows_the_ground, joined, peak, ridge_share, Line};
 
 /// Detection sensitivity preset controlling SNR hysteresis and minimum streak length.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +64,50 @@ impl TrailClass {
             TrailClass::PossibleSatellite => "[Sat?]",
         }
     }
+}
+
+/// A found trail, in pixels of its frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoundTrail {
+    pub frame: usize,
+    pub p0: (f32, f32),
+    pub p1: (f32, f32),
+    pub width_px: f32,
+    pub class: TrailClass,
+}
+
+/// Scan decoded frames as a run does. For tests and measurements.
+#[doc(hidden)]
+pub fn scan_frames(
+    frames: &[LinearImage],
+    sky_mask: Option<&SkyMask>,
+    sensitivity: MeteorSensitivity,
+) -> Vec<FoundTrail> {
+    let Some(first) = frames.first() else {
+        return Vec::new();
+    };
+    let (w, h) = (first.width, first.height);
+    let align = AlignConfig::default();
+    let alignments = Alignments::new(align, (w, h));
+    let stars: Vec<Vec<Star>> =
+        frames.iter().map(|f| detect_stars(f, sky_mask, &StarDetectConfig::default())).collect();
+    let cfg = MeteorExportConfig { output_path: PathBuf::new(), sensitivity, coord_mode: MeteorCoordMode::Original };
+    let mut tracker = MeteorTracker::new(cfg, align, w, h, OutputGamma::Linear, 0.0);
+    for i in 0..frames.len() {
+        let first = i.saturating_sub(SCAN_REACH);
+        let near = &frames[first..(i + SCAN_REACH + 1).min(frames.len())];
+        let between = |a: usize, b: usize| {
+            let (a, b) = (first + a, first + b);
+            alignments.get((a, &stars[a]), (b, &stars[b]))
+        };
+        let around = Around { frames: near.iter().collect(), centre: i - first, between: &between };
+        tracker.scan_frame(i, "", &around, sky_mask);
+    }
+    tracker
+        .trails
+        .iter()
+        .map(|t| FoundTrail { frame: t.frame_idx, p0: t.p0, p1: t.p1, width_px: t.width_px, class: t.class })
+        .collect()
 }
 
 /// Summary statistics from scanning a sequence for meteor / linear sky trails.
@@ -125,7 +176,7 @@ impl MeteorSensitivity {
 /// Build a clean, meteor-free star-aligned sky background for `target` from aligned neighbor frames.
 /// Pixels where all neighbors warp outside bounds or land on masked foreground fall back to `target`
 /// so residual subtraction produces zero false detections along edges or horizon ridges.
-pub fn build_clean_neighbor_bg(
+fn build_clean_neighbor_bg(
     target: &LinearImage,
     neighbors: &[(&LinearImage, &StarTransform)],
     sky_mask: Option<&SkyMask>,
@@ -180,8 +231,8 @@ pub fn build_clean_neighbor_bg(
                         if let Some(rgb) = sample_warped_sky_bilinear(
                             neighbors[k].0,
                             neighbors[k].1,
-                            x,
-                            y,
+                            x as f32,
+                            y as f32,
                             effective_mask,
                         ) {
                             let off = offsets[k];
@@ -220,11 +271,11 @@ pub fn build_clean_neighbor_bg(
 fn sample_warped_sky_bilinear(
     src: &LinearImage,
     transform: &StarTransform,
-    x_ref: u32,
-    y_ref: u32,
+    x_ref: f32,
+    y_ref: f32,
     sky_mask: Option<&SkyMask>,
 ) -> Option<[f32; 3]> {
-    let (sx, sy) = transform.map_point(x_ref as f32, y_ref as f32);
+    let (sx, sy) = transform.map_point(x_ref, y_ref);
     let w = src.width as i32;
     let h = src.height as i32;
     if sx < 0.0 || sy < 0.0 || sx > (w - 1) as f32 || sy > (h - 1) as f32 {
@@ -279,12 +330,8 @@ struct DetectedTrail {
     frame_name: String,
     p0: (f32, f32),
     p1: (f32, f32),
-    dir: (f32, f32),
-    length_px: f32,
     width_px: f32,
     has_strobe: bool,
-    is_uniform: bool,
-    touches_border: bool,
     class: TrailClass,
     /// Tight cropped bounding box in `frame_idx` pixel space: `(left, top, width, height)`.
     left: u32,
@@ -324,6 +371,8 @@ pub struct MeteorTracker {
     trails: Vec<DetectedTrail>,
     frame_stars: BTreeMap<usize, Vec<Star>>,
     scanned_frames: usize,
+    /// Whether the pixels of the trails are kept for the layers.
+    layers: bool,
 }
 
 impl MeteorTracker {
@@ -347,7 +396,24 @@ impl MeteorTracker {
             trails: Vec::new(),
             frame_stars: BTreeMap::new(),
             scanned_frames: 0,
+            layers: true,
         }
+    }
+
+    /// Only find the trails; no layers are written, so their pixels need no memory.
+    pub(crate) fn without_layers(mut self) -> Self {
+        self.layers = false;
+        self
+    }
+
+    /// The meteors of a scanned frame, with their widths.
+    pub(crate) fn meteors_of(&self, frame_idx: usize) -> Vec<(Line, f32)> {
+        let meteors = self.trails.iter().filter(|t| t.class == TrailClass::Meteor && t.frame_idx == frame_idx);
+        meteors.map(|t| (Line { p0: t.p0, p1: t.p1 }, t.width_px)).collect()
+    }
+
+    pub(crate) fn meteor_count(&self) -> usize {
+        self.trails.iter().filter(|t| t.class == TrailClass::Meteor).count()
     }
 
     /// Write the layers in the given output orientation (detection still runs in source space).
@@ -371,9 +437,38 @@ impl MeteorTracker {
         }
     }
 
+    /// Scans the middle frame of `around` against the others.
+    pub(crate) fn scan_frame(&mut self, frame_idx: usize, frame_name: &str, around: &Around, sky_mask: Option<&SkyMask>) {
+        let to: Vec<_> = (0..around.frames.len())
+            .filter(|&k| k != around.centre)
+            .filter_map(|k| Some((around.frames[k], (around.between)(around.centre, k)?)))
+            .collect();
+        if to.is_empty() {
+            return;
+        }
+        let neighbors: Vec<_> = to.iter().map(|(img, tf)| (*img, &**tf)).collect();
+        let frame = around.frames[around.centre];
+        let clean_bg = build_clean_neighbor_bg(frame, &neighbors, sky_mask);
+        let first = self.trails.len();
+        self.scan_against(frame_idx, frame_name, frame, &clean_bg, sky_mask);
+        let mask = sky_mask.filter(|m| !m.is_all_sky());
+        for trail in &mut self.trails[first..] {
+            let line = Line { p0: trail.p0, p1: trail.p1 };
+            trail.class = if trail.has_strobe {
+                TrailClass::PossiblePlane
+            } else if !continues(around, line, trail.width_px, mask) {
+                TrailClass::Meteor
+            } else if trail.width_px > 9.0 {
+                TrailClass::PossiblePlane
+            } else {
+                TrailClass::PossibleSatellite
+            };
+        }
+    }
+
     /// Scan a single frame against its star-aligned clean sky background (`clean_bg`),
     /// extracting cropped linear RGBA patches only if linear trails are detected.
-    pub fn scan_frame(
+    fn scan_against(
         &mut self,
         frame_idx: usize,
         frame_name: &str,
@@ -387,8 +482,31 @@ impl MeteorTracker {
         let sens = self.cfg.sensitivity.params();
         let candidates = detect_trail_candidates(&res, self.width, self.height, sens);
 
+        let reach = (self.width.max(self.height) as f32 * 0.002).max(8.0);
+        let light = |x: f32, y: f32| light_above(frame, clean_bg, effective_mask, &res, x, y);
+        let mut trails: Vec<TrailCandidate> = Vec::new();
         for mut cand in candidates {
-            analyze_longitudinal_profile(frame, clean_bg, effective_mask, &res, &mut cand);
+            let line = Line { p0: cand.p0, p1: cand.p1 };
+            if effective_mask.is_some_and(|m| follows_the_ground(line, m, reach))
+                || is_cloud(&light, line, cand.width_px, res.sigma)
+            {
+                continue;
+            }
+            cand.set_line(extend(&light, line, cand.width_px));
+            // Pieces of one trail lie on each other once they are whole.
+            while let Some((i, whole)) = trails.iter().enumerate().find_map(|(i, t)| {
+                let apart = (t.width_px.max(cand.width_px) / 2.0).max(2.0);
+                Some((i, joined(t.line(), cand.line(), apart)?))
+            }) {
+                let other = trails.swap_remove(i);
+                cand.width_px = cand.width_px.max(other.width_px);
+                cand.set_line(whole);
+            }
+            trails.push(cand);
+        }
+
+        for mut cand in trails {
+            find_flashes(frame, clean_bg, &res, &mut cand);
             let patch = extract_cropped_rgba_patch(
                 frame,
                 clean_bg,
@@ -402,38 +520,26 @@ impl MeteorTracker {
                 continue;
             };
 
-            let initial_class = if cand.has_strobe {
-                TrailClass::PossiblePlane
-            } else if cand.is_uniform && cand.touches_border {
-                TrailClass::PossibleSatellite
-            } else {
-                TrailClass::Meteor
-            };
-
             self.trails.push(DetectedTrail {
                 frame_idx,
                 frame_name: frame_name.to_string(),
                 p0: cand.p0,
                 p1: cand.p1,
-                dir: cand.dir,
-                length_px: cand.length_px,
                 width_px: cand.width_px,
                 has_strobe: cand.has_strobe,
-                is_uniform: cand.is_uniform,
-                touches_border: cand.touches_border,
-                class: initial_class,
+                class: TrailClass::Meteor,
                 left,
                 top,
                 patch_w,
                 patch_h,
-                spans,
+                spans: if self.layers { spans } else { Vec::new() },
             });
         }
     }
 
     /// Classify multi-frame moving aircraft/satellite trails without deleting them,
     /// optionally warp layers to a single reference star frame, and write the Layered TIFF.
-    pub fn finalize(mut self, total_frames: usize) -> Result<MeteorReport> {
+    pub fn finalize(self, total_frames: usize) -> Result<MeteorReport> {
         if self.trails.is_empty() {
             return Ok(MeteorReport {
                 scanned_frames: self.scanned_frames,
@@ -445,10 +551,7 @@ impl MeteorTracker {
             });
         }
 
-        // 1. Sequence-level temporal persistence classification (non-destructive)
-        classify_temporal_persistence(&mut self.trails, self.width, self.height);
-
-        // 2. Build anchor frame star transforms if Radiant alignment is active
+        // 1. Build anchor frame star transforms if Radiant alignment is active
         let anchor_transforms: BTreeMap<usize, StarTransform> = match self.cfg.coord_mode {
             MeteorCoordMode::Original => BTreeMap::new(),
             MeteorCoordMode::AlignedToReference { ref_frame_index } => {
@@ -473,7 +576,7 @@ impl MeteorTracker {
             }
         };
 
-        // 3. Group trails by `(frame_idx, TrailClass)` so meteors & planes in the same frame stay separate layers
+        // 2. Group trails by `(frame_idx, TrailClass)` so meteors & planes in the same frame stay separate layers
         let mut grouped: BTreeMap<(usize, TrailClass), Vec<&DetectedTrail>> = BTreeMap::new();
         for trail in &self.trails {
             grouped
@@ -669,7 +772,7 @@ fn compute_residual_map(
                             continue;
                         }
                         if let Some(m) = mask {
-                            if m.alpha[r_cur + x] < 0.55 {
+                            if m.alpha[r_cur + x] < 0.9 {
                                 continue;
                             }
                         }
@@ -710,11 +813,49 @@ struct TrailCandidate {
     width_px: f32,
     pixels: Vec<(f32, f32, f32)>,
     has_strobe: bool,
-    is_uniform: bool,
-    touches_border: bool,
+}
+
+fn luma(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Luminance of `frame` above the clean background, between the pixels; `None` outside the frame or
+/// the sky.
+fn light_above(
+    frame: &LinearImage,
+    clean_bg: &LinearImage,
+    mask: Option<&SkyMask>,
+    res: &ResidualMap,
+    x: f32,
+    y: f32,
+) -> Option<f32> {
+    if !(x >= 0.0 && y >= 0.0 && x < (frame.width - 1) as f32 && y < (frame.height - 1) as f32) {
+        return None;
+    }
+    let (x0, y0) = (x as u32, y as u32);
+    if mask.is_some_and(|m| m.get(x0, y0) < 0.5) {
+        return None;
+    }
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let at = |x, y| luma(frame.get_rgb_f32(x, y)) - luma(clean_bg.get_rgb_f32(x, y));
+    let row = |y| at(x0, y) * (1.0 - fx) + at(x0 + 1, y) * fx;
+    Some(row(y0) * (1.0 - fy) + row(y0 + 1) * fy + luma(res.rgb_offset))
+}
+
+/// Whether the trail is the edge of a cloud, or a band of cloud: wide, and faint for its width.
+fn is_cloud(light: &trail::Sample, line: Line, width_px: f32, noise: f32) -> bool {
+    ridge_share(light, line, width_px) < 0.6 || (width_px > 5.0 && peak(light, line, width_px) < 30.0 * noise)
 }
 
 impl TrailCandidate {
+    fn line(&self) -> Line {
+        Line { p0: self.p0, p1: self.p1 }
+    }
+
+    fn set_line(&mut self, line: Line) {
+        (self.p0, self.p1, self.dir, self.length_px) = (line.p0, line.p1, line.dir(), line.length());
+    }
+
     fn midpoint(&self) -> (f32, f32) {
         (0.5 * (self.p0.0 + self.p1.0), 0.5 * (self.p0.1 + self.p1.1))
     }
@@ -791,8 +932,6 @@ fn fit_line_from_weighted_pixels(pixels: &[(f32, f32, f32)]) -> Option<TrailCand
         width_px,
         pixels: pixels.to_vec(),
         has_strobe: false,
-        is_uniform: false,
-        touches_border: false,
     })
 }
 
@@ -1028,30 +1167,15 @@ fn cluster_collinear(
     clusters.into_values().collect()
 }
 
-fn analyze_longitudinal_profile(
+/// Looks for the flashes of an aircraft along the trail.
+fn find_flashes(
     frame: &LinearImage,
     clean_bg: &LinearImage,
-    mask: Option<&SkyMask>,
     res: &ResidualMap,
     cand: &mut TrailCandidate,
 ) {
     let w = frame.width as i32;
     let h = frame.height as i32;
-    let margin = 12.0;
-    let near_edge = |p: (f32, f32)| -> bool {
-        if p.0 < margin || p.1 < margin || p.0 > (w as f32 - margin) || p.1 > (h as f32 - margin) {
-            return true;
-        }
-        if let Some(m) = mask {
-            let ix = p.0.round().clamp(0.0, (w - 1) as f32) as u32;
-            let iy = p.1.round().clamp(0.0, (h - 1) as f32) as u32;
-            if m.get(ix, iy) < 0.7 {
-                return true;
-            }
-        }
-        false
-    };
-    cand.touches_border = near_edge(cand.p0) || near_edge(cand.p1);
 
     let bins = (cand.length_px.round() as usize).clamp(32, 200);
     let mut profile = vec![0.0f32; bins];
@@ -1081,11 +1205,20 @@ fn analyze_longitudinal_profile(
         *slot = local_max;
     }
 
-    // Count periodic strobe peaks (blinking navigation lights)
+    cand.has_strobe |= blinks(&profile, res.sigma);
+
+}
+
+/// Whether the light along a trail flashes at regular intervals, like that of an aircraft.
+fn blinks(profile: &[f32], noise: f32) -> bool {
+    // One bright pixel of noise is no flash.
+    let around = |i: usize| &profile[i.saturating_sub(1)..(i + 2).min(profile.len())];
+    let profile: Vec<f32> =
+        (0..profile.len()).map(|i| around(i).iter().sum::<f32>() / around(i).len() as f32).collect();
     let global_max = profile.iter().copied().fold(0.0f32, f32::max);
-    let min_peak_height = (res.sigma * 5.0).max(global_max * 0.25);
+    let min_peak_height = (noise * 5.0).max(global_max * 0.25);
     let mut peak_positions = Vec::new();
-    for i in 2..(bins - 2) {
+    for i in 2..profile.len() - 2 {
         let v = profile[i];
         if v >= min_peak_height
             && v > profile[i - 1]
@@ -1100,6 +1233,10 @@ fn analyze_longitudinal_profile(
                     .copied()
                     .fold(f32::INFINITY, f32::min);
                 if valley < 0.55 * v.min(profile[last_i]) && (i - last_i) >= 3 {
+                    peak_positions.push(i);
+                } else if v > profile[last_i] {
+                    // Only a bump on the way up to this one.
+                    peak_positions.pop();
                     peak_positions.push(i);
                 }
             } else {
@@ -1119,30 +1256,16 @@ fn analyze_longitudinal_profile(
             .sum::<f32>()
             / intervals.len() as f32;
         let cv = var_iv.sqrt() / mean_iv.max(1e-3);
-        if cv < 0.38 {
-            cand.has_strobe = true;
-        }
+        // Behind clouds a trail also gets dark in places, but a flash is short for its distance to the next.
+        let is_short = |&at: &usize| {
+            let bright = |v: &&f32| **v >= 0.55 * profile[at];
+            let len = profile[at..].iter().take_while(bright).count()
+                + profile[..at].iter().rev().take_while(bright).count();
+            len as f32 <= 0.7 * mean_iv
+        };
+        return cv < 0.38 && peak_positions.iter().all(is_short);
     }
-
-    // Measure interior uniformity (satellites are flat; meteors flare and taper at endpoints)
-    let lo_idx = (bins as f32 * 0.15) as usize;
-    let hi_idx = (bins as f32 * 0.85) as usize;
-    if hi_idx > lo_idx + 4 {
-        let mut interior = profile[lo_idx..hi_idx].to_vec();
-        interior.sort_unstable_by(|a, b| a.total_cmp(b));
-        let p25 = interior[interior.len() / 4];
-        let p50 = interior[interior.len() / 2];
-        let p75 = interior[(interior.len() * 3) / 4].max(1e-6);
-        let ends_bright = profile[0..lo_idx.max(1)]
-            .iter()
-            .chain(profile[hi_idx..].iter())
-            .filter(|&&v| v >= 0.45 * p50)
-            .count()
-            >= ((lo_idx + (bins - hi_idx)) / 2);
-        if p25 / p75 >= 0.68 && ends_bright {
-            cand.is_uniform = true;
-        }
-    }
+    false
 }
 
 #[inline]
@@ -1281,74 +1404,6 @@ fn extract_cropped_rgba_patch(
     }
 
     Some((left, top, pw, ph, raw_spans))
-}
-
-fn classify_temporal_persistence(trails: &mut [DetectedTrail], width: u32, height: u32) {
-    let max_dim = width.max(height) as f32;
-    let angle_cos_thresh = (14.0f32).to_radians().cos();
-    let perp_thresh = (max_dim * 0.015).max(22.0);
-    let n = trails.len();
-    let mut linked_counts = vec![0usize; n];
-    let mut group_has_strobe = vec![false; n];
-    let mut group_has_uniform_edge = vec![false; n];
-
-    for i in 0..n {
-        if trails[i].has_strobe {
-            group_has_strobe[i] = true;
-        }
-        if trails[i].is_uniform && trails[i].touches_border {
-            group_has_uniform_edge[i] = true;
-        }
-        for j in 0..n {
-            if i == j {
-                continue;
-            }
-            let frame_delta = trails[i].frame_idx.abs_diff(trails[j].frame_idx);
-            if frame_delta == 0 || frame_delta > 2 {
-                continue;
-            }
-            let a = &trails[i];
-            let b = &trails[j];
-            if (a.dir.0 * b.dir.0 + a.dir.1 * b.dir.1).abs() < angle_cos_thresh {
-                continue;
-            }
-            let mid_a = (0.5 * (a.p0.0 + a.p1.0), 0.5 * (a.p0.1 + a.p1.1));
-            let mid_b = (0.5 * (b.p0.0 + b.p1.0), 0.5 * (b.p0.1 + b.p1.1));
-            if point_to_line_dist(mid_b, mid_a, a.dir) > perp_thresh
-                || point_to_line_dist(mid_a, mid_b, b.dir) > perp_thresh
-            {
-                continue;
-            }
-            // Must move along the trajectory (not identical static reflection) and be roughly collinear
-            let mid_sep = (mid_a.0 - mid_b.0).hypot(mid_a.1 - mid_b.1);
-            let gap = segment_endpoint_gap(a.p0, a.p1, b.p0, b.p1);
-            let max_allowed_gap = (0.65 * (a.length_px + b.length_px) + 50.0) * frame_delta as f32;
-            if mid_sep >= 0.25 * a.length_px.min(b.length_px) && gap <= max_allowed_gap {
-                linked_counts[i] += 1;
-                if b.has_strobe {
-                    group_has_strobe[i] = true;
-                }
-                if b.is_uniform && b.touches_border {
-                    group_has_uniform_edge[i] = true;
-                }
-            }
-        }
-    }
-
-    for (i, trail) in trails.iter_mut().enumerate() {
-        if group_has_strobe[i] {
-            trail.class = TrailClass::PossiblePlane;
-        } else if linked_counts[i] >= 1 {
-            // Continuing across >= 2 nearby frames: classify as Satellite unless wide/strobe
-            trail.class = if trail.width_px > 9.0 && !group_has_uniform_edge[i] {
-                TrailClass::PossiblePlane
-            } else {
-                TrailClass::PossibleSatellite
-            };
-        } else if trail.is_uniform && trail.touches_border {
-            trail.class = TrailClass::PossibleSatellite;
-        }
-    }
 }
 
 fn build_anchor_transforms(
@@ -1811,6 +1866,61 @@ fn merge_group_into_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Brightness along real meteors of tests/TL02, in units of the noise.
+    #[rustfmt::skip]
+    const FAINT_METEOR: [f32; 200] = [
+        1., 1., 1., 1., 0., 1., 1., 1., 1., 2., 2., 0., 1., 2., 1., 1., 2., 2., 1., 2., 1., 3., 2., 2., 2.,
+        2., 2., 1., 1., 1., 2., 2., 3., 1., 5., 1., 3., 1., 3., 3., 3., 1., 2., 3., 4., 2., 2., 1., 3., 2.,
+        2., 3., 3., 3., 3., 3., 3., 1., 2., 2., 3., 3., 3., 3., 4., 4., 3., 4., 3., 4., 4., 4., 4., 2., 5.,
+        5., 7., 6., 6., 5., 5., 6., 4., 6., 8., 7., 7., 6., 5., 7., 7., 7., 8., 4., 6., 10., 5., 6., 6., 7.,
+        6., 7., 7., 8., 6., 8., 9., 6., 7., 6., 9., 8., 7., 5., 6., 7., 6., 6., 5., 8., 4., 6., 5., 7., 9.,
+        9., 8., 6., 6., 7., 8., 10., 9., 5., 6., 6., 7., 7., 5., 5., 5., 6., 4., 5., 5., 7., 5., 4., 4., 6.,
+        6., 7., 7., 6., 4., 5., 6., 5., 5., 3., 2., 4., 1., 3., 4., 5., 4., 4., 4., 4., 4., 4., 3., 5., 4.,
+        4., 4., 4., 3., 2., 3., 2., 2., 2., 1., 2., 3., 1., 1., 3., 3., 1., 1., 1., 1., 1., 1., 1., 1., 1.,
+    ];
+    #[rustfmt::skip]
+    const METEOR_BEHIND_CLOUDS: [f32; 200] = [
+        4., 8., 5., 5., 4., 7., 7., 5., 6., 6., 8., 7., 4., 4., 4., 5., 4., 3., 5., 4., 7., 6., 3., 5., 5.,
+        5., 5., 7., 9., 10., 11., 8., 9., 7., 7., 6., 3., 4., 2., 2., 3., 5., 4., 5., 7., 7., 7., 8., 7.,
+        13., 11., 13., 12., 13., 10., 14., 13., 12., 11., 16., 17., 12., 9., 13., 9., 9., 7., 11., 12., 11.,
+        10., 12., 11., 7., 10., 12., 15., 11., 13., 12., 14., 14., 17., 13., 9., 16., 12., 12., 17., 10.,
+        15., 15., 13., 11., 9., 11., 9., 7., 11., 6., 7., 4., 5., 8., 7., 11., 12., 11., 9., 11., 14., 15.,
+        11., 11., 11., 10., 10., 12., 12., 12., 12., 14., 8., 12., 9., 10., 10., 8., 5., 4., 4., 3., 3., 0.,
+        2., 3., 2., 2., 2., 1., 3., 3., 5., 3., 6., 4., 5., 4., 3., 5., 7., 6., 6., 5., 11., 13., 12., 10.,
+        16., 13., 12., 4., 2., 2., 1., 1., 1., 2., 1., 0., 0., 1., 1., 0., 1., 2., 1., 2., 1., 2., 3., 0.,
+        1., 2., 3., 1., 1., 2., 1., 2., 1., 3., 4., 5., 5., 10., 7., 6., 5., 3.,
+    ];
+
+    #[test]
+    fn noise_and_clouds_do_not_make_a_meteor_blink() {
+        assert!(!blinks(&FAINT_METEOR, 1.0));
+        assert!(!blinks(&METEOR_BEHIND_CLOUDS, 1.0));
+    }
+
+    #[test]
+    fn a_bump_before_the_first_flash_does_not_hide_the_flashes() {
+        #[rustfmt::skip]
+        let profile = [
+            7., 13., 16., 16., 16., 13., 17., 17., 17., 19., 26., 33., 36., 43., 51., 58., 63., 61., 58.,
+            53., 46., 40., 32., 25., 21., 17., 16., 14., 16., 15., 15., 16., 17., 17., 15., 16., 17., 20.,
+            25., 30., 36., 46., 54., 61., 61., 62., 56., 50., 41., 33., 26., 23., 18., 16., 16., 14., 16.,
+            17., 17., 15., 16., 15., 16., 16., 17., 21., 28., 35., 43., 50., 58., 61., 61., 60., 54., 46.,
+            37., 31., 24., 20., 19., 16., 16., 15., 16., 17., 15., 14., 15., 15., 16., 17., 21., 25., 32.,
+            38., 45., 54., 59., 60., 61., 57., 52., 43., 35., 28., 23., 19., 18., 16., 16., 16., 16., 15.,
+            12., 11., 6.,
+        ];
+        assert!(blinks(&profile, 1.0));
+    }
+
+    #[test]
+    fn regular_flashes_blink() {
+        let flash = |i: usize, every: usize| if i % every < 4 { 20.0 } else { 3.0 };
+        for every in [12, 20, 45] {
+            let profile: Vec<f32> = (0..200).map(|i| flash(i + every - 10, every) + (i * 7 % 3) as f32).collect();
+            assert!(blinks(&profile, 1.0), "every {every}");
+        }
+    }
 
     #[test]
     fn trails_beside_the_crop_are_not_called_no_trails() {

@@ -45,6 +45,7 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - **Find Sky (GUI)**: One click finds the sky mask of a tripod sequence from up to 12 frames: stars and clouds move, the ground stays still. No AI model and no download. Correct the result with the brush; sky seen through branches counts as ground.
 - **Single Image Stack (GUI)**: Switch the `Output` card to *Single image* to combine every included frame into one low-noise still, with the same calibration, sky mask, astro, develop and watermark settings. The frame open in the preview is the reference. Free RAM is checked first (about 6 bytes per pixel and frame: 150 frames of 24 MP need 22 GB). When it is short, the app asks whether to process in parts through a temporary file in the output folder: the same result with about 2-3 GB of RAM for 24 MP frames. An existing file is never overwritten.
 - **Airplane / Satellite Trail Removal**: Robust MAD-based **Kappa-Sigma Clipping** (plus optional $N=2$ bright-streak guard & per-window sky brightness normalization for twilight/moonrise transitions).
+- **Keep Meteors**: Adds each meteor back to the clean stack, so it appears once and in full brightness instead of in several frames, while satellites and aircraft stay removed (`--keep-meteors`; kappa-sigma or median with 3 or more frames per stack).
 
 ### Astro Processing, Develop, Holy Grail & Masks
 - **Astro Settings**: Independent ON/OFF toggles for ramp-preserving **Anti-Flicker**, **Star Masking & Saturation**, **Star Shape Correction** (learns from the sequence itself how the lens smears stars towards the corners and puts that light back into them; no AI, no catalog), halo-preserving **Star Reduction**, **Star Color Calibration** (catalog-free, or photometric against Gaia star colours), and star-protected **Chroma Denoise**.
@@ -170,6 +171,12 @@ Save and reuse a TOML preset (any CLI flag overrides the preset):
 ```bash
 tlstack stack --input ./demo_in --output ./demo_out --window 5 --save-preset ./milkyway.toml
 tlstack stack --input ./night2 --output ./night2_out --preset ./milkyway.toml --window 3
+```
+
+Clean stacks that keep every meteor once:
+
+```bash
+tlstack stack --input ./perseids_raw --output ./perseids_out --window 5 --mode sigma --keep-meteors --video perseids.mp4
 ```
 
 Bonus Meteor Trails scan (no stacked frames written, star-aligned to a single reference sky frame):

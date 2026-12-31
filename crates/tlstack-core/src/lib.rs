@@ -97,13 +97,13 @@ pub use layered_tiff::{
     SparseRgbaSpan,
 };
 pub use meteor::{
-    MeteorCoordMode, MeteorExportConfig, MeteorReport, MeteorSensitivity, TrailClass,
+    MeteorCoordMode, MeteorExportConfig, MeteorLight, MeteorReport, MeteorSensitivity, TrailClass,
 };
 pub use pipeline::{
     build_calibration_masters, plan_windows, prepare_mask, preview_single_window,
     preview_single_window_with_masters, process_sequence, process_sequence_with_masters,
-    EdgeHandling, PassthroughConfig, PassthroughMode, PlateSolveConfig, PreviewResult,
-    ProgressUpdate, RunReport, StackConfig, StageTimings, VideoExportConfig, WindowSolve, WindowStarColor,
+    EdgeHandling, KeptMeteors, PassthroughConfig, PassthroughMode, PlateSolveConfig, PreviewResult,
+    ProgressUpdate, RunReport, ScanMask, StackConfig, StageTimings, VideoExportConfig, WindowSolve, WindowStarColor,
 };
 pub use preset::{LoadedPresetFile, OutputMode, PresetStackMode, StackPreset};
 pub use rc_astro::{find_rc_astro, probe_rc_astro, RcAstro, RcAstroInfo, RcAstroSettings};

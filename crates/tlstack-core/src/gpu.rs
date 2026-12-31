@@ -1704,12 +1704,7 @@ mod imp {
             return Err("Unsupported frame dimensions or window size for GPU stack".into());
         }
 
-        let effective_mask = match params.ground_mode {
-            GroundMode::AllSky => None,
-            GroundMode::WindowStack | GroundMode::ReferenceOnly => {
-                sky_mask.filter(|m| !m.is_all_sky())
-            }
-        };
+        let effective_mask = params.mask_in_use(sky_mask);
 
         // Compute per-frame sky normalization offsets on CPU (samples 8192 pts = <0.5 ms)
         let offsets = sky_offsets(frames, ref_idx, effective_mask, params);

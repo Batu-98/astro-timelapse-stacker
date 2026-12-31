@@ -243,6 +243,16 @@ pub(crate) struct TlStackApp {
     /// RC Astro settings `stacked_preview` was made with, and those of the preview being made.
     pub(crate) preview_rc_astro: tlstack_core::RcAstroSettings,
     pub(crate) preview_rc_astro_pending: tlstack_core::RcAstroSettings,
+    /// The light of the meteors in `stacked_preview`, which does not contain it.
+    pub(crate) preview_meteors: Option<Arc<MeteorLight>>,
+    /// *Keep meteors* as `stacked_preview` was made, and as the preview being made.
+    pub(crate) preview_keeps: Option<MeteorSensitivity>,
+    pub(crate) preview_keeps_pending: Option<MeteorSensitivity>,
+    /// Whether the picture on screen has meteors added.
+    pub(crate) meteors_shown: bool,
+    /// The sky mask found for the meteor scan, and the frames of the preview being made.
+    pub(crate) found_scan_mask: Option<(crate::actions::ScanFrames, Arc<ScanMask>)>,
+    pub(crate) scan_frames_pending: Option<crate::actions::ScanFrames>,
 }
 
 impl Drop for TlStackApp {
@@ -427,6 +437,12 @@ impl TlStackApp {
             video_left_out: false,
             preview_rc_astro: Default::default(),
             preview_rc_astro_pending: Default::default(),
+            preview_meteors: None,
+            preview_keeps: None,
+            preview_keeps_pending: None,
+            meteors_shown: false,
+            found_scan_mask: None,
+            scan_frames_pending: None,
         }
     }
 
@@ -612,7 +628,24 @@ impl eframe::App for TlStackApp {
             }
         }
 
-        // Debounced (~180 ms) automatic proxy preview refresh when Auto mode is enabled
+        self.refresh_when_due(ctx);
+        self.follow_zoom_with_resolution(ctx);
+        self.rebuild_textures_if_needed(ctx);
+        self.handle_keyboard_shortcuts(ctx);
+
+        self.show_top_bar(ctx);
+        let canvas_rect = self.show_main_area(ctx);
+        self.show_toast_layer(ctx, canvas_rect);
+        #[cfg(debug_assertions)]
+        crate::ui::gallery::show(ctx);
+    }
+}
+
+impl TlStackApp {
+    /// Debounced (~180 ms) automatic proxy preview refresh when Auto mode is enabled.
+    pub(crate) fn refresh_when_due(&mut self, ctx: &egui::Context) {
+        // Without Auto mode this marks the picture as old.
+        self.redraw_when_meteors_switch();
         if self.auto_preview {
             self.redraw_when_star_shape_switches();
             // Not in the middle of a brush stroke: that would stop the brush for a moment.
@@ -629,15 +662,5 @@ impl eframe::App for TlStackApp {
                 }
             }
         }
-
-        self.follow_zoom_with_resolution(ctx);
-        self.rebuild_textures_if_needed(ctx);
-        self.handle_keyboard_shortcuts(ctx);
-
-        self.show_top_bar(ctx);
-        let canvas_rect = self.show_main_area(ctx);
-        self.show_toast_layer(ctx, canvas_rect);
-        #[cfg(debug_assertions)]
-        crate::ui::gallery::show(ctx);
     }
 }
