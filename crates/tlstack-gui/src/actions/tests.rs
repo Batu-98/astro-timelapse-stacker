@@ -2519,6 +2519,26 @@ fn a_run_never_writes_over_the_photos_it_stacks() {
 }
 
 #[test]
+fn a_run_into_the_photo_folder_warns_and_into_another_does_not() {
+    let mut same = small_timelapse_app("warn_same_dir");
+    same.output_dir = Some(same.input_dir.clone().unwrap());
+    same.start_batch_stack();
+    assert!(same.is_batch_running);
+    assert!(
+        toast_text(&same).contains("The stacked frames go into the folder of the photos. When you open it again, they count as photos."),
+        "{}",
+        toast_text(&same)
+    );
+    wait_for_batch(&mut same);
+
+    let mut other = small_timelapse_app("warn_other_dir");
+    other.start_batch_stack();
+    assert!(other.is_batch_running);
+    assert!(!toast_text(&other).contains("count as photos"), "{}", toast_text(&other));
+    wait_for_batch(&mut other);
+}
+
+#[test]
 fn a_single_image_never_asks() {
     let mut app = small_sequence_app("overwrite_single");
     for _ in 0..2 {

@@ -1790,6 +1790,12 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 .progress_chars("#>-"),
             );
 
+            if cfg.writes_among_sources(&frames, &output) {
+                eprintln!(
+                    "Warning: the output folder is the folder of the photos. The next run would take the stacked frames for photos. Choose another --output folder."
+                );
+            }
+
             let report = process_sequence(
                 &frames,
                 &output,
@@ -2257,5 +2263,30 @@ mod tests {
         assert!(CropArg::Pixels(3900, 0, 200, 200).to_crop(sensor, turned).is_err());
         assert!(CropArg::Pixels(u32::MAX, 0, 200, 200).to_crop(sensor, turned).is_err());
         assert!(CropArg::Pixels(0, 0, 32, 200).to_crop(sensor, turned).is_err(), "below the smallest crop");
+    }
+
+    #[test]
+    fn stack_refuses_to_overwrite_source_photos() {
+        let dir = std::env::temp_dir().join(format!("tlstack_cli_no_overwrite_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = LinearImage::new_zeroed(64, 48);
+        let mut paths = Vec::new();
+        let mut before = Vec::new();
+        for i in 0..3 {
+            let p = dir.join(format!("IMG_{:05}.tif", i + 1));
+            save_image(&img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+            before.push(std::fs::read(&p).unwrap());
+            paths.push(p);
+        }
+        let d = dir.to_string_lossy().into_owned();
+        let err = run(Cli::try_parse_from(["tlstack", "stack", "-i", &d, "-o", &d, "--prefix", "IMG_"]).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("source photo"), "{err}");
+        for (p, bytes) in paths.iter().zip(&before) {
+            assert_eq!(&std::fs::read(p).unwrap(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

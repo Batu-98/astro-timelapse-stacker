@@ -641,6 +641,58 @@ impl StackConfig {
         Ok(files)
     }
 
+    /// The first file of a run over `frames` input frames that would replace one of `sources`.
+    /// Names are compared before paths are resolved, which would be slow for every frame.
+    pub fn source_at_risk<'a>(
+        &self,
+        frames: usize,
+        sources: impl IntoIterator<Item = &'a PathBuf>,
+        output_dir: &Path,
+    ) -> Option<PathBuf> {
+        let outputs = self.output_files(frames, output_dir).ok()?;
+        if outputs.is_empty() {
+            return None;
+        }
+        let mut by_name: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+        for src in sources {
+            by_name.entry(lower_file_name(src)).or_default().push(src);
+        }
+        for path in outputs {
+            if !path.exists() {
+                continue;
+            }
+            if let Some(same_name) = by_name.get(&lower_file_name(&path)) {
+                let target = path.canonicalize().ok();
+                if target.is_some() && same_name.iter().any(|s| s.canonicalize().ok() == target) {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the image sequence goes into a folder of the input frames, where the next run would
+    /// take it for photos.
+    pub fn writes_among_sources(&self, input_frames: &[PathBuf], output_dir: &Path) -> bool {
+        if !self.write_sequence || self.single_image.is_some() || !output_dir.exists() {
+            return false;
+        }
+        let Ok(out_canon) = output_dir.canonicalize() else {
+            return false;
+        };
+        let mut seen: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+        for frame in input_frames {
+            let Some(parent) = frame.parent() else {
+                continue;
+            };
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            if seen.insert(parent) && parent.canonicalize().ok().as_ref() == Some(&out_canon) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn sequence_file_name(&self, out_idx: usize) -> String {
         format!("{}{:05}.{}", self.output_prefix, out_idx + 1, self.output_format.extension())
     }
@@ -958,6 +1010,10 @@ pub fn process_sequence(
     if !cfg.has_output() {
         return Err(no_output_error());
     }
+    let sources = input_frames.iter().chain(dark_paths).chain(flat_paths);
+    if let Some(path) = cfg.source_at_risk(input_frames.len(), sources, output_dir) {
+        return Err(TlError::WouldReplaceSource { path });
+    }
     cfg.video_program()?;
 
     let init_mem = process_memory_mb();
@@ -1013,6 +1069,9 @@ pub fn process_sequence_with_masters(
     let cfg = effective.as_ref();
     if !cfg.has_output() {
         return Err(no_output_error());
+    }
+    if let Some(path) = cfg.source_at_risk(input_frames.len(), input_frames, output_dir) {
+        return Err(TlError::WouldReplaceSource { path });
     }
     let ffmpeg = cfg.video_program()?;
     let single = cfg.single_image.as_ref();
@@ -2003,6 +2062,10 @@ fn scan_among(
     let between = |a: usize, b: usize| alignments.get((near[a].0, near[a].2), (near[b].0, near[b].2));
     let around = Around { frames: near.iter().map(|f| f.1).collect(), centre, between: &between };
     tracker.scan_frame(index, name, &around, mask);
+}
+
+fn lower_file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
 fn file_name(path: &Path) -> &str {
