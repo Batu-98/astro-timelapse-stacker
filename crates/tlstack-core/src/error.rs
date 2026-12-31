@@ -59,6 +59,9 @@ pub enum TlError {
 
     #[error("RC Astro: {0}")]
     RcAstro(String),
+
+    #[error("This would write over a source photo: {path}. Choose another output folder or file prefix.")]
+    WouldReplaceSource { path: PathBuf },
 }
 
 pub type Result<T> = std::result::Result<T, TlError>;

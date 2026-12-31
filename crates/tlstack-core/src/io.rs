@@ -1181,11 +1181,33 @@ pub fn build_video_filter_graph(
     }
 }
 
-/// Streams stacked frames directly into `ffmpeg` stdin without writing temporary files.
+static TMP_VIDEO_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn video_temp_path(output_path: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    if let Some(stem) = output_path.file_stem() {
+        name.push(stem);
+    } else {
+        name.push("video");
+    }
+    let n = TMP_VIDEO_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    name.push(format!(".tlstack-{}-{n}", std::process::id()));
+    if let Some(ext) = output_path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    output_path.with_file_name(name)
+}
+
+/// Streams stacked frames directly into `ffmpeg` stdin via a temporary sibling file, renamed on
+/// success so cancelled or failed runs never leave a short video under `output_path`.
 pub struct FfmpegVideoWriter {
     child: Child,
     stdin: Option<ChildStdin>,
     stderr_handle: Option<JoinHandle<String>>,
+    output_path: PathBuf,
+    temp_path: PathBuf,
+    finished: bool,
     width: u32,
     height: u32,
     gamma: OutputGamma,
@@ -1335,7 +1357,8 @@ impl FfmpegVideoWriter {
             }
         }
 
-        cmd.arg(output_path)
+        let temp_path = video_temp_path(output_path);
+        cmd.arg(&temp_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -1359,6 +1382,9 @@ impl FfmpegVideoWriter {
             child,
             stdin,
             stderr_handle,
+            output_path: output_path.to_path_buf(),
+            temp_path,
+            finished: false,
             width,
             height,
             gamma,
@@ -1478,6 +1504,8 @@ impl FfmpegVideoWriter {
                 "ffmpeg exited with {status}: {detail}"
             )));
         }
+        std::fs::rename(&self.temp_path, &self.output_path)?;
+        self.finished = true;
         Ok(())
     }
 }
@@ -1489,12 +1517,56 @@ impl Drop for FfmpegVideoWriter {
         if let Some(h) = self.stderr_handle.take() {
             let _ = h.join();
         }
+        if !self.finished {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_video_writer_removes_temp_file_and_keeps_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "tlstack_video_tmp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("timelapse.mp4");
+        let tmp = video_temp_path(&target);
+        assert_eq!(tmp.parent(), target.parent());
+        assert_eq!(tmp.extension(), target.extension());
+        assert_ne!(tmp, target);
+        std::fs::write(&tmp, b"partial").unwrap();
+        let child = if cfg!(windows) {
+            quiet_command(Path::new("cmd")).args(["/C", "exit 0"]).spawn().unwrap()
+        } else {
+            std::process::Command::new("true").spawn().unwrap()
+        };
+        let writer = FfmpegVideoWriter {
+            child,
+            stdin: None,
+            stderr_handle: None,
+            output_path: target.clone(),
+            temp_path: tmp.clone(),
+            finished: false,
+            width: 1,
+            height: 1,
+            gamma: OutputGamma::Srgb,
+            lut_u16: Box::new([0u16; 65536]),
+            frame_buf: Vec::new(),
+        };
+        drop(writer);
+        assert!(!tmp.exists());
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A disk with room for `room` bytes.
     struct SmallDisk {

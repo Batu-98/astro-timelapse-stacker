@@ -18,10 +18,6 @@ fn allow_parts_in_queue(cfg: &mut StackConfig) {
     }
 }
 
-fn lower_file_name(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()
-}
-
 /// The same text for every spelling of one path. Case does not matter on Windows and macOS.
 fn path_key(path: &Path) -> String {
     let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
@@ -389,6 +385,16 @@ impl TlStackApp {
     fn may_write(&mut self, runs: &[(&StackConfig, &[PathBuf], &Path)], agreed: &[PathBuf], queue: bool) -> bool {
         // An older question is about other settings.
         self.overwrite_dialog = None;
+        for (cfg, frames, dir) in runs {
+            let sources = runs.iter().flat_map(|(_, frames, _)| frames.iter());
+            if let Some(path) = cfg.source_at_risk(frames.len(), sources, dir) {
+                self.notify(ToastKind::Error, format!(
+                    "This would write over a photo that is being stacked: {}. Choose another output folder.",
+                    path.display()
+                ));
+                return false;
+            }
+        }
         let mut order: Vec<PathBuf> = Vec::new();
         let mut writers: HashMap<String, usize> = HashMap::new();
         for (cfg, frames, dir) in runs {
@@ -401,26 +407,11 @@ impl TlStackApp {
                 *count += 1;
             }
         }
-        // Names are compared before paths are resolved, which would be slow for every frame.
-        let mut inputs: HashMap<String, Vec<&PathBuf>> = HashMap::new();
-        for frame in runs.iter().flat_map(|(_, frames, _)| frames.iter()) {
-            inputs.entry(lower_file_name(frame)).or_default().push(frame);
-        }
         let mut ask = OverwriteQuestion { files: Vec::new(), existing: 0, shared: 0, queue };
         for path in order {
             let (exists, shared) = (path.exists(), writers[&path_key(&path)] > 1);
             if !exists && !shared {
                 continue;
-            }
-            if let Some(same_name) = inputs.get(&lower_file_name(&path)).filter(|_| exists) {
-                let target = path.canonicalize().ok();
-                if target.is_some() && same_name.iter().any(|f| f.canonicalize().ok() == target) {
-                    self.notify(ToastKind::Error, format!(
-                        "This would write over a photo that is being stacked: {}. Choose another output folder.",
-                        path.display()
-                    ));
-                    return false;
-                }
             }
             ask.existing += usize::from(exists);
             ask.shared += usize::from(shared);
@@ -503,6 +494,12 @@ impl TlStackApp {
             OutputMode::SingleImage => format!("Stacking {} frames into one image...", frames.len()),
         };
         self.warn_about_missing_catalog(&cfg);
+        if cfg.writes_among_sources(&frames, &out_dir) {
+            self.notify(
+                ToastKind::Warning,
+                "The stacked frames go into the folder of the photos. When you open it again, they count as photos.",
+            );
+        }
         self.video_left_out = video_left_out;
         if video_left_out {
             self.notify(ToastKind::Warning, format!("FFmpeg was not found, so no video is written. {FFMPEG_HINT}"));
@@ -803,14 +800,16 @@ impl TlStackApp {
                         if let Some(d) = dark_cache.get(&key) {
                             Some(Arc::clone(d))
                         } else {
-                            let built = Arc::new(
-                                job.cfg
-                                    .compute
-                                    .run_in_pool(|| {
-                                        build_master_dark_from_paths(&job.dark_frames, job.cfg.input_color)
-                                    })
-                                    .map_err(|e| format!("{}: {e}", job.label))?,
-                            );
+                            let built = match job.cfg.compute.run_in_pool(|| {
+                                build_master_dark_from_paths(&job.dark_frames, job.cfg.input_color)
+                            }) {
+                                Ok(d) => Arc::new(d),
+                                Err(TlError::Cancelled) => return Err("Cancelled".to_string()),
+                                Err(e) => {
+                                    skipped.push(format!("{}: {e}", job.label));
+                                    continue;
+                                }
+                            };
                             let _ = tx.send(WorkerMsg::MastersBuilt {
                                 dark_key: Some(key.clone()),
                                 dark: Some(Arc::clone(&built)),
@@ -828,14 +827,16 @@ impl TlStackApp {
                         if let Some(f) = flat_cache.get(&key) {
                             Some(Arc::clone(f))
                         } else {
-                            let built = Arc::new(
-                                job.cfg
-                                    .compute
-                                    .run_in_pool(|| {
-                                        build_master_flat_from_paths(&job.flat_frames, job.cfg.input_color)
-                                    })
-                                    .map_err(|e| format!("{}: {e}", job.label))?,
-                            );
+                            let built = match job.cfg.compute.run_in_pool(|| {
+                                build_master_flat_from_paths(&job.flat_frames, job.cfg.input_color)
+                            }) {
+                                Ok(f) => Arc::new(f),
+                                Err(TlError::Cancelled) => return Err("Cancelled".to_string()),
+                                Err(e) => {
+                                    skipped.push(format!("{}: {e}", job.label));
+                                    continue;
+                                }
+                            };
                             let _ = tx.send(WorkerMsg::MastersBuilt {
                                 dark_key: None,
                                 dark: None,
@@ -868,16 +869,15 @@ impl TlStackApp {
                     );
                     let report = match report {
                         Ok(report) => report,
-                        // The other jobs may well fit: go on with them.
-                        Err(
-                            e @ (TlError::NotEnoughMemory { .. }
-                            | TlError::NotEnoughDisk { .. }
-                            | TlError::TempFile(_)),
-                        ) => {
-                            skipped.push(format!("{}: {e}", job.label));
+                        Err(TlError::Cancelled) => return Err("Cancelled".to_string()),
+                        Err(_) if cancel.load(Ordering::Relaxed) => {
+                            return Err("Cancelled".to_string());
+                        }
+                        // A failing job must not drop the jobs after it.
+                        Err(e) => {
+                            skipped.push(format!("{} ({}): {e}", job.label, job.input_dir.display()));
                             continue;
                         }
-                        Err(e) => return Err(format!("Job '{}' ({}): {e}", job.label, job.input_dir.display())),
                     };
                     if report.frames_combined > 0 && report.passthrough_frames > 0 {
                         remarks.push(format!(

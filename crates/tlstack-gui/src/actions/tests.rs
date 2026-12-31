@@ -1702,6 +1702,37 @@ fn queue_reports_skipped_jobs() {
 }
 
 #[test]
+fn queue_continues_after_unreadable_frame() {
+    let mut app = small_timelapse_app("queue_bad_frame");
+    app.add_current_to_queue();
+    app.add_current_to_queue();
+    let bad_dir = temp_frames_dir("queue_bad_in", &[]);
+    let bad_file = bad_dir.join("broken.tif");
+    std::fs::write(&bad_file, b"not a tiff").unwrap();
+    let out1 = bad_dir.join("out1");
+    let out2 = bad_dir.join("out2");
+    let mut bad_frames = app.batch_queue[1].input_frames.clone();
+    bad_frames[0] = bad_file;
+    app.batch_queue[0].label = "BadJob".into();
+    app.batch_queue[0].input_dir = bad_dir.clone();
+    app.batch_queue[0].input_frames = bad_frames;
+    app.batch_queue[0].output_dir = out1;
+    app.batch_queue[1].label = "GoodJob".into();
+    app.batch_queue[1].output_dir = out2;
+    app.start_batch_queue();
+    assert!(app.is_batch_running);
+    wait_for_batch(&mut app);
+    let (kind, text) = last_toast(&app);
+    assert!(
+        kind == ToastKind::Warning
+            && text.contains("Queue done! 1 job(s)")
+            && text.contains("BadJob")
+            && text.contains("broken.tif"),
+        "{text}"
+    );
+}
+
+#[test]
 fn queued_single_image_with_starless_reference_warns() {
     let dir = temp_frames_dir("single_starless", &[]);
     for i in 0..3 {
@@ -2516,6 +2547,26 @@ fn a_run_never_writes_over_the_photos_it_stacks() {
     let (kind, text) = last_toast(&app);
     assert!(kind == ToastKind::Error && text.contains("photo that is being stacked"), "{text}");
     assert_eq!(std::fs::read(&clash).unwrap(), before);
+}
+
+#[test]
+fn a_run_into_the_photo_folder_warns_and_into_another_does_not() {
+    let mut same = small_timelapse_app("warn_same_dir");
+    same.output_dir = Some(same.input_dir.clone().unwrap());
+    same.start_batch_stack();
+    assert!(same.is_batch_running);
+    assert!(
+        toast_text(&same).contains("The stacked frames go into the folder of the photos. When you open it again, they count as photos."),
+        "{}",
+        toast_text(&same)
+    );
+    wait_for_batch(&mut same);
+
+    let mut other = small_timelapse_app("warn_other_dir");
+    other.start_batch_stack();
+    assert!(other.is_batch_running);
+    assert!(!toast_text(&other).contains("count as photos"), "{}", toast_text(&other));
+    wait_for_batch(&mut other);
 }
 
 #[test]

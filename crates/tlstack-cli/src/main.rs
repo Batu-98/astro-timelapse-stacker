@@ -19,7 +19,7 @@ use tlstack_core::{
     resolve_optics, save_image, ComputeMode, DecodedFrame, DevelopConfig, EdgeHandling, FrameMeta,
     GroundMode, InputColorSpace, LinearImage, MeteorCoordMode, MeteorExportConfig,
     MeteorSensitivity, OpticsOverride, Orientation, OutputFormat, OutputGamma, OutputMode, PassthroughMode,
-    PerformanceProfile, PlateSolveConfig, PresetStackMode, RcAstroSettings, Sidecar, SkyMask, StackPreset,
+    PerformanceProfile, PlateSolveConfig, PresetStackMode, ProgressUpdate, RcAstroSettings, RunReport, Sidecar, SkyMask, StackConfig, StackPreset,
     StarColorMode, TlError,
     VideoAspect, VideoCodec, VideoExportConfig, VideoFitMode, VideoQuality, VideoResolution,
     WatermarkAnchor, WindowSolve, WindowStarColor,
@@ -973,295 +973,25 @@ fn format_window_solve(ws: &WindowSolve) -> String {
 
 fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
     match cli.command {
-        Commands::Catalog { command } => match command {
-            CatalogCommands::Status { catalog } => Ok(check_catalog(catalog.as_deref(), false)),
-            CatalogCommands::Verify { catalog } => Ok(check_catalog(catalog.as_deref(), true)),
-            CatalogCommands::Download {
-                accept_data_licence,
-            } => {
-                println!("{DATA_LICENCE_SUMMARY}\n");
-                if !accept_data_licence {
-                    print!("Accept? [y/N] ");
-                    io::stdout().flush()?;
-                    let mut line = String::new();
-                    let read = io::stdin().lock().read_line(&mut line)?;
-                    if read == 0 || !is_yes(&line) {
-                        println!("Download cancelled.");
-                        return Ok(ExitCode::from(1));
-                    }
-                }
-                let target = user_catalog_dir();
-                println!("Downloading the star catalog to {} ...", target.display());
-                let pb = ProgressBar::new(0);
-                pb.set_style(
-                    ProgressStyle::with_template(
-                        "{bar:32.cyan/blue} {bytes}/{total_bytes} {msg}",
-                    )
-                    .unwrap()
-                    .progress_chars("#>-"),
-                );
-                let cancel = AtomicBool::new(false);
-                let source = CatalogSource::default();
-                let res = download_catalog(&source, &target, &cancel, &mut |p| {
-                    if p.total_bytes > 0 {
-                        pb.set_length(p.total_bytes);
-                    }
-                    pb.set_position(p.done_bytes);
-                    pb.set_message(p.file);
-                });
-                match res {
-                    Ok(path) => {
-                        pb.finish();
-                        let cat = StarCatalog::open(&path, false)
-                            .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
-                        println!(
-                            "Installed star catalog {} at {} ({} stars).",
-                            cat.version,
-                            path.display(),
-                            cat.stars.len()
-                        );
-                        Ok(ExitCode::SUCCESS)
-                    }
-                    Err(e) => {
-                        pb.abandon();
-                        eprintln!("Error: {e}");
-                        Ok(ExitCode::from(1))
-                    }
-                }
-            }
-        },
+        Commands::Catalog { command } => run_catalog(command),
         Commands::Solve {
             input,
             focal_length,
             pixel_pitch,
             catalog,
             json,
-        } => {
-            let frame_path = if input.is_dir() {
-                let frames = discover_frames_in_dir(&input)?;
-                if frames.is_empty() {
-                    return Err(TlError::InvalidConfig(format!(
-                        "No supported frames found in {}",
-                        input.display()
-                    )));
-                }
-                frames[frames.len() / 2].clone()
-            } else {
-                input
-            };
-            let cat = open_catalog(catalog.as_deref())?;
-            let img: LinearImage = match decode_frame(&frame_path, InputColorSpace::default())? {
-                DecodedFrame::Bayer(bayer) => demosaic_bayer(&bayer),
-                DecodedFrame::LinearRgb(img) => img,
-            };
-            let meta = read_frame_meta(&frame_path).unwrap_or_default();
-            let manual = OpticsOverride {
-                focal_length_mm: focal_length,
-                pixel_pitch_um: pixel_pitch,
-            };
-            let (focal, pitch) =
-                if let Some(o) = resolve_optics(&meta, &manual, img.width, img.height) {
-                    (
-                        Some(focal_px(o.focal_length_mm as f64, o.pixel_pitch_um as f64)),
-                        Some(o.pixel_pitch_um as f64),
-                    )
-                } else {
-                    (
-                        None,
-                        manual
-                            .pixel_pitch_um
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                            .or(meta
-                                .focal_plane_pitch_um
-                                .filter(|v| v.is_finite() && *v > 0.0))
-                            .map(|v| v as f64),
-                    )
-                };
-            let stars = detect_for_solve(&img, None);
-            let solve_input = SolveInput {
-                stars: &stars,
-                width: img.width,
-                height: img.height,
-                mask: None,
-                focal_px: focal,
-                pitch_um: pitch,
-                epoch: None,
-            };
-            let res = solve(&solve_input, &cat, &SolveOptions::default());
-            let frame_name = frame_path
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| frame_path.display().to_string());
-            let frame_line = format!(
-                "Frame:    {frame_name} ({}x{}, {} stars detected)",
-                img.width,
-                img.height,
-                stars.len()
-            );
-            if json {
-                eprintln!("{frame_line}");
-                match res {
-                    Ok(sol) => {
-                        let out = serde_json::to_string_pretty(&sol)
-                            .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
-                        println!("{out}");
-                        Ok(ExitCode::SUCCESS)
-                    }
-                    Err(fail) => {
-                        let out = serde_json::to_string_pretty(&fail)
-                            .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
-                        println!("{out}");
-                        Ok(ExitCode::from(1))
-                    }
-                }
-            } else {
-                println!("{frame_line}");
-                match res {
-                    Ok(sol) => {
-                        println!(
-                            "Centre:   RA {}  Dec {}",
-                            format_ra(sol.center_ra_deg),
-                            format_dec(sol.center_dec_deg)
-                        );
-                        println!("Roll:     {:.2}°", sol.roll_deg);
-                        println!("FOV:      {:.2}° x {:.2}°", sol.fov_deg.0, sol.fov_deg.1);
-                        if let Some(p) = pitch {
-                            let mm = sol.focal_px * p / 1000.0;
-                            println!(
-                                "Focal:    {:.1} px = {:.2} mm at {:.2} um   k1 {:.4}",
-                                sol.focal_px, mm, p, sol.k1
-                            );
-                        } else {
-                            println!("Focal:    {:.1} px   k1 {:.4}", sol.focal_px, sol.k1);
-                        }
-                        println!(
-                            "Matched:  {} stars, log-odds {:.1}",
-                            sol.matched, sol.log_odds
-                        );
-                        println!(
-                            "Fit:      {:.2} px RMS, P95 {:.2} px",
-                            sol.fit_px, sol.residual_p95_px
-                        );
-                        println!(
-                            "Time:     {} ms ({} candidate(s) tried)",
-                            sol.elapsed_ms, sol.tried
-                        );
-                        Ok(ExitCode::SUCCESS)
-                    }
-                    Err(fail) => {
-                        println!(
-                            "Not solved: {} (best {} matches, log-odds {:.1}, {} tried, {} ms)",
-                            fail.reason,
-                            fail.best_matches,
-                            fail.best_log_odds,
-                            fail.tried,
-                            fail.elapsed_ms
-                        );
-                        Ok(ExitCode::from(1))
-                    }
-                }
-            }
-        }
+        } => run_solve(input, focal_length, pixel_pitch, catalog, json),
         Commands::GenDemo {
             output,
             frames,
             width,
             height,
-        } => {
-            std::fs::create_dir_all(&output)?;
-            let cfg = SyntheticSceneConfig {
-                width,
-                height,
-                num_frames: frames,
-                satellite_frame: Some(frames / 2),
-                ..Default::default()
-            };
-            println!(
-                "Generating {} synthetic night-sky frames ({}x{}) in {}...",
-                frames,
-                width,
-                height,
-                output.display()
-            );
-            let seq = generate_synthetic_sequence(&cfg);
-            for (i, img) in seq.frames.iter().enumerate() {
-                let path = output.join(format!("frame_{:04}.tif", i + 1));
-                save_image(img, &path, OutputFormat::Tiff16, OutputGamma::Srgb, 0.0)?;
-            }
-            let mask_path = output.join("sky_mask.png");
-            seq.ground_truth_mask.save_png(&mask_path)?;
-            println!(
-                "Done! Frames saved in {} (sky mask: {}).",
-                output.display(),
-                mask_path.display()
-            );
-            Ok(ExitCode::SUCCESS)
-        }
+        } => run_gen_demo(output, frames, width, height),
         Commands::Info {
             input,
             focal_length,
             pixel_pitch,
-        } => {
-            let frames = discover_frames_in_dir(&input)?;
-            if frames.is_empty() {
-                return Err(tlstack_core::TlError::InvalidConfig(format!(
-                    "No supported frames found in {}",
-                    input.display()
-                )));
-            }
-            let metas: Vec<FrameMeta> = frames
-                .iter()
-                .map(|p| read_frame_meta(p).unwrap_or_default())
-                .collect();
-            let first = &metas[0];
-            let text = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".into());
-            println!("Frames:   {}", frames.len());
-            println!("Camera:   {} {}", text(&first.make), text(&first.model));
-            println!("Lens:     {}", text(&first.lens));
-            println!(
-                "Exposure: {} s | f/{} | ISO {} | {} mm",
-                first.exposure_time_s.map_or("?".into(), |v| format!("{v}")),
-                first.f_number.map_or("?".into(), |v| format!("{v}")),
-                first.iso.map_or("?".into(), |v| v.to_string()),
-                first.focal_length_mm.map_or("?".into(), |v| format!("{v}")),
-            );
-            let (width, height) = decode_frame(&frames[0], InputColorSpace::Srgb)?.dimensions();
-            let manual = OpticsOverride {
-                focal_length_mm: focal_length,
-                pixel_pitch_um: pixel_pitch,
-            };
-            match resolve_optics(first, &manual, width, height) {
-                Some(o) => println!(
-                    "Optics:   {:.1} mm ({:?}) | pixel pitch {:.2} um ({:?}) | {:.1} arcsec/px | FOV {:.1} x {:.1} deg",
-                    o.focal_length_mm,
-                    o.focal_source,
-                    o.pixel_pitch_um,
-                    o.pitch_source,
-                    o.plate_scale_arcsec_px,
-                    o.fov_deg.0,
-                    o.fov_deg.1
-                ),
-                None => println!(
-                    "Optics:   unknown (pass --focal-length and/or --pixel-pitch to compute plate scale)"
-                ),
-            }
-            let evs: Vec<f32> = relative_ev(&metas).into_iter().flatten().collect();
-            if evs.len() >= 2 {
-                let (lo, hi) = evs
-                    .iter()
-                    .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-                println!(
-                    "EV_meta:  {:+.2} .. {:+.2} stops relative to the first frame ({} of {} frames carry exposure data)",
-                    lo,
-                    hi,
-                    evs.len(),
-                    metas.len()
-                );
-            } else {
-                println!("EV_meta:  no exposure metadata");
-            }
-            Ok(ExitCode::SUCCESS)
-        }
+        } => run_info(input, focal_length, pixel_pitch),
         Commands::Stack {
             input,
             output,
@@ -1677,75 +1407,7 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
             let dark_paths = calibration_frames("--darks", darks.as_deref())?;
             let flat_paths = calibration_frames("--flats", flats.as_deref())?;
 
-            // Develop sidecars. Order: preset, then the sequence's .tlstack.xml, then
-            // imported .xmp values, then anything given on the command line.
-            let sidecar_file = match (&dev.sidecar, dev.no_sidecar) {
-                (Some(path), _) => Some(path.clone()),
-                (None, false) => Some(tlstack_core::sidecar_path_for_dir(&input)).filter(|p| p.is_file()),
-                (None, true) => None,
-            };
-            if let Some(path) = sidecar_file {
-                let side = Sidecar::load(&path)?;
-                println!(
-                    "Sidecar:  {} (develop {}, {} keyframe(s), {} mask layer(s){})",
-                    path.display(),
-                    if side.develop.enabled { "on" } else { "off" },
-                    side.keyframes.keyframes.len(),
-                    side.masks.layers.len(),
-                    if side.masks.enabled { "" } else { ", masks off" }
-                );
-                cfg.develop = side.develop;
-                cfg.keyframes = side.keyframes;
-                cfg.masks = side.masks;
-                cfg.crop = side.crop;
-            }
-            if dev.import_xmp {
-                match import_xmp_sequence(&frames, &cfg.develop)? {
-                    Some(import) => {
-                        println!(
-                            "XMP:      read {} sidecar(s), {} keyframe(s); white balance is approximate",
-                            import.files_read,
-                            import.keyframes.len()
-                        );
-                        cfg.develop = import.develop;
-                        if !import.keyframes.is_empty() {
-                            cfg.keyframes.keyframes = import.keyframes;
-                        }
-                    }
-                    None => println!("XMP:      no .xmp sidecars with develop settings next to the frames"),
-                }
-            }
-            dev.apply_to(&mut cfg.develop);
-            dev.check(&cfg.develop)?;
-            if dev.holy_grail {
-                cfg.keyframes.exif_compensation = true;
-            }
-            if cfg.keyframes.exif_compensation {
-                let steps = count_exif_steps(&relative_ev(&read_sequence_meta(&frames)));
-                println!("Holy Grail: {steps} exposure step(s) found in the metadata");
-            }
-            if let Some(arg) = dev.crop {
-                cfg.crop = match arg {
-                    CropArg::None => Crop::default(),
-                    _ => {
-                        let sensor = decode_frame(&frames[0], cfg.input_color)?.dimensions();
-                        let crop = arg.to_crop(sensor, cfg.orientation)?;
-                        if let Some(p) = crop.pixels(sensor, cfg.orientation) {
-                            println!("Crop:     {} x {} px at {},{}", p.w, p.h, p.x, p.y);
-                        }
-                        crop
-                    }
-                };
-            }
-            if dev.save_sidecar {
-                let side = Sidecar {
-                    develop: cfg.develop.clone(),
-                    keyframes: cfg.keyframes.clone(),
-                    masks: cfg.masks.clone(),
-                    crop: cfg.crop,
-                };
-                println!("Saved sidecar to {}", side.save_for_dir(&input)?.display());
-            }
+            apply_sidecar_and_develop(&input, &frames, &dev, &mut cfg)?;
             cfg.rc_astro_exe = rc.program()?;
             let photometric = cfg.astro.wants_plate_solution();
             let solve_options = catalog.is_some() || focal_length.is_some() || pixel_pitch.is_some();
@@ -1790,6 +1452,12 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 .progress_chars("#>-"),
             );
 
+            if cfg.writes_among_sources(&frames, &output) {
+                eprintln!(
+                    "Warning: the output folder is the folder of the photos. The next run would take the stacked frames for photos. Choose another --output folder."
+                );
+            }
+
             let report = process_sequence(
                 &frames,
                 &output,
@@ -1798,157 +1466,538 @@ fn run(cli: Cli) -> tlstack_core::Result<ExitCode> {
                 &flat_paths,
                 &cfg,
                 None,
-                |prog| {
-                    pb.set_length(prog.total_outputs as u64);
-                    pb.set_position(prog.completed_outputs as u64);
-                    let ram_part = prog
-                        .rss_mb
-                        .map(|mb| format!(" | RAM {:.0}MB", mb))
-                        .unwrap_or_default();
-                    if prog.alignment_failures > 0 {
-                        pb.set_message(format!(
-                            "{} | stars={} rms={:.2}px | skipped={}{}",
-                            prog.current_frame_name,
-                            prog.matched_stars,
-                            prog.rms_error_px,
-                            prog.alignment_failures,
-                            ram_part
-                        ));
-                    } else {
-                        pb.set_message(format!(
-                            "{} | stars={} rms={:.2}px{}",
-                            prog.current_frame_name, prog.matched_stars, prog.rms_error_px, ram_part
-                        ));
-                    }
-                },
+                |prog| update_stack_progress(&pb, &prog),
             )?;
             pb.finish_with_message("Complete!");
-
-            let peak_ram = report
-                .peak_rss_mb
-                .map(|mb| format!(" | peak RAM={:.0} MB", mb))
-                .unwrap_or_default();
-            println!(
-                "Finished {} output frames in {:.2}s ({:.2} frames/s) | backend={} | avg stars={:.1}, avg RMS={:.2}px | skipped={}{}",
-                report.output_frames,
-                report.elapsed_secs,
-                report.output_frames as f64 / report.elapsed_secs.max(1e-6),
-                report.compute_backend_used,
-                report.avg_matched_stars,
-                report.avg_rms_error_px,
-                report.alignment_failures,
-                peak_ram
-            );
-            let t = report.stage_timings;
-            println!(
-                "Timings: cal_masters={:.2}s | decode+cal={:.2}s | demosaic={:.2}s | stars={:.2}s | align={:.2}s | stack={:.2}s | write={:.2}s | meteor={:.2}s",
-                t.calibration_masters_secs,
-                t.decode_calibrate_secs,
-                t.demosaic_secs,
-                t.star_detect_secs,
-                t.align_secs,
-                t.stack_secs,
-                t.write_secs,
-                t.meteor_detect_secs
-            );
-            if t.flicker_measure_secs > 0.0 || t.astro_secs > 0.0 {
-                println!(
-                    "         anti-flicker pass={:.2}s | astro={:.2}s",
-                    t.flicker_measure_secs, t.astro_secs
-                );
-            }
-            if t.star_correct_secs > 0.0 {
-                println!(
-                    "         star shapes={:.2}s, before the first frame={:.2}s",
-                    t.star_correct_secs, t.star_prepare_secs
-                );
-            }
-            if t.rc_astro_secs > 0.0 {
-                println!("         RC Astro={:.2}s", t.rc_astro_secs);
-            }
-            if t.develop_secs > 0.0 || t.masks_secs > 0.0 {
-                println!("         develop={:.2}s, masks={:.2}s", t.develop_secs, t.masks_secs);
-            }
-            if report.exif_compensated_frames > 0 {
-                println!(
-                    "Holy Grail: brightness of {} input frame(s) ramped to remove exposure steps.",
-                    report.exif_compensated_frames
-                );
-            }
-            for name in &report.unmatched_keyframes {
-                println!("Warning: keyframe '{name}' names a frame that is not in this sequence; ignored.");
-            }
-            if report.passthrough_frames > 0 {
-                println!(
-                    "Passthrough: {} starless output frame(s) were passed through without alignment.",
-                    report.passthrough_frames
-                );
-            }
-            if let Some(mr) = &report.meteor_report {
-                if let Some(out_tif) = &mr.output_path {
-                    println!(
-                        "Meteor TIFF: {} ({} layers: {} Meteor, {} Plane?, {} Sat? across {} frames)",
-                        out_tif.display(),
-                        mr.layers_written,
-                        mr.meteor_count,
-                        mr.plane_count,
-                        mr.satellite_count,
-                        mr.scanned_frames
-                    );
-                } else {
-                    println!("Meteor scan: {}; no TIFF written.", mr.nothing_written());
-                }
-            }
-            if let Some(kept) = &report.kept_meteors {
-                println!("{kept}");
-                if !kept.frames.is_empty() {
-                    println!("         {}", kept.frames.join(", "));
-                }
-            }
-            if let Some(note) = &report.scan_mask_note {
-                eprintln!("Warning: {note}");
-            }
-            if let Some(warn) = &report.gpu_fallback_warning {
-                eprintln!("Warning: {warn}");
-            }
-            if report.alignment_failures > 0 {
-                eprintln!(
-                    "Warning: {} neighbor frame comparison(s) failed star alignment and were excluded from stacking.",
-                    report.alignment_failures
-                );
-            }
-            match &report.star_correction {
-                Some(stars) if stars.skipped.is_some() => eprintln!("Warning: {stars}"),
-                Some(stars) => println!("{stars}"),
-                None => {}
-            }
-            if photometric {
-                println!("{}", format_star_colors(&report.star_colors));
-            }
-            if plate_solve {
-                let mut ok_count = 0usize;
-                for ws in &report.plate_solutions {
-                    if ws.result.is_ok() {
-                        ok_count += 1;
-                    }
-                    println!("{}", format_window_solve(ws));
-                }
-                println!(
-                    "Plate solve: {}/{} windows solved in {:.2}s",
-                    ok_count,
-                    report.plate_solutions.len(),
-                    t.plate_solve_secs
-                );
-                let json_path = output.join("plate_solve.json");
-                let json_text = serde_json::to_string_pretty(&report.plate_solutions)
-                    .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
-                std::fs::create_dir_all(&output)?;
-                std::fs::write(&json_path, json_text)?;
-                println!("Plate solve report: {}", json_path.display());
-            }
+            print_stack_report(&report, &output, photometric, plate_solve)?;
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn run_catalog(command: CatalogCommands) -> tlstack_core::Result<ExitCode> {
+    match command {
+        CatalogCommands::Status { catalog } => Ok(check_catalog(catalog.as_deref(), false)),
+        CatalogCommands::Verify { catalog } => Ok(check_catalog(catalog.as_deref(), true)),
+        CatalogCommands::Download {
+            accept_data_licence,
+        } => {
+            println!("{DATA_LICENCE_SUMMARY}\n");
+            if !accept_data_licence {
+                print!("Accept? [y/N] ");
+                io::stdout().flush()?;
+                let mut line = String::new();
+                let read = io::stdin().lock().read_line(&mut line)?;
+                if read == 0 || !is_yes(&line) {
+                    println!("Download cancelled.");
+                    return Ok(ExitCode::from(1));
+                }
+            }
+            let target = user_catalog_dir();
+            println!("Downloading the star catalog to {} ...", target.display());
+            let pb = ProgressBar::new(0);
+            pb.set_style(
+                ProgressStyle::with_template("{bar:32.cyan/blue} {bytes}/{total_bytes} {msg}")
+                    .unwrap()
+                    .progress_chars("#>-"),
+            );
+            let cancel = AtomicBool::new(false);
+            let source = CatalogSource::default();
+            let res = download_catalog(&source, &target, &cancel, &mut |p| {
+                if p.total_bytes > 0 {
+                    pb.set_length(p.total_bytes);
+                }
+                pb.set_position(p.done_bytes);
+                pb.set_message(p.file);
+            });
+            match res {
+                Ok(path) => {
+                    pb.finish();
+                    let cat = StarCatalog::open(&path, false)
+                        .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
+                    println!(
+                        "Installed star catalog {} at {} ({} stars).",
+                        cat.version,
+                        path.display(),
+                        cat.stars.len()
+                    );
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(e) => {
+                    pb.abandon();
+                    eprintln!("Error: {e}");
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
+    }
+}
+
+fn run_solve(
+    input: PathBuf,
+    focal_length: Option<f32>,
+    pixel_pitch: Option<f32>,
+    catalog: Option<PathBuf>,
+    json: bool,
+) -> tlstack_core::Result<ExitCode> {
+    let frame_path = if input.is_dir() {
+        let frames = discover_frames_in_dir(&input)?;
+        if frames.is_empty() {
+            return Err(TlError::InvalidConfig(format!(
+                "No supported frames found in {}",
+                input.display()
+            )));
+        }
+        frames[frames.len() / 2].clone()
+    } else {
+        input
+    };
+    let cat = open_catalog(catalog.as_deref())?;
+    let img: LinearImage = match decode_frame(&frame_path, InputColorSpace::default())? {
+        DecodedFrame::Bayer(bayer) => demosaic_bayer(&bayer),
+        DecodedFrame::LinearRgb(img) => img,
+    };
+    let meta = read_frame_meta(&frame_path).unwrap_or_default();
+    let manual = OpticsOverride {
+        focal_length_mm: focal_length,
+        pixel_pitch_um: pixel_pitch,
+    };
+    let (focal, pitch) = if let Some(o) = resolve_optics(&meta, &manual, img.width, img.height) {
+        (
+            Some(focal_px(o.focal_length_mm as f64, o.pixel_pitch_um as f64)),
+            Some(o.pixel_pitch_um as f64),
+        )
+    } else {
+        (
+            None,
+            manual
+                .pixel_pitch_um
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .or(meta
+                    .focal_plane_pitch_um
+                    .filter(|v| v.is_finite() && *v > 0.0))
+                .map(|v| v as f64),
+        )
+    };
+    let stars = detect_for_solve(&img, None);
+    let solve_input = SolveInput {
+        stars: &stars,
+        width: img.width,
+        height: img.height,
+        mask: None,
+        focal_px: focal,
+        pitch_um: pitch,
+        epoch: None,
+    };
+    let res = solve(&solve_input, &cat, &SolveOptions::default());
+    let frame_name = frame_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| frame_path.display().to_string());
+    let frame_line = format!(
+        "Frame:    {frame_name} ({}x{}, {} stars detected)",
+        img.width,
+        img.height,
+        stars.len()
+    );
+    if json {
+        eprintln!("{frame_line}");
+        match res {
+            Ok(sol) => {
+                let out = serde_json::to_string_pretty(&sol)
+                    .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
+                println!("{out}");
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(fail) => {
+                let out = serde_json::to_string_pretty(&fail)
+                    .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
+                println!("{out}");
+                Ok(ExitCode::from(1))
+            }
+        }
+    } else {
+        println!("{frame_line}");
+        match res {
+            Ok(sol) => {
+                println!(
+                    "Centre:   RA {}  Dec {}",
+                    format_ra(sol.center_ra_deg),
+                    format_dec(sol.center_dec_deg)
+                );
+                println!("Roll:     {:.2}°", sol.roll_deg);
+                println!("FOV:      {:.2}° x {:.2}°", sol.fov_deg.0, sol.fov_deg.1);
+                if let Some(p) = pitch {
+                    let mm = sol.focal_px * p / 1000.0;
+                    println!(
+                        "Focal:    {:.1} px = {:.2} mm at {:.2} um   k1 {:.4}",
+                        sol.focal_px, mm, p, sol.k1
+                    );
+                } else {
+                    println!("Focal:    {:.1} px   k1 {:.4}", sol.focal_px, sol.k1);
+                }
+                println!(
+                    "Matched:  {} stars, log-odds {:.1}",
+                    sol.matched, sol.log_odds
+                );
+                println!(
+                    "Fit:      {:.2} px RMS, P95 {:.2} px",
+                    sol.fit_px, sol.residual_p95_px
+                );
+                println!(
+                    "Time:     {} ms ({} candidate(s) tried)",
+                    sol.elapsed_ms, sol.tried
+                );
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(fail) => {
+                println!(
+                    "Not solved: {} (best {} matches, log-odds {:.1}, {} tried, {} ms)",
+                    fail.reason,
+                    fail.best_matches,
+                    fail.best_log_odds,
+                    fail.tried,
+                    fail.elapsed_ms
+                );
+                Ok(ExitCode::from(1))
+            }
+        }
+    }
+}
+
+fn run_gen_demo(
+    output: PathBuf,
+    frames: usize,
+    width: u32,
+    height: u32,
+) -> tlstack_core::Result<ExitCode> {
+    std::fs::create_dir_all(&output)?;
+    let cfg = SyntheticSceneConfig {
+        width,
+        height,
+        num_frames: frames,
+        satellite_frame: Some(frames / 2),
+        ..Default::default()
+    };
+    println!(
+        "Generating {} synthetic night-sky frames ({}x{}) in {}...",
+        frames,
+        width,
+        height,
+        output.display()
+    );
+    let seq = generate_synthetic_sequence(&cfg);
+    for (i, img) in seq.frames.iter().enumerate() {
+        let path = output.join(format!("frame_{:04}.tif", i + 1));
+        save_image(img, &path, OutputFormat::Tiff16, OutputGamma::Srgb, 0.0)?;
+    }
+    let mask_path = output.join("sky_mask.png");
+    seq.ground_truth_mask.save_png(&mask_path)?;
+    println!(
+        "Done! Frames saved in {} (sky mask: {}).",
+        output.display(),
+        mask_path.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_info(
+    input: PathBuf,
+    focal_length: Option<f32>,
+    pixel_pitch: Option<f32>,
+) -> tlstack_core::Result<ExitCode> {
+    let frames = discover_frames_in_dir(&input)?;
+    if frames.is_empty() {
+        return Err(tlstack_core::TlError::InvalidConfig(format!(
+            "No supported frames found in {}",
+            input.display()
+        )));
+    }
+    let metas: Vec<FrameMeta> = frames
+        .iter()
+        .map(|p| read_frame_meta(p).unwrap_or_default())
+        .collect();
+    let first = &metas[0];
+    let text = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".into());
+    println!("Frames:   {}", frames.len());
+    println!("Camera:   {} {}", text(&first.make), text(&first.model));
+    println!("Lens:     {}", text(&first.lens));
+    println!(
+        "Exposure: {} s | f/{} | ISO {} | {} mm",
+        first.exposure_time_s.map_or("?".into(), |v| format!("{v}")),
+        first.f_number.map_or("?".into(), |v| format!("{v}")),
+        first.iso.map_or("?".into(), |v| v.to_string()),
+        first.focal_length_mm.map_or("?".into(), |v| format!("{v}")),
+    );
+    let (width, height) = decode_frame(&frames[0], InputColorSpace::Srgb)?.dimensions();
+    let manual = OpticsOverride {
+        focal_length_mm: focal_length,
+        pixel_pitch_um: pixel_pitch,
+    };
+    match resolve_optics(first, &manual, width, height) {
+        Some(o) => println!(
+            "Optics:   {:.1} mm ({:?}) | pixel pitch {:.2} um ({:?}) | {:.1} arcsec/px | FOV {:.1} x {:.1} deg",
+            o.focal_length_mm,
+            o.focal_source,
+            o.pixel_pitch_um,
+            o.pitch_source,
+            o.plate_scale_arcsec_px,
+            o.fov_deg.0,
+            o.fov_deg.1
+        ),
+        None => println!(
+            "Optics:   unknown (pass --focal-length and/or --pixel-pitch to compute plate scale)"
+        ),
+    }
+    let evs: Vec<f32> = relative_ev(&metas).into_iter().flatten().collect();
+    if evs.len() >= 2 {
+        let (lo, hi) = evs
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        println!(
+            "EV_meta:  {:+.2} .. {:+.2} stops relative to the first frame ({} of {} frames carry exposure data)",
+            lo,
+            hi,
+            evs.len(),
+            metas.len()
+        );
+    } else {
+        println!("EV_meta:  no exposure metadata");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn apply_sidecar_and_develop(
+    input: &Path,
+    frames: &[PathBuf],
+    dev: &DevelopArgs,
+    cfg: &mut StackConfig,
+) -> tlstack_core::Result<()> {
+    // Develop sidecars. Order: preset, then the sequence's .tlstack.xml, then
+    // imported .xmp values, then anything given on the command line.
+    let sidecar_file = match (&dev.sidecar, dev.no_sidecar) {
+        (Some(path), _) => Some(path.clone()),
+        (None, false) => Some(tlstack_core::sidecar_path_for_dir(input)).filter(|p| p.is_file()),
+        (None, true) => None,
+    };
+    if let Some(path) = sidecar_file {
+        let side = Sidecar::load(&path)?;
+        println!(
+            "Sidecar:  {} (develop {}, {} keyframe(s), {} mask layer(s){})",
+            path.display(),
+            if side.develop.enabled { "on" } else { "off" },
+            side.keyframes.keyframes.len(),
+            side.masks.layers.len(),
+            if side.masks.enabled { "" } else { ", masks off" }
+        );
+        cfg.develop = side.develop;
+        cfg.keyframes = side.keyframes;
+        cfg.masks = side.masks;
+        cfg.crop = side.crop;
+    }
+    if dev.import_xmp {
+        match import_xmp_sequence(frames, &cfg.develop)? {
+            Some(import) => {
+                println!(
+                    "XMP:      read {} sidecar(s), {} keyframe(s); white balance is approximate",
+                    import.files_read,
+                    import.keyframes.len()
+                );
+                cfg.develop = import.develop;
+                if !import.keyframes.is_empty() {
+                    cfg.keyframes.keyframes = import.keyframes;
+                }
+            }
+            None => println!("XMP:      no .xmp sidecars with develop settings next to the frames"),
+        }
+    }
+    dev.apply_to(&mut cfg.develop);
+    dev.check(&cfg.develop)?;
+    if dev.holy_grail {
+        cfg.keyframes.exif_compensation = true;
+    }
+    if cfg.keyframes.exif_compensation {
+        let steps = count_exif_steps(&relative_ev(&read_sequence_meta(frames)));
+        println!("Holy Grail: {steps} exposure step(s) found in the metadata");
+    }
+    if let Some(arg) = dev.crop {
+        cfg.crop = match arg {
+            CropArg::None => Crop::default(),
+            _ => {
+                let sensor = decode_frame(&frames[0], cfg.input_color)?.dimensions();
+                let crop = arg.to_crop(sensor, cfg.orientation)?;
+                if let Some(p) = crop.pixels(sensor, cfg.orientation) {
+                    println!("Crop:     {} x {} px at {},{}", p.w, p.h, p.x, p.y);
+                }
+                crop
+            }
+        };
+    }
+    if dev.save_sidecar {
+        let side = Sidecar {
+            develop: cfg.develop.clone(),
+            keyframes: cfg.keyframes.clone(),
+            masks: cfg.masks.clone(),
+            crop: cfg.crop,
+        };
+        println!("Saved sidecar to {}", side.save_for_dir(input)?.display());
+    }
+    Ok(())
+}
+
+fn update_stack_progress(pb: &ProgressBar, prog: &ProgressUpdate) {
+    pb.set_length(prog.total_outputs as u64);
+    pb.set_position(prog.completed_outputs as u64);
+    let ram_part = prog
+        .rss_mb
+        .map(|mb| format!(" | RAM {:.0}MB", mb))
+        .unwrap_or_default();
+    if prog.alignment_failures > 0 {
+        pb.set_message(format!(
+            "{} | stars={} rms={:.2}px | skipped={}{}",
+            prog.current_frame_name,
+            prog.matched_stars,
+            prog.rms_error_px,
+            prog.alignment_failures,
+            ram_part
+        ));
+    } else {
+        pb.set_message(format!(
+            "{} | stars={} rms={:.2}px{}",
+            prog.current_frame_name, prog.matched_stars, prog.rms_error_px, ram_part
+        ));
+    }
+}
+
+fn print_stack_report(
+    report: &RunReport,
+    output: &Path,
+    photometric: bool,
+    plate_solve: bool,
+) -> tlstack_core::Result<()> {
+    let peak_ram = report
+        .peak_rss_mb
+        .map(|mb| format!(" | peak RAM={:.0} MB", mb))
+        .unwrap_or_default();
+    println!(
+        "Finished {} output frames in {:.2}s ({:.2} frames/s) | backend={} | avg stars={:.1}, avg RMS={:.2}px | skipped={}{}",
+        report.output_frames,
+        report.elapsed_secs,
+        report.output_frames as f64 / report.elapsed_secs.max(1e-6),
+        report.compute_backend_used,
+        report.avg_matched_stars,
+        report.avg_rms_error_px,
+        report.alignment_failures,
+        peak_ram
+    );
+    let t = report.stage_timings;
+    println!(
+        "Timings: cal_masters={:.2}s | decode+cal={:.2}s | demosaic={:.2}s | stars={:.2}s | align={:.2}s | stack={:.2}s | write={:.2}s | meteor={:.2}s",
+        t.calibration_masters_secs,
+        t.decode_calibrate_secs,
+        t.demosaic_secs,
+        t.star_detect_secs,
+        t.align_secs,
+        t.stack_secs,
+        t.write_secs,
+        t.meteor_detect_secs
+    );
+    if t.flicker_measure_secs > 0.0 || t.astro_secs > 0.0 {
+        println!(
+            "         anti-flicker pass={:.2}s | astro={:.2}s",
+            t.flicker_measure_secs, t.astro_secs
+        );
+    }
+    if t.star_correct_secs > 0.0 {
+        println!(
+            "         star shapes={:.2}s, before the first frame={:.2}s",
+            t.star_correct_secs, t.star_prepare_secs
+        );
+    }
+    if t.rc_astro_secs > 0.0 {
+        println!("         RC Astro={:.2}s", t.rc_astro_secs);
+    }
+    if t.develop_secs > 0.0 || t.masks_secs > 0.0 {
+        println!("         develop={:.2}s, masks={:.2}s", t.develop_secs, t.masks_secs);
+    }
+    if report.exif_compensated_frames > 0 {
+        println!(
+            "Holy Grail: brightness of {} input frame(s) ramped to remove exposure steps.",
+            report.exif_compensated_frames
+        );
+    }
+    for name in &report.unmatched_keyframes {
+        println!("Warning: keyframe '{name}' names a frame that is not in this sequence; ignored.");
+    }
+    if report.passthrough_frames > 0 {
+        println!(
+            "Passthrough: {} starless output frame(s) were passed through without alignment.",
+            report.passthrough_frames
+        );
+    }
+    if let Some(mr) = &report.meteor_report {
+        if let Some(out_tif) = &mr.output_path {
+            println!(
+                "Meteor TIFF: {} ({} layers: {} Meteor, {} Plane?, {} Sat? across {} frames)",
+                out_tif.display(),
+                mr.layers_written,
+                mr.meteor_count,
+                mr.plane_count,
+                mr.satellite_count,
+                mr.scanned_frames
+            );
+        } else {
+            println!("Meteor scan: {}; no TIFF written.", mr.nothing_written());
+        }
+    }
+    if let Some(kept) = &report.kept_meteors {
+        println!("{kept}");
+        if !kept.frames.is_empty() {
+            println!("         {}", kept.frames.join(", "));
+        }
+    }
+    if let Some(note) = &report.scan_mask_note {
+        eprintln!("Warning: {note}");
+    }
+    if let Some(warn) = &report.gpu_fallback_warning {
+        eprintln!("Warning: {warn}");
+    }
+    if report.alignment_failures > 0 {
+        eprintln!(
+            "Warning: {} neighbor frame comparison(s) failed star alignment and were excluded from stacking.",
+            report.alignment_failures
+        );
+    }
+    match &report.star_correction {
+        Some(stars) if stars.skipped.is_some() => eprintln!("Warning: {stars}"),
+        Some(stars) => println!("{stars}"),
+        None => {}
+    }
+    if photometric {
+        println!("{}", format_star_colors(&report.star_colors));
+    }
+    if plate_solve {
+        let mut ok_count = 0usize;
+        for ws in &report.plate_solutions {
+            if ws.result.is_ok() {
+                ok_count += 1;
+            }
+            println!("{}", format_window_solve(ws));
+        }
+        println!(
+            "Plate solve: {}/{} windows solved in {:.2}s",
+            ok_count,
+            report.plate_solutions.len(),
+            t.plate_solve_secs
+        );
+        let json_path = output.join("plate_solve.json");
+        let json_text = serde_json::to_string_pretty(&report.plate_solutions)
+            .map_err(|e| TlError::InvalidConfig(e.to_string()))?;
+        std::fs::create_dir_all(output)?;
+        std::fs::write(&json_path, json_text)?;
+        println!("Plate solve report: {}", json_path.display());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2257,5 +2306,30 @@ mod tests {
         assert!(CropArg::Pixels(3900, 0, 200, 200).to_crop(sensor, turned).is_err());
         assert!(CropArg::Pixels(u32::MAX, 0, 200, 200).to_crop(sensor, turned).is_err());
         assert!(CropArg::Pixels(0, 0, 32, 200).to_crop(sensor, turned).is_err(), "below the smallest crop");
+    }
+
+    #[test]
+    fn stack_refuses_to_overwrite_source_photos() {
+        let dir = std::env::temp_dir().join(format!("tlstack_cli_no_overwrite_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = LinearImage::new_zeroed(64, 48);
+        let mut paths = Vec::new();
+        let mut before = Vec::new();
+        for i in 0..3 {
+            let p = dir.join(format!("IMG_{:05}.tif", i + 1));
+            save_image(&img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+            before.push(std::fs::read(&p).unwrap());
+            paths.push(p);
+        }
+        let d = dir.to_string_lossy().into_owned();
+        let err = run(Cli::try_parse_from(["tlstack", "stack", "-i", &d, "-o", &d, "--prefix", "IMG_"]).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("source photo"), "{err}");
+        for (p, bytes) in paths.iter().zip(&before) {
+            assert_eq!(&std::fs::read(p).unwrap(), bytes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

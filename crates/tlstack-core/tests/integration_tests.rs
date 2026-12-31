@@ -4425,3 +4425,108 @@ fn a_cropped_video_has_the_size_of_the_crop() {
     assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "90,80");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn source_photos_are_never_overwritten() {
+    use tlstack_core::pipeline::VideoExportConfig;
+    use tlstack_core::{MeteorCoordMode, MeteorExportConfig, MeteorSensitivity, SingleImageConfig, TlError};
+
+    let tmp = std::env::temp_dir().join(format!("tlstack_test_no_overwrite_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let in_dir = tmp.join("frames");
+    let other_dir = tmp.join("out");
+    let dark_dir = tmp.join("darks");
+    std::fs::create_dir_all(&in_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    std::fs::create_dir_all(&dark_dir).unwrap();
+
+    let syn = generate_synthetic_sequence(&SyntheticSceneConfig {
+        width: 120,
+        height: 80,
+        num_frames: 4,
+        num_stars: 40,
+        ..Default::default()
+    });
+    let mut paths = Vec::new();
+    let mut before = Vec::new();
+    for (i, img) in syn.frames.iter().enumerate() {
+        let p = in_dir.join(format!("IMG_{:05}.tif", i + 1));
+        save_image(img, &p, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+        before.push(std::fs::read(&p).unwrap());
+        paths.push(p);
+    }
+
+    let mut cfg = StackConfig::default();
+    cfg.window_size = 3;
+    cfg.stride = 1;
+    cfg.input_color = InputColorSpace::Linear;
+    cfg.output_gamma = OutputGamma::Linear;
+    cfg.output_format = OutputFormat::Tiff16;
+    cfg.output_prefix = "IMG_".into();
+
+    let err = process_sequence(&paths, &in_dir, None, &[], &[], &cfg, None, |_| {}).unwrap_err();
+    assert!(matches!(err, TlError::WouldReplaceSource { .. }), "{err:?}");
+    for (p, bytes) in paths.iter().zip(&before) {
+        assert_eq!(&std::fs::read(p).unwrap(), bytes);
+    }
+
+    let spelled = in_dir.join("..").join("frames");
+    let err = process_sequence(&paths, &spelled, None, &[], &[], &cfg, None, |_| {}).unwrap_err();
+    assert!(matches!(err, TlError::WouldReplaceSource { .. }), "{err:?}");
+
+    let dark = other_dir.join("IMG_00001.tif");
+    save_image(&syn.frames[0], &dark, OutputFormat::Tiff16, OutputGamma::Linear, 0.0).unwrap();
+    let dark_bytes = std::fs::read(&dark).unwrap();
+    let err = process_sequence(&paths, &other_dir, None, std::slice::from_ref(&dark), &[], &cfg, None, |_| {}).unwrap_err();
+    assert!(matches!(err, TlError::WouldReplaceSource { .. }), "{err:?}");
+    assert_eq!(std::fs::read(&dark).unwrap(), dark_bytes);
+    std::fs::remove_file(&dark).unwrap();
+
+    let mut video_cfg = cfg.clone();
+    video_cfg.write_sequence = false;
+    video_cfg.video_export = Some(VideoExportConfig {
+        output_path: paths[0].clone(),
+        fps: 24,
+        codec: tlstack_core::VideoCodec::H264Mp4,
+        resolution: tlstack_core::VideoResolution::Original,
+        aspect: tlstack_core::VideoAspect::Original,
+        fit_mode: tlstack_core::VideoFitMode::Crop,
+        quality: tlstack_core::VideoQuality::Balanced,
+    });
+    let err = process_sequence(&paths, &other_dir, None, &[], &[], &video_cfg, None, |_| {}).unwrap_err();
+    assert!(matches!(err, TlError::WouldReplaceSource { .. }), "{err:?}");
+
+    let mut meteor_cfg = cfg.clone();
+    meteor_cfg.write_sequence = false;
+    meteor_cfg.meteor_export = Some(MeteorExportConfig {
+        output_path: paths[1].clone(),
+        sensitivity: MeteorSensitivity::Medium,
+        coord_mode: MeteorCoordMode::Original,
+    });
+    let err = process_sequence(&paths, &other_dir, None, &[], &[], &meteor_cfg, None, |_| {}).unwrap_err();
+    assert!(matches!(err, TlError::WouldReplaceSource { .. }), "{err:?}");
+
+    let report = process_sequence(&paths, &other_dir, None, &[], &[], &cfg, None, |_| {}).unwrap();
+    assert_eq!(report.output_frames, 2);
+
+    let mut prefix_cfg = cfg.clone();
+    prefix_cfg.output_prefix = "stacked_".into();
+    let report = process_sequence(&paths, &in_dir, None, &[], &[], &prefix_cfg, None, |_| {}).unwrap();
+    assert_eq!(report.output_frames, 2);
+
+    assert!(cfg.writes_among_sources(&paths, &in_dir));
+    assert!(cfg.writes_among_sources(&paths, &spelled));
+    assert!(!cfg.writes_among_sources(&paths, &other_dir));
+    let mut no_seq = cfg.clone();
+    no_seq.write_sequence = false;
+    assert!(!no_seq.writes_among_sources(&paths, &in_dir));
+    let mut single = cfg.clone();
+    single.single_image = Some(SingleImageConfig {
+        ref_index: None,
+        file_stem: "one".into(),
+        allow_parts: false,
+    });
+    assert!(!single.writes_among_sources(&paths, &in_dir));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
