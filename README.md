@@ -81,9 +81,15 @@ Output frame 4  <-           stack [ 4, 5, 6 ]
 - [crates/tlstack-cli](crates/tlstack-cli) — Command-line tool (`tlstack`) for batch/scripted runs, metadata inspection, TOML presets, and synthetic demo generation
 - [crates/tlstack-gui](crates/tlstack-gui) — Lightweight native desktop GUI (`tlstack-gui`)
 
+## Download (Windows)
+
+Ready-made programs for 64-bit Windows are on the [latest release page](https://github.com/Batu-98/astro-timelapse-stacker/releases/latest). Download `astro-timelapse-stacker-v…-windows-x64.zip`, unpack it, and start `tlstack-gui.exe` for the desktop app or run `tlstack.exe` in a terminal. No Rust toolchain is needed. `SHA256SUMS.txt` on the same page holds the checksum of the zip.
+
+This README describes the current source code. Features listed under *Unreleased* in the [changelog](CHANGELOG.md) are not in the latest release yet; [build from source](#build-release-binaries) to use them. On Linux and macOS, build from source as well.
+
 ## Prerequisites
 
-- **Rust** toolchain (Edition 2021; CI pins `1.100.1`)
+- **Rust** toolchain (only to build from source; Edition 2021, CI pins `1.100.1`)
 - **FFmpeg** (optional — only required for direct `--video` / GUI video export). On Windows the GUI installs it under **Settings ▸ Video export (FFmpeg)**, and the CLI uses that copy too. Otherwise it is found next to the program or on `PATH`, or you choose it in Settings or with `--ffmpeg <PATH>`
 - **Vulkan / DX12 / Metal GPU** (optional — falls back to CPU automatically when no compatible hardware adapter is found)
 
