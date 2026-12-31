@@ -1,7 +1,7 @@
 # Astro Timelapse Stacker — Long-Term Development Roadmap (v0.3.0 – v0.7.0)
 
 **Source:** [GitHub Issue #2 (`improvements`)](https://github.com/Batu-98/astro-timelapse-stacker/issues/2) + technical evaluation + [Fable review feedback](https://github.com/Batu-98/astro-timelapse-stacker/issues/2#issuecomment-7763170553)  
-**Current Base:** `v0.7.1` (Phases 0–7 shipped; open hand checks in §12 item 4)  
+**Current Base:** `v0.8.0` (Phases 0–7 shipped; open hand checks in §12 item 4)  
 **Working Style:** Primary roadmap for local development and rapid iteration. Each release is delivered in small, verifiable, backwards-compatible steps.
 
 ## Phase Status Summary

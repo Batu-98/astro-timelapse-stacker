@@ -8,7 +8,7 @@ Overview of project documentation across the repository root and `docs/`.
 | :--- | :--- |
 | [README.md](../README.md) | Project overview, feature summary, build instructions, CLI examples, and GUI shortcuts |
 | [ROADMAP_PLAN.md](../ROADMAP_PLAN.md) | Architecture, phase history (`v0.3.0`–`v0.7.0`), open questions, and engineering rules (§14) |
-| [CHANGELOG.md](../CHANGELOG.md) | Release history from `v0.1.0` through `v0.7.1` and unreleased changes |
+| [CHANGELOG.md](../CHANGELOG.md) | Release history from `v0.1.0` through `v0.8.0` |
 | [CONTRIBUTING.md](../CONTRIBUTING.md) | English-only policy, CI verification commands, and PR checklist |
 | [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) | Auto-generated crate licence table (`tools/third_party_notices.py`) and data notices |
 | [LICENSE](../LICENSE) | MIT Licence |

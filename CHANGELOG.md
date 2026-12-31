@@ -2,7 +2,7 @@
 
 All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
-## [Unreleased]
+## [0.8.0] — 2026-12-31
 
 ### Added
 - **Crop** in *Photo Adjustments & Masks* (`C`): choose the part of the picture to keep on the preview, freely or with a locked aspect ratio. It applies to the image sequence, single images, FITS, the video and the meteor layers, and is saved in the sidecar. Stacking and adjustments still use the whole frame, so moving the crop does not change the colours. CLI: `--crop 16:9`, `--crop X,Y,W,H` or `--crop none`.

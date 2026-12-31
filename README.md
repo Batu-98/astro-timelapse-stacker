@@ -298,7 +298,7 @@ Press `?` in the app for the full list. Single-letter keys are ignored while a t
 - [docs/hardening-plan.md](docs/hardening-plan.md) — Pre-Phase 6 verification, CI, and licence hygiene tracker
 - [docs/manual-test-checklist.md](docs/manual-test-checklist.md) — End-of-phase manual GUI & export QA checklist
 - [docs/star-correction-findings.md](docs/star-correction-findings.md) — How star shape correction was tested on real nights, with measurements
-- [CHANGELOG.md](CHANGELOG.md) — Release history (`v0.1.0` – `v0.7.1`)
+- [CHANGELOG.md](CHANGELOG.md) — Release history (`v0.1.0` – `v0.8.0`)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Language policy, CI checks, and PR guidelines
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — Third-party crate licences and data notices
 
