@@ -17,5 +17,11 @@ rfd.workspace = true
 egui-phosphor.workspace = true
 serde.workspace = true
 
+# eframe is used without its default features, which would turn on the window systems of Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, features = ["wayland", "x11"] }
+# Loads Wayland only when it is there, and draws a title bar where the desktop draws none (GNOME).
+winit = { version = "0.30", default-features = false, features = ["wayland-csd-adwaita", "wayland-dlopen"] }
+
 [dev-dependencies]
 serde_json = "1"

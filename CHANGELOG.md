@@ -2,6 +2,11 @@
 
 All notable changes to **Astro Timelapse Stacker** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **The desktop app can be built on Linux.** The support for its window systems, X11 and Wayland, was left out of the build.
+
 ## [0.8.0] — 2026-12-31
 
 ### Added
