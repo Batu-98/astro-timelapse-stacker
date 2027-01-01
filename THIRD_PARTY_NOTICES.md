@@ -76,7 +76,9 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | anstyle-wincon | 3.0.12 | MIT OR Apache-2.0 |
 | approx | 0.5.1 | Apache-2.0 |
 | arboard | 3.7.0 | MIT OR Apache-2.0 |
+| arrayref | 0.3.9 | BSD-2-Clause |
 | arrayvec | 0.7.9 | MIT OR Apache-2.0 |
+| as-raw-xcb-connection | 1.0.1 | MIT OR Apache-2.0 |
 | ash | 0.38.0+1.3.281 | MIT OR Apache-2.0 |
 | ashpd | 0.11.1 | MIT |
 | async-broadcast | 0.7.2 | MIT OR Apache-2.0 |
@@ -117,6 +119,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | bytes | 1.12.2 | MIT |
 | calloop | 0.13.0 | MIT |
 | calloop | 0.14.5 | MIT |
+| calloop-wayland-source | 0.3.0 | MIT |
 | calloop-wayland-source | 0.4.2 | MIT |
 | cc | 1.14.0 | MIT OR Apache-2.0 |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 |
@@ -160,6 +163,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | eframe | 0.31.1 | MIT OR Apache-2.0 |
 | egui | 0.31.1 | MIT OR Apache-2.0 |
 | egui-phosphor | 0.9.0 | MIT OR Apache-2.0 |
+| egui-wgpu | 0.31.1 | MIT OR Apache-2.0 |
 | egui-winit | 0.31.1 | MIT OR Apache-2.0 |
 | egui_glow | 0.31.1 | MIT OR Apache-2.0 |
 | either | 1.19.0 | MIT OR Apache-2.0 |
@@ -206,6 +210,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | glutin | 0.32.3 | Apache-2.0 |
 | glutin-winit | 0.5.0 | MIT |
 | glutin_egl_sys | 0.7.1 | Apache-2.0 |
+| glutin_glx_sys | 0.6.1 | Apache-2.0 |
 | glutin_wgl_sys | 0.6.1 | Apache-2.0 |
 | gpu-alloc | 0.6.2 | MIT OR Apache-2.0 |
 | gpu-alloc-types | 0.3.1 | MIT OR Apache-2.0 |
@@ -388,6 +393,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | ron | 0.8.1 | MIT OR Apache-2.0 |
 | rustc-demangle | 0.1.28 | MIT/Apache-2.0 |
 | rustc-hash | 1.1.0 | Apache-2.0/MIT |
+| rustc-hash | 2.1.5 | Apache-2.0 OR MIT |
 | rustc_version | 0.4.1 | MIT OR Apache-2.0 |
 | rustix | 0.38.44 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | rustix | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
@@ -399,6 +405,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | same-file | 1.0.6 | Unlicense/MIT |
 | scoped-tls | 1.0.1 | MIT/Apache-2.0 |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 |
+| sctk-adwaita | 0.10.1 | MIT |
 | semver | 1.0.28 | MIT OR Apache-2.0 |
 | serde | 1.0.230 | MIT OR Apache-2.0 |
 | serde_core | 1.0.230 | MIT OR Apache-2.0 |
@@ -416,12 +423,14 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | slab | 0.4.12 | MIT |
 | slotmap | 1.1.1 | Zlib |
 | smallvec | 1.16.6 | MIT OR Apache-2.0 |
+| smithay-client-toolkit | 0.19.2 | MIT |
 | smithay-client-toolkit | 0.20.0 | MIT |
 | smithay-clipboard | 0.7.3 | MIT |
 | smol_str | 0.2.2 | MIT OR Apache-2.0 |
 | spirv | 0.3.0+sdk-1.3.268.0 | Apache-2.0 |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 |
 | static_assertions | 1.1.0 | MIT OR Apache-2.0 |
+| strict-num | 0.1.1 | MIT |
 | strsim | 0.11.1 | MIT |
 | strum | 0.26.3 | MIT |
 | strum_macros | 0.26.4 | MIT |
@@ -438,6 +447,8 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | thiserror-impl | 2.0.21 | MIT OR Apache-2.0 |
 | tiff | 0.11.3 | MIT |
 | tiff | 0.9.1 | MIT |
+| tiny-skia | 0.11.4 | BSD-3-Clause |
+| tiny-skia-path | 0.11.4 | BSD-3-Clause |
 | tinystr | 0.8.5 | Unicode-3.0 |
 | tokio | 1.54.2 | MIT |
 | toml | 0.8.23 | MIT OR Apache-2.0 |
@@ -451,6 +462,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | tracing-attributes | 0.1.32 | MIT |
 | tracing-core | 0.1.37 | MIT |
 | ttf-parser | 0.25.1 | MIT OR Apache-2.0 |
+| type-map | 0.5.1 | MIT/Apache-2.0 |
 | typenum | 1.20.1 | MIT OR Apache-2.0 |
 | uds_windows | 1.2.1 | MIT |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
@@ -484,6 +496,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | wayland-protocols | 0.32.13 | MIT |
 | wayland-protocols-experimental | 20250721.0.1 | MIT |
 | wayland-protocols-misc | 0.3.12 | MIT |
+| wayland-protocols-plasma | 0.3.12 | MIT |
 | wayland-protocols-wlr | 0.3.12 | MIT |
 | wayland-scanner | 0.31.11 | MIT |
 | wayland-sys | 0.31.11 | MIT |
@@ -532,6 +545,7 @@ All crates in `Cargo.lock`, for every platform. A given build links only a part 
 | winnow | 1.0.5 | MIT |
 | wit-bindgen | 0.57.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | writeable | 0.6.4 | Unicode-3.0 |
+| x11-dl | 2.21.0 | MIT |
 | x11rb | 0.13.2 | MIT OR Apache-2.0 |
 | x11rb-protocol | 0.13.2 | MIT OR Apache-2.0 |
 | xcursor | 0.3.12 | MIT |
